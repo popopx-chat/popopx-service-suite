@@ -38,13 +38,13 @@ jobs:
           cache-dependency-path: gateway/requirements-dev.txt
       - name: Install runtime and test dependencies
         run: python -m pip install -r gateway/requirements-dev.txt
-      - name: Self-test (expect 2932 checks across 29 groups, no SKIPPED)
+      - name: Self-test (expect 2942 checks across 29 groups, no SKIPPED)
         run: |
           set -euo pipefail
           cd gateway
           python -m app.main --self-test | tee /tmp/selftest.txt
-          grep -qF 'self-test: 2932 checks passed across 29 groups' /tmp/selftest.txt || {
-            echo '::error::self-test count changed; expected 2932 checks across 29 groups'
+          grep -qF 'self-test: 2942 checks passed across 29 groups' /tmp/selftest.txt || {
+            echo '::error::self-test count changed; expected 2942 checks across 29 groups'
             exit 1
           }
           if grep -qF 'group(s) skipped' /tmp/selftest.txt; then
@@ -96,13 +96,13 @@ jobs:
             echo '::error::cryptography is importable in the wheel-less venv'
             exit 1
           fi
-      - name: Self-test (expect 2778 checks across 26 groups, 3 named SKIPPED)
+      - name: Self-test (expect 2788 checks across 26 groups, 3 named SKIPPED)
         run: |
           set -euo pipefail
           cd gateway
           /tmp/wheelless/bin/python -m app.main --self-test | tee /tmp/selftest-wheelless.txt
-          grep -qF 'self-test: 2778 checks passed across 26 groups' /tmp/selftest-wheelless.txt || {
-            echo '::error::wheel-less count changed; expected 2778 checks across 26 groups'
+          grep -qF 'self-test: 2788 checks passed across 26 groups' /tmp/selftest-wheelless.txt || {
+            echo '::error::wheel-less count changed; expected 2788 checks across 26 groups'
             exit 1
           }
           grep -qF 'self-test: 3 group(s) skipped on this interpreter:' /tmp/selftest-wheelless.txt || {
@@ -160,9 +160,9 @@ jobs:
 
           root = pathlib.Path("artifacts")
           required = {
-              "selftest-3.9.txt": "self-test: 2932 checks passed across 29 groups",
-              "selftest-3.11.txt": "self-test: 2932 checks passed across 29 groups",
-              "selftest-wheelless.txt": "self-test: 2778 checks passed across 26 groups",
+              "selftest-3.9.txt": "self-test: 2942 checks passed across 29 groups",
+              "selftest-3.11.txt": "self-test: 2942 checks passed across 29 groups",
+              "selftest-wheelless.txt": "self-test: 2788 checks passed across 26 groups",
           }
           missing = sorted(name for name in required if not (root / name).is_file())
           if missing:

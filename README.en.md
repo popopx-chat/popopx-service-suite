@@ -71,7 +71,7 @@ popopx-service-suite/
   the `ImportError`
   text appended (`gateway/app/main.py:3396`). What a standard-library-only machine *can* do is
   run 26 of the 29 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **2778 checks across 26 groups** figure below is, and it is
+  as `SKIPPED` — that is what the **2788 checks across 26 groups** figure below is, and it is
   not a gateway answering requests.
 - A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
   `127.0.0.1:5225`.
@@ -191,7 +191,7 @@ Measured offline on this machine: `--help`, `--check` and `--dry-run` (including
 all exit 0, both plists pass `plutil -lint`, and the dry-run proves with `cksum` that a
 pre-existing env file survives byte-identical with one `.bak.<utc>` added. `brew`'s Python 3.11.18
 passes the interpreter gate, and a venv built from it with `gateway/requirements.txt` actually
-installed measures **2932 checks across 29 groups, exit 0** on `--self-test` (that run also caught
+installed measures **2942 checks across 29 groups, exit 0** on `--self-test` (that run also caught
 an HTTP instrument that goes blind only on the newer starlette — see **Self-test** below).
 
 The sudo install that really starts the service **was run on this Mac on 2026-11-22**:
@@ -633,22 +633,22 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-11-28
 `/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
-measured result was **2778 checks across 26 groups**: `app.crypto_service.crypto_self_test` (needs
+measured result was **2788 checks across 26 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running on the same machine inside a venv that has
-`gateway/requirements.txt` installed measured **2932 checks across 29 groups**, and the
+`gateway/requirements.txt` installed measured **2942 checks across 29 groups**, and the
 difference is exactly those three groups plus the vault's real-cryptography branch: the runner
 prints `crypto_self_test 6 checks`, `http_self_test 82 checks` and
 `opaque_invite_codec.opaque_invite_self_test 50 checks` per group, while `app.vault` reports
 29 checks with `cryptography` present and only 13 without it (16 real seal/open checks are
-replaced by a named `VaultUnavailable` assertion), so `2778 + 6 + 50 + 82 + 16 = 2932`. The
+replaced by a named `VaultUnavailable` assertion), so `2788 + 6 + 50 + 82 + 16 = 2942`. The
 protocol layer is the same 308 checks on both interpreters: without `cryptography` the new
 invite assertions verify the named `invite_crypto_unavailable` degradation instead of being
 skipped. Every figure above was re-measured on 2026-11-28: the repository `.venv`'s 3.9.6
 (fastapi 0.128.8) and a fresh venv built from `brew`'s Python 3.11.18 (fastapi 0.165.0) both
-measure **2932 checks across 29 groups, exit 0**.
+measure **2942 checks across 29 groups, exit 0**.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
 refusal, token expiry and revocation, vCard stripping, zero CalDAV title leakage, per-workspace
@@ -705,7 +705,7 @@ one row, and asserts a denial never copies the request body into `compute_audit`
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 29 groups green, no SKIPPED (2932 here)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 29 groups green, no SKIPPED (2942 here)
 ../.venv/bin/python -m pytest                                # 51 passed: 29 adapter + 22 dedicated cases
 ```
 
@@ -716,11 +716,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 29 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `2932 checks passed across 29 groups` with no
+  requires the self-test line `2942 checks passed across 29 groups` with no
   `group(s) skipped`, and pytest `51 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `2778 checks passed across 26 groups` with exactly 3 named SKIPPED groups
+  `2788 checks passed across 26 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
   `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly

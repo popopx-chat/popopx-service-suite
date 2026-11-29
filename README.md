@@ -62,7 +62,7 @@ popopx-service-suite/
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
   `gateway/app/main.py:3396`）。这种机器能做的是跑 29 组自检里的 26 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **2778 条 / 26 组** 就是这么来的，它不是一台正在
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **2788 条 / 26 组** 就是这么来的，它不是一台正在
   应答的网关。
 - 需要一个正在运行的 `popopx-agent` / `popopx-chat` 节点，它的 WebSocket 控制口在
   `127.0.0.1:5225`。没有节点也能起服务，见下面「启动行为与插件开关」。
@@ -155,7 +155,7 @@ Crashed=true}`、`RestartSec=3`→`ThrottleInterval=3`（那是最短间隔的�
 本机离线实测到的：`--help`、`--check`、`--dry-run`（含 `--with-node`）全部退出 0，两个 plist
 `plutil -lint` 通过，dry-run 里"已存在的 env 逐字节不变、只多一个 `.bak.<utc>`"这条由 cksum 现场
 证明；`brew` 装的 Python 3.11.18 过了版本门，用它按 `gateway/requirements.txt` 实装依赖建一个 venv，
-`--self-test` 实测 **2932 条 / 29 组、exit 0**（这一跑顺手揪出一个只在新版 starlette 上失明的 HTTP
+`--self-test` 实测 **2942 条 / 29 组、exit 0**（这一跑顺手揪出一个只在新版 starlette 上失明的 HTTP
 量具，见「自检」）。
 
 带 sudo 的真装真起 **2026-11-22 在这台 Mac 上跑过了**：`/Library/LaunchDaemons/com.popopx.gateway.plist`
@@ -521,18 +521,18 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-11-28 用 `/usr/bin/python3` 跑只有标准库那一档
-（`cryptography` 和 `fastapi` 都没装），实测是 **2778 条 / 26 组**：`app.crypto_service.crypto_self_test`（缺 `cryptography`）、
+（`cryptography` 和 `fastapi` 都没装），实测是 **2788 条 / 26 组**：`app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-同一台机器上换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **2932 条 / 29 组**，多出来的
+同一台机器上换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **2942 条 / 29 组**，多出来的
 正是那三组加 vault 的真实密码学分支：运行器逐组打印 `crypto_self_test 6 checks`、
 `http_self_test 82 checks` 与 `opaque_invite_codec.opaque_invite_self_test 50 checks`，而
 `app.vault` 在有 `cryptography` 时是 29 条、没有时只有 13 条（16 条真实封装/解封检查被换成一个
-具名的 `VaultUnavailable` 断言），所以 2778 + 6 + 50 + 82 + 16 = 2932。协议层在两种解释器下
+具名的 `VaultUnavailable` 断言），所以 2788 + 6 + 50 + 82 + 16 = 2942。协议层在两种解释器下
 都是同样的 308 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-11-28 重测过：
 仓库 `.venv` 的 3.9.6（fastapi 0.128.8）与 `brew` 装的 3.11.18（fastapi 0.165.0）各建一个 venv，
-两边同为 **2932 条 / 29 组、exit 0**。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
+两边同为 **2942 条 / 29 组、exit 0**。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
 （57）、`carddav_connector`（43）、`caldav_connector`（48）与 `slack_discord_plugin`（27）；它们把
 HMAC/SSRF、令牌过期与撤销、vCard 敏感字段剥离、CalDAV 标题零泄漏、逐工作区签名与失败退款
 都放进了可执行断言。作用域令牌那组是 `app.admin_auth`（53，新增 2 条证明
@@ -575,7 +575,7 @@ ephemeral 状态做对照证明扫描非空转，还证明失败投递仍擦除�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 29 组全绿、无 SKIPPED（本机实测 2932 条）
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 29 组全绿、无 SKIPPED（本机实测 2942 条）
 ../.venv/bin/python -m pytest                                # 51 passed：29 条适配器 + 22 条专用断言
 ```
 
@@ -585,9 +585,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 29 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。三个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `2932 checks passed across 29 groups` 且没有任何 `group(s) skipped`，pytest 要求 `51 passed`。
+  `2942 checks passed across 29 groups` 且没有任何 `group(s) skipped`，pytest 要求 `51 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `2778 checks passed across 26 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `2788 checks passed across 26 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - **`CI Gate`**：固定名称的聚合 job，`needs: [self-test, wheel-less]` 且 `if: always()`，
   解析 `toJSON(needs)` 要求每个必选 job 的结果恰好是 `success`，再下载每条腿上传的结果
