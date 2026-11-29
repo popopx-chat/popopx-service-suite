@@ -167,6 +167,8 @@ from app.compute import registry as compute_registry
 from app.data_lifecycle import cleanup as lifecycle_cleanup
 from app.data_lifecycle import policy as lifecycle_policy
 from app.data_lifecycle import policy_engine as lifecycle_engine
+from presets import official_channel as official_channel_preset
+from presets import utility_service as utility_service_preset
 from app.vault import SecretBox, VaultError, vault_for
 from app.opaque_invite_codec import (
     LINK_PREFIX,
@@ -1362,6 +1364,26 @@ class EcoService:
             return False, False
         return True, False
 
+    async def deliver_ephemeral(self, contact_id: int, text: str) -> bool:
+        """Send one frame without storing or queuing it. False when it did not go.
+
+        This is the delivery seam for the official presets: a zero-retention
+        answer must not create a ``cards`` row, an ``outbox`` row or a pending
+        charge, and an offline node must lose the answer rather than persist it.
+        Ordinary plugin traffic keeps using :meth:`send_frame_outcome`; the
+        difference is deliberate and load-bearing, not an optimisation.
+        """
+        if not text:
+            return False
+        if not self.bridge_connected():
+            return False
+        try:
+            await self.bridge.send_text(int(contact_id), text)
+        except (NodeError, OSError, asyncio.TimeoutError) as exc:
+            LOG.warning("ephemeral send to contact %d failed: %s", contact_id, exc)
+            return False
+        return True
+
     async def send_frame(self, contact_id: int, text: str) -> bool:
         """Send an already-encoded frame, or plain text, uncharged.
 
@@ -1915,6 +1937,42 @@ class EcoService:
         except EcoError:
             return None
 
+    def channel_material(self, channel_id: str) -> Optional[Dict[str, Any]]:
+        """Everything needed to seal one subscription package, or ``None``.
+
+        Returned only inside this process: the identity *private* half and the
+        current epoch key are what make a broadcast decryptable, so this is not
+        a response shape and no route exposes it. The epoch-1 key is read even
+        when it is revoked — a new subscriber's device can only receive its
+        first key from the public URI, and a rotation sealed under a retained
+        epoch-1 key is the one legal handover (PopopxChannelKeyUpdate.isSane
+        refuses ``se == env.epoch``).
+        """
+        state = self.channel_state(channel_id)
+        if state is None:
+            return None
+        epoch = int(state.get("current_epoch") or 1)
+        epoch_key = self.channel_epoch_key(channel_id, epoch)
+        epoch_one_key = self.epoch_key_for_sealing(channel_id, 1)
+        if epoch_key is None or epoch_one_key is None:
+            return None
+        try:
+            identity_public = b64_decode_lenient(str(state.get("identity_pub_b64url") or ""))
+            identity_private = self._channel_secret(channel_id)
+        except (EcoError, VaultError):
+            return None
+        return {
+            "channel_id": str(channel_id),
+            "title": str(state.get("title") or ""),
+            "relay": str(state.get("relay") or ""),
+            "current_epoch": epoch,
+            "epoch_key": epoch_key,
+            "epoch_one_key": epoch_one_key,
+            "identity_public": identity_public,
+            "identity_private": identity_private,
+            "public_uri": self.channel_public_uri(channel_id),
+        }
+
     # ── opaque invite links (privacy format, not protocol) ──────────────────
 
     def invite_link(self, kind: str, subject_id: str, raw_uri: Optional[str]) -> Dict[str, Any]:
@@ -2396,12 +2454,26 @@ class InboundRouter:
     than as a message that never arrived.
     """
 
-    def __init__(self, config: Config, db: Database, billing: BillingService, eco: EcoService, plugins: Dict[str, MountedPlugin]) -> None:
+    def __init__(
+        self,
+        config: Config,
+        db: Database,
+        billing: BillingService,
+        eco: EcoService,
+        plugins: Dict[str, MountedPlugin],
+        *,
+        broker: Optional[Any] = None,
+    ) -> None:
         self.config = config
         self.db = db
         self.billing = billing
         self.eco = eco
         self.plugins = plugins
+        # The zero-retention broker is owned by the gateway process; passing it
+        # in keeps the utility preset's click path on the same in-memory buffer
+        # the data-lifecycle API uses. A router constructed on its own (tests,
+        # embedders) still gets a private broker rather than a crash.
+        self.zero_retention_broker = broker if broker is not None else lifecycle_engine.ZeroRetentionBroker()
         self.stop_event: Optional[asyncio.Event] = None
 
     # ── the seam the bridge calls ───────────────────────────────────────────
@@ -2594,6 +2666,11 @@ class InboundRouter:
                 outcome = await resolver(alert.deps, int(message.contact_id), text)
                 if outcome:
                     return ("handled", "alert_ops:keyword", None)
+        preset_call = utility_service_preset.match_text(text)
+        if preset_call is not None:
+            return await self._run_utility_preset(int(message.contact_id), preset_call, source="text")
+        if official_channel_preset.match_text(text):
+            return await self._run_official_subscribe(int(message.contact_id))
         for spec in PLUGIN_SPEC:
             if KIND_TEXT not in spec.callback_kinds:
                 continue
@@ -2617,6 +2694,11 @@ class InboundRouter:
             path = payload[len(PAYLOAD_MENU_OPEN):]
             await self._send_signed_h5(contact_id, path)
             return ("handled", "gateway:menu_open", None)
+        preset_call = utility_service_preset.parse_callback(payload)
+        if preset_call is not None:
+            return await self._run_utility_preset(contact_id, preset_call, source="callback")
+        if official_channel_preset.claims_callback(payload):
+            return await self._run_official_subscribe(contact_id)
         for spec in PLUGIN_SPEC:
             if KIND_CARD_CALLBACK not in spec.callback_kinds:
                 continue
@@ -2719,6 +2801,54 @@ class InboundRouter:
         )
         return ("handled", "gateway:channel_paid", None)
 
+    # ── official presets ─────────────────────────────────────────────────────
+
+    def _preset_context(self) -> Dict[str, Any]:
+        """Non-sensitive facts a preset card may show. No follower data."""
+
+        channel = self.eco.channel_state(official_channel_preset.CHANNEL_ID)
+        return {
+            "node_connected": self.eco.bridge_connected(),
+            "service_id": self.eco.service_id,
+            "official_channel_active": channel is not None,
+            "channel_epoch": int((channel or {}).get("current_epoch") or 0),
+        }
+
+    async def _run_utility_preset(
+        self, contact_id: int, call: Any, *, source: str
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """One utility click: admit under zero_retention, render, send ephemeral.
+
+        The audit row in ``callbacks`` was already redacted by :meth:`_record`;
+        nothing below receives the argument from a durable place, and
+        ``deliver_ephemeral`` neither queues nor stores the resulting card.
+        """
+
+        try:
+            outcome = utility_service_preset.run_click(
+                self.db,
+                self.zero_retention_broker,
+                tool_id=call.tool_id,
+                argument=call.argument,
+                context=self._preset_context(),
+                card_id=utility_service_preset.card_id_for(call.tool_id, contact_id),
+                contact_id=contact_id,
+                principal="preset.utility_service",
+            )
+        except ValueError:
+            # An unknown tool id is a stale card from an older menu revision,
+            # not a gateway failure: the user gets no answer, the row says why.
+            return ("ignored", "preset:utility_service:%s" % source, "tool_rejected")
+        delivered = await self.eco.deliver_ephemeral(int(contact_id), outcome["reply"].frame)
+        handler = "preset:utility_service:%s" % source
+        return ("handled" if delivered else "ignored", handler, None if delivered else "send_failed")
+
+    async def _run_official_subscribe(self, contact_id: int) -> Tuple[str, Optional[str], Optional[str]]:
+        result = await official_channel_preset.subscribe(self.eco, int(contact_id))
+        if result.get("ok"):
+            return ("handled", "preset:official_channel", None)
+        return ("ignored", "preset:official_channel", str(result.get("error") or "subscribe_failed"))
+
     # ── menu items ──────────────────────────────────────────────────────────
 
     async def _run_menu_item(self, contact_id: int, item: Mapping[str, Any]) -> bool:
@@ -2810,7 +2940,18 @@ class InboundRouter:
     def _record(self, message: InboundMessage) -> Optional[int]:
         """Insert the `callbacks` row, returning None when this is a replay."""
         callback = message.callback
-        marker = str(getattr(callback, "raw", "") or "")[:24]
+        raw = str(getattr(callback, "raw", "") or "")
+        payload = str(getattr(callback, "payload", "") or "")
+        marker = raw[:24]
+        # The utility preset's argument is the one inbound string this gateway
+        # promises never to store. Redact *before* the row exists: the payload
+        # may be a URL or a memo, and a row written first and scrubbed later is
+        # a row that was stored. The tool id alone still answers "what was
+        # tapped" for the operator.
+        redacted = utility_service_preset.redact_inbound(callback, getattr(message, "text", "") or raw)
+        if redacted is not None:
+            marker, payload = redacted
+            raw = "preset:utility:redacted"
         dedupe = "c%d:i%d" % (int(message.contact_id), int(getattr(message, "item_id", 0) or 0))
         try:
             row_id = self.db.execute(
@@ -2821,9 +2962,9 @@ class InboundRouter:
                     int(message.contact_id),
                     str(getattr(callback, "kind", "") or ""),
                     marker,
-                    str(getattr(callback, "payload", "") or "")[: EcoLimits.payload_chars],
+                    payload[: EcoLimits.payload_chars],
                     str(getattr(callback, "paid_ref", "") or "")[:128],
-                    str(getattr(callback, "raw", "") or "")[:2000],
+                    raw[:2000],
                     dedupe,
                 ),
             )
@@ -2930,12 +3071,16 @@ class Gateway:
         self.eco = EcoService(config, self.db, self.billing, self.bridge)
         self.gate = PluginGate(config, self.billing, self.eco.bridge_connected)
         self.plugins: Dict[str, MountedPlugin] = {}
-        self.router = InboundRouter(config, self.db, self.billing, self.eco, self.plugins)
         # Zero-retention task bodies live here and nowhere else: a dict of
         # bytearrays owned by this process, wiped on delivery *and* on every
         # failure path. The temp area is only allocated when a task names an
         # attachment, so a gateway whose callers never use one touches no disk.
+        # Created before the router because the utility preset's click path
+        # admits into this exact broker.
         self.data_lifecycle_broker = lifecycle_engine.ZeroRetentionBroker()
+        self.router = InboundRouter(
+            config, self.db, self.billing, self.eco, self.plugins, broker=self.data_lifecycle_broker
+        )
         self.data_lifecycle_temp = lifecycle_cleanup.TempArea()
         # The bridge takes its callbacks as constructor arguments, and its handler
         # slots are private for exactly that reason; assigning them here is the one
@@ -5069,6 +5214,7 @@ CRYPTO_GATE_MODULES: Tuple[str, ...] = (
     "gateway/app/crypto_service.py",
     "gateway/app/billing_service.py",
     "gateway/app/main.py",
+    "gateway/presets/official_channel/__init__.py",
 )
 # A citation is a PATH: the filename alone appears in the README's directory tree, where
 # it names the file rather than promising a location, and reading it as a broken promise
@@ -5084,6 +5230,7 @@ ORACLE_CENSUS_FILES: Tuple[str, ...] = (
     "gateway/app/agent_bridge.py",
     "gateway/app/config.py",
     "official_tools/gen_voucher.py",
+    "gateway/presets/official_channel/__init__.py",
     "README.md",
     "README.en.md",
     "start_macos.sh",
@@ -7082,6 +7229,8 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.plugins.carddav_connector",
     "app.plugins.caldav_connector",
     "app.plugins.slack_discord_plugin",
+    "presets.utility_service",
+    "presets.official_channel",
 )
 
 

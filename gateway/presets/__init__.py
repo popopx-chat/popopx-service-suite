@@ -1,0 +1,110 @@
+# Copyright (c) 2026 POPOPX (popopx.chat)
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Official, out-of-the-box presets for the POPOPX service suite.
+
+A preset is *not* a plugin: it adds no HTTP route, no background task and no
+table. It is a small, self-contained module that configures the existing
+gateway objects (a menu, a channel, a few cards) and proves itself with its own
+``self_test()``. That keeps the FastAPI surface byte-for-byte compatible with a
+deployment that never activates a preset, and it keeps every preset auditable
+on a machine with no wheels installed.
+
+Two presets ship today:
+
+``utility_service``
+    The POPOPX 实用工具服务号. A standard 3x5 two-level menu whose leaves do
+    local-only work (URL tracking-parameter scrubbing, a salted memo
+    fingerprint, a text checksum) and answer with ``standard`` / ``receipt`` /
+    ``security`` cards. Click arguments are admitted under the built-in
+    ``zero_retention`` policy and wiped before the card is rendered; the preset
+    writes no card, outbox or task row.
+
+``official_channel``
+    The POPOPX 官方动态与安全频道. A read-only ``popopx.channel.enc.v1``
+    channel template with three sealed welcome broadcasts. Subscribing is
+    stateless: the follower receives the public URI (plus a ``ku`` frame when
+    the channel has rotated) and the three envelopes, and the gateway writes no
+    membership, contact or subscriber row. Nobody on the server can say who
+    subscribed.
+
+Activation is explicit and can be done without a browser or a new endpoint::
+
+    cd gateway
+    python -m presets list
+    python -m presets activate utility_service --push
+    python -m presets activate official_channel --relay smp1.example.com
+
+``activate`` only mutates the database the configured gateway points at. It
+does not start the node link, so it is safe to run while the service is up.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional, Tuple
+
+__all__ = ["PRESET_SPECS", "PresetError", "PresetSpec", "get_preset", "load_preset"]
+
+
+class PresetError(Exception):
+    """A preset refused to act, with a machine-readable ``code``."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else str(code))
+        self.code = str(code)
+        self.detail = str(detail)
+
+
+@dataclass(frozen=True)
+class PresetSpec:
+    preset_id: str
+    package: str
+    title: str
+    description: str
+    needs_crypto: bool = False
+
+
+PRESET_SPECS: Tuple[PresetSpec, ...] = (
+    PresetSpec(
+        preset_id="utility_service",
+        package="presets.utility_service",
+        title="POPOPX 实用工具服务号",
+        description="3x5 two-level menu, local-only tools, zero-retention cards.",
+    ),
+    PresetSpec(
+        preset_id="official_channel",
+        package="presets.official_channel",
+        title="POPOPX 官方动态与安全频道",
+        description="Read-only encrypted channel, three sealed welcome broadcasts, anonymous subscribe.",
+        needs_crypto=True,
+    ),
+)
+
+
+def get_preset(preset_id: Any) -> PresetSpec:
+    wanted = str(preset_id or "").strip()
+    for spec in PRESET_SPECS:
+        if spec.preset_id == wanted or spec.package == wanted:
+            return spec
+    raise PresetError(
+        "unknown_preset",
+        "%r is not one of %s" % (wanted, [spec.preset_id for spec in PRESET_SPECS]),
+    )
+
+
+def load_preset(preset_id: Any) -> Any:
+    """Import one preset module on demand (never at package import time)."""
+
+    import importlib
+
+    return importlib.import_module(get_preset(preset_id).package)
+
+
+def preset_status(module: Any) -> Mapping[str, Any]:
+    """The 1-line descriptor the CLI prints, without touching a gateway."""
+
+    return {
+        "preset_id": str(getattr(module, "PRESET_ID", "")),
+        "title": str(getattr(module, "TITLE", "")),
+        "description": str(getattr(module, "DESCRIPTION", "")),
+    }

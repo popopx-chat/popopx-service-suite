@@ -837,12 +837,12 @@ build_venv() {
 }
 
 config_gate() {
-  # Boot-time refusals are exit 3 (config.py raises ConfigError; main.py:6124-6130
+  # Boot-time refusals are exit 3 (config.py raises ConfigError; main.py:7458-7464
   # turns it into a one-line stderr and a non-zero exit). Under launchd that becomes a
   # restart loop with no console, because there is no StartLimitBurst to stop trying.
   # So the refusals are evaluated here, before the job is ever bootstrapped, and the
   # warnings the gateway would carry are printed, because nothing else ever shows them:
-  # config.warnings are only returned by GET /api/v1/diagnostics (main.py:3998).
+  # config.warnings are only returned by GET /api/v1/diagnostics (main.py:4834).
   log "running the gateway's own config gate against ${CONF_DIR}/env"
   (
     cd "${INSTALL_ROOT}/src/gateway" || exit 1

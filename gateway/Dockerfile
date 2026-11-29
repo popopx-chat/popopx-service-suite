@@ -45,6 +45,7 @@ COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY presets ./presets
 
 # The SQLite file, the Ed25519 key material and the voucher store all live
 # here; compose mounts a volume on it. 0750 on purpose: other users of a shared
