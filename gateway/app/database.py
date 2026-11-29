@@ -46,7 +46,10 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 
 #: Bumped when `_DDL` changes in a way an existing deployment must be told
 #: about. Recorded in ``PRAGMA user_version``; see :meth:`Database._bootstrap`.
-SCHEMA_VERSION = 1
+#: v2 widened the ``callbacks.status`` CHECK: the router writes `unmatched` (a
+#: payload no handler claimed) and `error` (a handler that raised), and v1
+#: rejected both, so those UPDATEs failed and the row stayed at `received`.
+SCHEMA_VERSION = 2
 
 
 def now_ms() -> int:
@@ -301,7 +304,7 @@ CREATE TABLE IF NOT EXISTS callbacks (
     paid_ref            TEXT,
     raw                 TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'received'
-                        CHECK (status IN ('received','handled','ignored','failed','duplicate')),
+                        CHECK (status IN ('received','handled','ignored','failed','duplicate','unmatched','error')),
     handler             TEXT,
     error               TEXT,
     dedupe_key          TEXT UNIQUE,
@@ -789,6 +792,28 @@ CREATE TABLE IF NOT EXISTS compute_audit (
 );
 """
 
+# The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
+# must stay identical to the copy in `_DDL` (a self-test upgrades a real v1 file
+# and then writes the verdicts v1 rejected, so a drift between the two fails).
+_CALLBACKS_V2_DDL = """
+CREATE TABLE IF NOT EXISTS callbacks (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    contact_id          INTEGER REFERENCES contacts(contact_id) ON DELETE SET NULL,
+    kind                TEXT NOT NULL,
+    marker              TEXT NOT NULL,
+    payload             TEXT,
+    paid_ref            TEXT,
+    raw                 TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'received'
+                        CHECK (status IN ('received','handled','ignored','failed','duplicate','unmatched','error')),
+    handler             TEXT,
+    error               TEXT,
+    dedupe_key          TEXT UNIQUE,
+    meta_json           TEXT
+);
+"""
+
 
 class Database:
     """Thread-safe handle on the gateway's SQLite file."""
@@ -876,6 +901,8 @@ class Database:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 conn.execute("COMMIT")
+            elif version < SCHEMA_VERSION:
+                self._migrate(conn, version)
             elif version > SCHEMA_VERSION:
                 # A newer gateway already touched this file. Refusing is the
                 # only honest answer: rolling the schema backwards would drop
@@ -885,6 +912,32 @@ class Database:
                     % (self.path, version, SCHEMA_VERSION)
                 )
             self._bootstrapped = True
+
+    def _migrate(self, conn: sqlite3.Connection, from_version: int) -> None:
+        """Bring an older file up to `SCHEMA_VERSION`, in one transaction.
+
+        SQLite cannot alter a CHECK constraint, so v1→v2 rebuilds `callbacks`
+        around the widened vocabulary; ids and the unique `dedupe_key` survive,
+        and the index is recreated because renaming the table took the old one
+        with it (index names are global in SQLite).
+        """
+        if from_version < 2:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DROP INDEX IF EXISTS idx_callbacks_kind")
+                conn.execute("ALTER TABLE callbacks RENAME TO callbacks_v1")
+                conn.execute(_CALLBACKS_V2_DDL)
+                conn.execute(
+                    "INSERT INTO callbacks (id, ts_ms, contact_id, kind, marker, payload, paid_ref, raw, status, handler, error, dedupe_key, meta_json)"
+                    " SELECT id, ts_ms, contact_id, kind, marker, payload, paid_ref, raw, status, handler, error, dedupe_key, meta_json FROM callbacks_v1"
+                )
+                conn.execute("DROP TABLE callbacks_v1")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_callbacks_kind ON callbacks(kind, ts_ms DESC)")
+                conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     # ── queries ─────────────────────────────────────────────────────────────
 
@@ -1080,6 +1133,66 @@ def self_test() -> List[str]:
     corrupt.write_bytes(b"this is a text file, not a SQLite database\n")
     corrupt.chmod(0o600)
     fails("a_file_that_is_not_a_database_is_refused", sqlite3.DatabaseError, lambda: Database(corrupt).connection())
+
+    # ── 2b. a v1 file is upgraded in place ──────────────────────────────────    # v1's callbacks CHECK rejected `unmatched` (what the router writes when no
+    # handler claims a payload) and `error` (a handler that raised), so those
+    # UPDATEs failed live and the row stayed at `received` — the bill_ack tap of
+    # 2026-11-29 logged an IntegrityError instead of a verdict.
+    fresh_cb = new_db()
+    touch_contact(fresh_cb, 21)
+    fresh_row = fresh_cb.execute(
+        "INSERT INTO callbacks (ts_ms, contact_id, kind, marker, raw) VALUES (1, 21, 'card_callback', '::CB::x', 'raw')"
+    )
+    check(
+        "a_fresh_store_accepts_the_router_verdicts",
+        fresh_cb.execute("UPDATE callbacks SET status = 'unmatched' WHERE id = ?", (fresh_row,)) == 1
+        and fresh_cb.execute("UPDATE callbacks SET status = 'error' WHERE id = ?", (fresh_row,)) == 1,
+    )
+    v1_path = tmp / "v1.sqlite3"
+    old = sqlite3.connect(str(v1_path))
+    old.executescript(
+        """
+        CREATE TABLE callbacks (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms               INTEGER NOT NULL,
+            contact_id          INTEGER,
+            kind                TEXT NOT NULL,
+            marker              TEXT NOT NULL,
+            payload             TEXT,
+            paid_ref            TEXT,
+            raw                 TEXT NOT NULL,
+            status              TEXT NOT NULL DEFAULT 'received'
+                                CHECK (status IN ('received','handled','ignored','failed','duplicate')),
+            handler             TEXT,
+            error               TEXT,
+            dedupe_key          TEXT UNIQUE,
+            meta_json           TEXT
+        );
+        CREATE INDEX idx_callbacks_kind ON callbacks(kind, ts_ms DESC);
+        """
+    )
+    old.execute("INSERT INTO callbacks (ts_ms, kind, marker, raw, status) VALUES (1,'text','::CB::ack','raw','handled')")
+    old.execute("PRAGMA user_version=1")
+    old.commit()
+    old.close()
+    v1_path.chmod(0o600)
+    upgraded = Database(v1_path)
+    up_conn = upgraded.connection()
+    check("the_v1_file_reaches_the_current_version", up_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION)
+    check("the_upgrade_keeps_the_existing_rows", upgraded.scalar("SELECT COUNT(*) FROM callbacks") == 1)
+    check("the_upgraded_row_keeps_its_verdict", upgraded.scalar("SELECT status FROM callbacks WHERE id = 1") == "handled")
+    check(
+        "an_unmatched_verdict_fits_after_the_upgrade",
+        upgraded.execute("UPDATE callbacks SET status = 'unmatched' WHERE id = 1") == 1
+        and upgraded.scalar("SELECT status FROM callbacks WHERE id = 1") == "unmatched",
+    )
+    check(
+        "a_handler_error_verdict_fits_too",
+        upgraded.execute("UPDATE callbacks SET status = 'error' WHERE id = 1") == 1,
+    )
+    check("the_kind_index_survives_the_rebuild", up_conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_callbacks_kind'").fetchone()[0] == 1)
+    upgraded.close()
 
     # ── 3. one connection per thread, and loudly so ─────────────────────────
     main_conn = db.connection()

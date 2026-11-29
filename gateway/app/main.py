@@ -2473,12 +2473,20 @@ class InboundRouter:
         if tag != "contact_request":
             LOG.debug("ignored node event %s", tag)
             return
-        request = extract_contact_request(body) or {}
-        request_id = int(request.get("contact_request_id") or request.get("contactRequestId") or 0)
+        # The bridge already ran `extract_contact_request` in `_dispatch`, so the
+        # live event body is the *normalised* shape (`contact_request_id` on top,
+        # raw frame tucked under `raw`). Re-extracting it finds no `contactRequest`
+        # key, reported every live request as id-less, and silently disabled
+        # auto-accept; the extractor is only for a caller passing the raw frame.
+        request_id = int(body.get("contact_request_id") or 0)
+        display = str(body.get("display_name") or "")
+        if request_id <= 0:
+            request = extract_contact_request(body) or {}
+            request_id = int(request.get("contact_request_id") or request.get("contactRequestId") or 0)
+            display = str(request.get("display_name") or request.get("displayName") or "")
         if request_id <= 0:
             LOG.warning("contact request without an id: %r", dict(body or {}))
             return
-        display = str(request.get("display_name") or request.get("displayName") or "")
         if not self.auto_accept():
             LOG.info("contact request %d (%s) left for the console", request_id, display)
             return
@@ -6284,6 +6292,12 @@ def self_test() -> List[str]:
         run(gw.router.on_event("msgReceived", {}))
         check("an_event_with_nothing_to_act_on_changes_nothing",
               bridge.accepted == [6] and len(bridge.sent) == sent_before_event)
+        # The deployed pipeline hands `on_event` the extractor's own output (the
+        # bridge normalises in `_dispatch`); the raw shape above only proved the
+        # extractor, while every live request was reported id-less and left
+        # unaccepted. This is the shape the log actually showed.
+        run(gw.router.on_event("contact_request", extract_contact_request(contact_request(7))))
+        check("a_normalised_contact_request_is_accepted_too", bridge.accepted == [6, 7])
         db.execute("DELETE FROM eco_sessions WHERE contact_id = 43")
         db.execute("DELETE FROM contacts WHERE contact_id = 43")
         synced = run(gw.router.sync_contacts())

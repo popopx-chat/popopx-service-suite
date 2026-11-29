@@ -867,6 +867,8 @@ class AgentBridge:
         self._pending: Dict[str, asyncio.Future] = {}
         self._send_lock: Optional[asyncio.Lock] = None
         self._corr = 0
+        self._inbox: Optional[asyncio.Queue] = None
+        self._handler: Optional[asyncio.Future] = None
         self._closing = False
         self._started = False
         self.user_id: Optional[int] = None
@@ -932,6 +934,7 @@ class AgentBridge:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             self._reader = None
+        await self._stop_inbox_worker()
         ws, self._ws = self._ws, None
         if ws is not None:
             try:
@@ -1092,23 +1095,75 @@ class AgentBridge:
                 # Ignoring it is what stops a reply loop.
                 if not item.received or self._on_message is None:
                     continue
-                try:
-                    await self._on_message(item)
-                except Exception:  # noqa: BLE001
-                    LOG.exception("message handler raised for contact %s", item.contact_id)
+                self._enqueue(("message", item))
             return
         request = extract_contact_request(resp)
         if request is not None and self._on_event is not None:
-            try:
-                await self._on_event("contact_request", request)
-            except Exception:  # noqa: BLE001
-                LOG.exception("contact-request handler raised")
+            self._enqueue(("event", "contact_request", request))
             return
         if self._on_event is not None:
+            self._enqueue(("event", tag, dict(resp)))
+
+    def _enqueue(self, entry: Tuple[Any, ...]) -> None:
+        """Hand inbound work to the handler task; the reader must never await it.
+
+        A handler that answers — the menu keyword, an auto-accept handshake — sends
+        a node command and waits for its response, and that response is read by
+        this very loop. Awaiting the handler inline deadlocked the reader until the
+        command timeout expired, so every reply the service tried to send was lost
+        30 seconds after it was sent (measured live, 2026-11-29).
+        """
+        if self._inbox is None:
+            # Python 3.9 binds a Queue to the loop at construction, and the bridge
+            # is built before any loop runs; create it inside the reader's loop.
+            self._inbox = asyncio.Queue()
+        self._inbox.put_nowait(entry)
+        if self._handler is None or self._handler.done():
+            self._handler = asyncio.ensure_future(self._drain_inbox())
+
+    async def _drain_inbox(self) -> None:
+        assert self._inbox is not None
+        while True:
+            entry = await self._inbox.get()
             try:
-                await self._on_event(tag, dict(resp))
-            except Exception:  # noqa: BLE001
-                LOG.exception("event handler raised for %s", tag)
+                kind = entry[0]
+                if kind == "message":
+                    await self._run_message_handler(entry[1])
+                else:
+                    await self._run_event_handler(str(entry[1]), entry[2])
+            finally:
+                self._inbox.task_done()
+
+    async def _flush_inbox(self) -> None:
+        """Wait until the handler task has drained every queued entry."""
+        if self._inbox is not None:
+            await self._inbox.join()
+
+    async def _stop_inbox_worker(self) -> None:
+        task = self._handler
+        self._handler = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    async def _run_message_handler(self, item: InboundMessage) -> None:
+        try:
+            await self._on_message(item)  # type: ignore[misc]
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            LOG.exception("message handler raised for contact %s", item.contact_id)
+
+    async def _run_event_handler(self, tag: str, body: Any) -> None:
+        try:
+            await self._on_event(tag, body)  # type: ignore[misc]
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            LOG.exception("event handler raised for %s", tag)
 
     # ── commands ───────────────────────────────────────────────────────────
 
@@ -1730,6 +1785,7 @@ async def _async_checks() -> List[str]:
     bridge = _bridged(node)
     bridge._on_message = on_message
     await bridge._dispatch({"resp": {"type": "newChatItems", "chatItems": [sent_item("hello"), sent_item("echo", "snd")]}})
+    await bridge._flush_inbox()
     check("event_dispatch_one_received", [m.text for m in seen] == ["hello"])
     check("event_dispatch_counts_in", bridge.stats.messages_in == 2)
     await bridge._dispatch({"resp": {"type": "someFutureEventType", "extra": {"undocumented": 1}}})
@@ -1742,8 +1798,10 @@ async def _async_checks() -> List[str]:
 
     bridge._on_event = on_event
     await bridge._dispatch({"resp": {"type": "someFutureEventType", "extra": {"undocumented": 1}}})
+    await bridge._flush_inbox()
     check("unknown_event_reaches_handler", events and events[0][0] == "someFutureEventType")
     await bridge._dispatch({"resp": {"type": "receivedContactRequest", "contactRequest": {"contactRequestId": 4}}})
+    await bridge._flush_inbox()
     check("contact_request_routed", events[-1][0] == "contact_request" and events[-1][1]["contact_request_id"] == 4)
     group_item = {
         "chatInfo": {"type": "group", "group": {"groupId": 2}},
@@ -1761,7 +1819,37 @@ async def _async_checks() -> List[str]:
 
     bridge._on_message = explodes
     await bridge._dispatch({"resp": {"type": "newChatItems", "chatItems": [sent_item("again")]}})
+    await bridge._flush_inbox()
     check("raising_handler_survives", True)
+
+    # A handler that answers sends a node command and waits for its response, and
+    # that response can only be read by the connection's reader: the reader must
+    # not await the handler. Measured live, every menu keyword reply timed out 30 s
+    # after it should have landed, because the reader was inside on_message.
+    answered: List[str] = []
+    reply_node = _FakeNode()
+    reply_bridge = _bridged(reply_node)
+    reply_bridge.next_corr_id = lambda: "fixed-reply"  # type: ignore[assignment]
+
+    async def replying_handler(item: InboundMessage) -> None:
+        await reply_bridge.command("/_send @9 json []", timeout=1.0)
+        answered.append(item.text)
+
+    reply_bridge._on_message = replying_handler
+    await asyncio.wait_for(
+        reply_bridge._dispatch({"resp": {"type": "newChatItems", "chatItems": [sent_item("Status")]}}),
+        timeout=0.5,
+    )
+    for _ in range(100):
+        if reply_node.sent:
+            break
+        await asyncio.sleep(0.01)
+    check("handler_command_reaches_node", bool(reply_node.sent) and json.loads(reply_node.sent[0])["corrId"] == "fixed-reply")
+    await reply_bridge._dispatch({"corrId": "fixed-reply", "resp": {"type": "newChatItems", "chatItems": []}})
+    await reply_bridge._flush_inbox()
+    check("handler_completes_after_response", answered == ["Status"])
+    await bridge._stop_inbox_worker()
+    await reply_bridge._stop_inbox_worker()
 
     # Malformed frames are dropped, not exceptions.
     bridge = _bridged(_FakeNode())
