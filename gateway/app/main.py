@@ -169,6 +169,12 @@ from app.data_lifecycle import policy as lifecycle_policy
 from app.data_lifecycle import policy_engine as lifecycle_engine
 from presets import official_channel as official_channel_preset
 from presets import utility_service as utility_service_preset
+from presets import booking_concierge as booking_preset
+from presets.booking_concierge import adapter as booking_adapter_module
+from marketplace import errors as marketplace_errors
+from marketplace import is_loopback_host
+from marketplace import metering as catalog_metering
+from marketplace import store as catalog_store
 from app.vault import SecretBox, VaultError, vault_for
 from app.opaque_invite_codec import (
     LINK_PREFIX,
@@ -2669,6 +2675,9 @@ class InboundRouter:
         preset_call = utility_service_preset.match_text(text)
         if preset_call is not None:
             return await self._run_utility_preset(int(message.contact_id), preset_call, source="text")
+        booking_call = booking_preset.match_text(text)
+        if booking_call is not None:
+            return await self._run_booking_preset(int(message.contact_id), booking_call, source="text")
         if official_channel_preset.match_text(text):
             return await self._run_official_subscribe(int(message.contact_id))
         for spec in PLUGIN_SPEC:
@@ -2697,6 +2706,9 @@ class InboundRouter:
         preset_call = utility_service_preset.parse_callback(payload)
         if preset_call is not None:
             return await self._run_utility_preset(contact_id, preset_call, source="callback")
+        booking_call = booking_preset.parse_callback(payload)
+        if booking_call is not None:
+            return await self._run_booking_preset(contact_id, booking_call, source="callback")
         if official_channel_preset.claims_callback(payload):
             return await self._run_official_subscribe(contact_id)
         for spec in PLUGIN_SPEC:
@@ -2813,6 +2825,46 @@ class InboundRouter:
             "official_channel_active": channel is not None,
             "channel_epoch": int((channel or {}).get("current_epoch") or 0),
         }
+
+    def _booking_adapter(self) -> Any:
+        """The merchant side of the booking preset: webhook when configured, demo otherwise.
+
+        Config refuses the half-configured pair at boot, so reaching here means
+        either both values are set or neither is; there is no third state.
+        """
+
+        if self.config.booking_webhook_url and self.config.booking_webhook_secret:
+            return booking_adapter_module.WebhookBookingAdapter(
+                self.config.booking_webhook_url, self.config.booking_webhook_secret
+            )
+        return booking_adapter_module.DemoBookingAdapter()
+
+    async def _run_booking_preset(
+        self, contact_id: int, call: Any, *, source: str
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """One booking click: admit under zero_retention, render, send ephemeral.
+
+        The offer/receipt tokens are signed but never persisted: the audit row
+        was redacted by :meth:`_record` to the tool id, and the frame leaves
+        through ``deliver_ephemeral`` so no row can later replay it.
+        """
+
+        try:
+            outcome = booking_preset.run_click(
+                self.db,
+                self.zero_retention_broker,
+                tool_id=call.tool_id,
+                argument=call.argument,
+                context=dict(self._preset_context(), booking_adapter=self._booking_adapter()),
+                card_id=booking_preset.card_id_for(call.tool_id, contact_id),
+                contact_id=contact_id,
+                principal="preset.booking_concierge",
+            )
+        except ValueError:
+            return ("ignored", "preset:booking_concierge:%s" % source, "tool_rejected")
+        delivered = await self.eco.deliver_ephemeral(int(contact_id), outcome["reply"].frame)
+        handler = "preset:booking_concierge:%s" % source
+        return ("handled" if delivered else "ignored", handler, None if delivered else "send_failed")
 
     async def _run_utility_preset(
         self, contact_id: int, call: Any, *, source: str
@@ -2943,15 +2995,17 @@ class InboundRouter:
         raw = str(getattr(callback, "raw", "") or "")
         payload = str(getattr(callback, "payload", "") or "")
         marker = raw[:24]
-        # The utility preset's argument is the one inbound string this gateway
-        # promises never to store. Redact *before* the row exists: the payload
-        # may be a URL or a memo, and a row written first and scrubbed later is
-        # a row that was stored. The tool id alone still answers "what was
-        # tapped" for the operator.
+        # The presets' arguments are the inbound strings this gateway promises
+        # never to store. Redact *before* the row exists: the payload may be a
+        # URL, a memo, a date or a signed token, and a row written first and
+        # scrubbed later is a row that was stored. The tool id alone still
+        # answers "what was tapped" for the operator.
         redacted = utility_service_preset.redact_inbound(callback, getattr(message, "text", "") or raw)
+        if redacted is None:
+            redacted = booking_preset.redact_inbound(callback, getattr(message, "text", "") or raw)
         if redacted is not None:
             marker, payload = redacted
-            raw = "preset:utility:redacted"
+            raw = marker + ":redacted"
         dedupe = "c%d:i%d" % (int(message.contact_id), int(getattr(message, "item_id", 0) or 0))
         try:
             row_id = self.db.execute(
@@ -3688,6 +3742,16 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     @app.exception_handler(GatewayError)
     async def _gateway_error(_request: Request, exc: GatewayError) -> JSONResponse:
         return JSONResponse(exc.to_body(), status_code=exc.status)
+
+    @app.exception_handler(marketplace_errors.MarketplaceError)
+    async def _marketplace_error(_request: Request, exc: marketplace_errors.MarketplaceError) -> JSONResponse:
+        # The marketplace's refusals are part of its contract (`identity_field_refused`
+        # is what tells an integrator the ledger cannot hold a caller), so the code
+        # travels verbatim instead of being folded into a generic 400.
+        return JSONResponse(
+            {"ok": False, "error": exc.code, "detail": exc.detail or exc.code},
+            status_code=exc.status,
+        )
 
     @app.exception_handler(NodeCommandError)
     async def _node_command_error(_request: Request, exc: NodeCommandError) -> JSONResponse:
@@ -4835,6 +4899,93 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             },
         }
 
+    # ── open service catalog ────────────────────────────────────────────────
+    #
+    # Six endpoints: two public GETs (browse, detail) and four operator-only
+    # ones (register, deregister, record a call, export a summary). Every
+    # mutation calls `admin_required` *and* the loopback rule, because a
+    # registration is the operator writing to the directory — the public
+    # catalogue is what a stranger is allowed to read, not what they may
+    # rewrite. `POPOPX_CATALOG_LOCAL_WRITES=0` is the documented relaxation.
+
+    def catalog_local_only(request: Request) -> None:
+        if not gw.config.catalog_local_writes:
+            return
+        host = request.client.host if request.client else ""
+        if not is_loopback_host(host):
+            raise GatewayError(
+                403,
+                "local_writes_only",
+                "catalog writes are accepted from loopback clients only; "
+                "set POPOPX_CATALOG_LOCAL_WRITES=0 to relax this",
+            )
+
+    @app.get("/api/catalog/services")
+    async def catalog_services(category: str = "", pricing: str = "", query: str = "", limit: int = 50) -> Dict[str, Any]:
+        services = catalog_store.list_services(
+            gw.db, category=category or None, pricing=pricing or None, query=query or None, limit=limit
+        )
+        return {"ok": True, "count": len(services), "services": services}
+
+    @app.get("/api/catalog/services/{service_id}")
+    async def catalog_service_detail(service_id: str) -> Dict[str, Any]:
+        service = catalog_store.get_service(gw.db, service_id, include_manifest=True)
+        if service is None:
+            raise not_found("service_not_found", "%r is not in the catalog" % service_id)
+        return {"ok": True, "service": service}
+
+    @app.post("/api/catalog/services")
+    async def catalog_register(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        catalog_local_only(request)
+        body = await json_body(request)
+        raw_manifest = body.get("manifest")
+        if not isinstance(raw_manifest, dict):
+            raise bad_request("manifest_required", "pass {\"manifest\": {…}} with the service descriptor")
+        result = catalog_store.register(
+            gw.db,
+            raw_manifest,
+            replace=bool(body.get("replace")),
+            signature=body.get("signature") or "",
+            quota_calls=body.get("quota_calls"),
+            quota_window_ms=body.get("quota_window_ms"),
+        )
+        return {"ok": True, **result}
+
+    @app.delete("/api/catalog/services/{service_id}")
+    async def catalog_deregister(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        catalog_local_only(request)
+        return catalog_store.remove(gw.db, service_id)
+
+    @app.post("/api/catalog/services/{service_id}/usage")
+    async def catalog_usage_record(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        catalog_local_only(request)
+        body = await json_body(request)
+        claimed = str(body.get("service_id") or "").strip()
+        if claimed and claimed != service_id:
+            raise bad_request(
+                "service_id_mismatch",
+                "the path names %r but the body names %r" % (service_id, claimed),
+            )
+        payload = dict(body)
+        payload["service_id"] = service_id
+        return catalog_metering.record_from_body(gw.db, payload)
+
+    @app.get("/api/catalog/services/{service_id}/usage")
+    async def catalog_usage_summary(
+        service_id: str, request: Request, since_ms: str = "", until_ms: str = "", limit: str = ""
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        since = int_or_none(since_ms) if since_ms else None
+        until = int_or_none(until_ms) if until_ms else None
+        if (since_ms and since is None) or (until_ms and until is None):
+            raise bad_request("range_invalid", "since_ms and until_ms must be integer epoch milliseconds")
+        return catalog_metering.summary(
+            gw.db, service_id, since_ms=since, until_ms=until, limit=clamp_limit(limit or None, 200, 1000)
+        )
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -4850,9 +5001,11 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 #: The only routes that answer without `X-Admin-Token`, and why each is allowed to:
 #: `/healthz` carries no data, `/` is the static console shell, `/h5` and
 #: `/api/v1/verifyH5Auth` authenticate the caller with the per-follower H5 HMAC,
-#: and `/api/v1/workflows/trigger` authenticates with a scoped workflow token that
-#: an operator mints and can revoke. Anything added here is a decision to publish,
-#: so it is written out.
+#: `/api/v1/workflows/trigger` authenticates with a scoped workflow token that
+#: an operator mints and can revoke, and the two `GET /api/catalog/services…`
+#: routes are the read-only directory the open-catalog brief publishes on
+#: purpose (registration stays admin + loopback). Anything added here is a
+#: decision to publish, so it is written out.
 PUBLIC_ROUTE_KEYS = frozenset(
     {
         ("GET", "/healthz"),
@@ -4860,6 +5013,8 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("GET", "/h5/{article_id}"),
         ("POST", "/api/v1/verifyH5Auth"),
         ("POST", "/api/v1/workflows/trigger"),
+        ("GET", "/api/catalog/services"),
+        ("GET", "/api/catalog/services/{service_id}"),
     }
 )
 
@@ -5532,9 +5687,9 @@ def self_test() -> List[str]:
     keys = sorted("%s %s" % (str(row["verb"]).upper(), row["path"]) for row in routes)
     check("the_route_census_reads_the_real_table", len(routes) > 40)
     check("no_verb_and_path_is_registered_twice", len(keys) == len(set(keys)))
-    check("every_api_path_is_under_api_v1",
-          all(key.split(" ", 1)[1].startswith("/api/v1/") for key in keys if " /api/" in key))
-    check("the_public_routes_are_exactly_the_documented_five",
+    check("every_api_path_is_versioned_or_the_documented_catalog",
+          all(key.split(" ", 1)[1].startswith(("/api/v1/", "/api/catalog/")) for key in keys if " /api/" in key))
+    check("the_public_routes_are_exactly_the_documented_set",
           sorted(("%s %s" % (str(row["verb"]).upper(), row["path"]))
                  for row in routes if not row["admin"])
           == sorted("%s %s" % (verb, path) for verb, path in PUBLIC_ROUTE_KEYS))
@@ -6551,6 +6706,10 @@ def http_self_test() -> List[str]:
                 ("POPOPX_PLUGIN_CARDDAV_CONNECTOR", "1"),
                 ("POPOPX_PLUGIN_CALDAV_CONNECTOR", "1"),
                 ("POPOPX_PLUGIN_SLACK_DISCORD", "1"),
+                # TestClient's client host is "testclient", not loopback, so the
+                # local-only catalog write rule has to be relaxed in this fixture
+                # or the four mutation checks below would exercise a 403.
+                ("POPOPX_CATALOG_LOCAL_WRITES", "0"),
             ]
         ),
         encoding="utf-8",
@@ -7181,6 +7340,59 @@ def http_self_test() -> List[str]:
             "a_node_dependent_route_names_the_link_instead_of_500ing",
             [row for row in downed if not row.endswith("503 node_unreachable")],
         )
+
+        # ── the open service catalog over HTTP ──────────────────────────────
+        # The two GETs are public by design; the four operator routes are not.
+        # Registration here relies on the fixture's CATALOG_LOCAL_WRITES=0.
+        catalog_manifest = {
+            "service_id": "http.demo-room",
+            "name": "HTTP 演示会议室",
+            "category": "booking",
+            "capabilities": ["room.availability"],
+            "pricing": "free",
+            "api_version": "v1",
+        }
+        check("the_catalog_browse_answers_without_a_token",
+              client.get("/api/catalog/services").status_code == 200)
+        anonymous_write = client.post("/api/catalog/services", json={"manifest": catalog_manifest})
+        check("a_catalog_write_without_the_token_is_refused", anonymous_write.status_code == 401)
+        registered = client.post(
+            "/api/catalog/services",
+            json={"manifest": catalog_manifest, "quota_calls": 2},
+            headers=headers,
+        )
+        check("the_root_registers_a_service_over_HTTP",
+              registered.status_code == 200 and registered.json().get("created") is True)
+        browsed = client.get("/api/catalog/services?category=booking").json()
+        check("the_registered_service_is_browsable",
+              [entry["service_id"] for entry in browsed["services"]] == ["http.demo-room"])
+        served = client.get("/api/catalog/services/http.demo-room").json()
+        check("the_detail_serves_the_stored_manifest",
+              served["service"]["manifest"].get("service_id") == "http.demo-room")
+        first_use = client.post("/api/catalog/services/http.demo-room/usage",
+                                json={"status_code": 200}, headers=headers)
+        second_use = client.post("/api/catalog/services/http.demo-room/usage",
+                                 json={"status_code": 500}, headers=headers)
+        third_use = client.post("/api/catalog/services/http.demo-room/usage",
+                                json={"status_code": 200}, headers=headers)
+        check("metering_records_then_refuses_at_the_quota",
+              first_use.json().get("recorded") is True and second_use.json().get("recorded") is True
+              and third_use.json().get("allowed") is False and third_use.json().get("recorded") is False)
+        identity_attempt = client.post("/api/catalog/services/http.demo-room/usage",
+                                       json={"contact_id": 42}, headers=headers)
+        check("the_metering_route_refuses_a_caller_identity_by_name",
+              identity_attempt.status_code == 400
+              and identity_attempt.json().get("error") == "identity_field_refused")
+        usage_body = client.get("/api/catalog/services/http.demo-room/usage", headers=headers).json()
+        check("the_usage_summary_counts_exactly_what_was_recorded",
+              usage_body.get("total_calls") == 2 and usage_body.get("by_status") == {"200": 1, "500": 1})
+        check("the_summary_has_no_field_that_could_name_a_caller",
+              "contact_id" not in json.dumps(usage_body) and "queue" not in json.dumps(usage_body))
+        removed_service = client.delete("/api/catalog/services/http.demo-room", headers=headers)
+        check("a_service_is_deregistered_over_HTTP", removed_service.json().get("removed") is True)
+        check("a_removed_service_leaves_the_public_browse",
+              client.get("/api/catalog/services").json().get("services") == [])
+
         gateway.db.close_all()
     finally:
         for key in [k for k in os.environ if k.startswith("POPOPX_")]:
@@ -7231,6 +7443,10 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.plugins.slack_discord_plugin",
     "presets.utility_service",
     "presets.official_channel",
+    "marketplace.manifest",
+    "marketplace.store",
+    "marketplace.metering",
+    "presets.booking_concierge",
 )
 
 

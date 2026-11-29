@@ -9,8 +9,7 @@ gateway objects (a menu, a channel, a few cards) and proves itself with its own
 deployment that never activates a preset, and it keeps every preset auditable
 on a machine with no wheels installed.
 
-Two presets ship today:
-
+Three presets ship today:
 ``utility_service``
     The POPOPX 实用工具服务号. A standard 3x5 two-level menu whose leaves do
     local-only work (URL tracking-parameter scrubbing, a salted memo
@@ -26,6 +25,14 @@ Two presets ship today:
     the channel has rotated) and the three envelopes, and the gateway writes no
     membership, contact or subscriber row. Nobody on the server can say who
     subscribed.
+
+``booking_concierge``
+    The 智能会议室与日程预约演示服务号. Availability queries render a
+    ``slot_options`` card; picking a slot confirms it through a merchant
+    adapter and answers with a signed ``booking_receipt`` voucher. The offer
+    and receipt are HMAC-signed, expiring tokens carrying slot metadata only —
+    no contact, no phone number, no free text — and every click runs under
+    ``zero_retention``.
 
 Activation is explicit and can be done without a browser or a new endpoint::
 
@@ -77,6 +84,12 @@ PRESET_SPECS: Tuple[PresetSpec, ...] = (
         title="POPOPX 官方动态与安全频道",
         description="Read-only encrypted channel, three sealed welcome broadcasts, anonymous subscribe.",
         needs_crypto=True,
+    ),
+    PresetSpec(
+        preset_id="booking_concierge",
+        package="presets.booking_concierge",
+        title="智能会议室与日程预约演示服务号",
+        description="Slot query → signed booking receipt → verifiable voucher, zero-retention, no contact data.",
     ),
 )
 

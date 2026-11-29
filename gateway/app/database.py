@@ -790,6 +790,49 @@ CREATE TABLE IF NOT EXISTS compute_audit (
     principal           TEXT NOT NULL DEFAULT '',
     created_at_ms       INTEGER NOT NULL
 );
+
+-- The open service catalog: one row per service_id, soft-deleted so the usage
+-- ledger never points at a service that vanished from the directory.
+-- `manifest_json` is the canonical manifest the signature (if any) covered.
+CREATE TABLE IF NOT EXISTS catalog_services (
+    service_id          TEXT PRIMARY KEY,
+    schema              TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    category            TEXT NOT NULL,
+    capabilities_json   TEXT NOT NULL DEFAULT '[]',
+    pricing             TEXT NOT NULL,
+    price_per_call_cp   INTEGER,
+    api_version         TEXT NOT NULL,
+    endpoint            TEXT NOT NULL DEFAULT '',
+    public_key          TEXT NOT NULL DEFAULT '',
+    key_algorithm       TEXT NOT NULL DEFAULT '',
+    manifest_json       TEXT NOT NULL,
+    manifest_hash       TEXT NOT NULL,
+    signature           TEXT NOT NULL DEFAULT '',
+    quota_calls         INTEGER,
+    quota_window_ms     INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','removed')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS catalog_services_browse
+    ON catalog_services (status, category, pricing);
+
+-- The anonymous usage ledger. Five columns, on purpose: which service, which
+-- window, which status, how many, when last written. There is nowhere to put
+-- a caller, a queue address or a request body, and `record_from_body` refuses
+-- such fields by name instead of silently dropping them.
+CREATE TABLE IF NOT EXISTS usage_meter (
+    service_id          TEXT NOT NULL,
+    window_start_ms     INTEGER NOT NULL,
+    status_code         INTEGER NOT NULL,
+    calls               INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (service_id, window_start_ms, status_code)
+);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list

@@ -52,8 +52,9 @@ popopx-service-suite/
     ├── Dockerfile
     ├── requirements.txt     fastapi / uvicorn / pydantic / cryptography / httpx / qrcode / websockets
     ├── requirements-dev.txt the same runtime set plus pytest (test adapter only; no launcher reads it)
-    ├── presets/             official presets: utility_service / official_channel (python -m presets)
-    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset unit tests
+    ├── presets/             official presets: utility_service / official_channel / booking_concierge (python -m presets)
+    ├── marketplace/         open service catalog: manifest / store / metering (popopx.service.manifest.v1)
+    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking unit tests
     └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
@@ -70,9 +71,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3549`). What a standard-library-only machine *can* do is
-  run 28 of the 31 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **2861 checks across 28 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3603`). What a standard-library-only machine *can* do is
+  run 32 of the 35 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3029 checks across 32 groups** figure below is, and it is
   not a gateway answering requests.
 - A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
   `127.0.0.1:5225`.
@@ -192,8 +193,10 @@ Measured offline on this machine: `--help`, `--check` and `--dry-run` (including
 all exit 0, both plists pass `plutil -lint`, and the dry-run proves with `cksum` that a
 pre-existing env file survives byte-identical with one `.bak.<utc>` added. `brew`'s Python 3.11.18
 passes the interpreter gate, and a venv built from it with `gateway/requirements.txt` actually
-installed measures **3033 checks across 31 groups, exit 0** on `--self-test` (that run also caught
-an HTTP instrument that goes blind only on the newer starlette — see **Self-test** below).
+installed measured **3033 checks across 31 groups, exit 0** on `--self-test` at the time (counts
+grow with the suite; the current values and the per-tier breakdown are under **Self-test** below;
+that run also caught
+an HTTP instrument that goes blind only on the newer starlette).
 
 The sudo install that really starts the service **was run on this Mac on 2026-11-22**:
 `/Library/LaunchDaemons/com.popopx.gateway.plist` is on disk (root:wheel 0644), `_popopx` exists
@@ -304,13 +307,14 @@ use: without it `/status` reports `configured: false` and queries answer `409 no
 rather than silently reaching out. Each plugin answers `GET <its own prefix>/status`, which is
 what the nine console panels read.
 
-### Official presets (Utility Service Account / Zero-Knowledge Channel)
+### Official presets (Utility Service Account / Zero-Knowledge Channel / Booking Concierge)
 
-`gateway/presets/` ships two out-of-the-box official presets. Neither adds an HTTP route or
+`gateway/presets/` ships three out-of-the-box official presets. None adds an HTTP route or
 changes an existing interface:
 
-- `utility_service` (`popopx_utility_service`): a 3×5, two-level bottom menu (Privacy tools /
-  Security checkup / Ecosystem guides); any tap answers with a `standard`, `receipt` or
+- `utility_service` (`popopx_utility_service`): a two-level bottom menu (3 top items with 3/2/3
+  children — 8 leaves; Privacy tools / Security checkup / Ecosystem guides); any tap answers
+  with a `standard`, `receipt` or
   `security` card. URL tracking-parameter stripping and SHA-256 digests are computed locally,
   the inbound argument is redacted before the `callbacks` row is written, and delivery runs
   under `zero_retention`, wiping the in-memory buffer afterwards — no plaintext lands in any
@@ -321,22 +325,72 @@ changes an existing interface:
   the subscription itself writes no subscription record (the gateway's generic inbound
   callback log is the same as for any text message). Key rotation uses `ku` frames, and a new
   subscriber picks up the handover sealed under the epoch-1 key.
+- `booking_concierge` (`popopx_booking_concierge`, card title 「智能会议室与日程预约演示服务号」):
+  a two-level menu (3 top items, 3/3/2 children — 8 leaves) driving the full
+  `availability_query → slot_options card → booking_confirm → booking_receipt` flow. Every slot
+  button carries a 15-minute HMAC-signed offer token; picking one returns a `receipt`-style
+  signed receipt card (room, slot, merchant confirmation id, receipt fingerprint, validity),
+  and the button on it hands the voucher to a `security` card for verification. The queried
+  date, tokens and receipt fingerprints never touch disk, and delivery runs under
+  `zero_retention`. A deterministic demo merchant is built in (weekday slots 09/11/14/16 at
+  two rooms, plus 10/15 for a schedule coordinator); setting
+  `POPOPX_BOOKING_WEBHOOK_URL` + `POPOPX_BOOKING_WEBHOOK_SECRET` switches to the standard
+  Webhook Adapter — requests carry `X-Popopx-Timestamp` and `X-Popopx-Signature`
+  (HMAC-SHA256(secret, timestamp + "." + body)), answers must be signed too, and an unsigned
+  merchant answer is refused as `adapter_signature_invalid`. The phone client needs no change.
 
 Manage and activate with `python -m presets` (from `gateway/`, reading the same `.env` /
 `POPOPX_ENV_FILE`):
 
 ```bash
 cd gateway
-python -m presets list                                                # the two presets and their dependency status
+python -m presets list                                                # the three presets and their dependency status
 python -m presets activate utility_service                            # store the menu only, push to nobody
 python -m presets activate utility_service --push                     # optional: push to every follower with a session (billed per menu_push)
 python -m presets activate official_channel --relay smp1.example.com  # create the channel and record a relay
+python -m presets activate booking_concierge                          # the meeting-room booking demo menu
 ```
 
 Activation is a database write and nothing else: it starts no node link, registers no worker
 and binds no port, so running it while the service is up is safe. On an interpreter without
 `cryptography`, `official_channel` refuses to activate with a named `CryptoUnavailable` rather
 than degrading to plaintext broadcasts.
+
+## Open service catalog and anonymous usage metering
+
+`gateway/marketplace/` is the catalog layer between third-party services and the gateway. It
+adds no plugin and touches no phone protocol:
+
+- **Service descriptor**: `popopx.service.manifest.v1` is a closed vocabulary (`service_id`,
+  name, `category` ∈ translation/media/booking/ai_tool/utility/other, capability tags,
+  `pricing` ∈ free/per_call/subscription, `api_version`, optional `endpoint` and Ed25519
+  public key). One extra key is refused as `field_unknown`, so a caller identity or a webhook
+  body has nowhere to go. The catalog identity is the canonical-JSON SHA-256 of that manifest
+  (`manifest_hash`); the optional signature verifies against the manifest's own key, which
+  proves key possession only, and refuses by name as `crypto_unavailable` when `cryptography`
+  is missing instead of pretending it verified.
+- **Browsing is public**: `GET /api/catalog/services` (filtered by `category` / `pricing` /
+  `query` / `limit`) and `GET /api/catalog/services/{service_id}` (manifest included) need no
+  token.
+- **Writes are loopback-only by default**: `POST /api/catalog/services` (register/replace),
+  `DELETE …/{service_id}` (deregister, soft delete), `POST …/{service_id}/usage` (record one
+  call) and `GET …/{service_id}/usage` (export the summary) each require the admin token *and*
+  a loopback `request.client.host`, otherwise `403 local_writes_only`;
+  `POPOPX_CATALOG_LOCAL_WRITES=0` is the documented relaxation for deployments behind a
+  reverse proxy. A deregistered service leaves the public browse, but its historical usage
+  summary stays readable.
+- **Anonymous metering**: the `usage_meter` ledger has exactly five columns — `service_id`,
+  window start, status code, call count, last update. The request body is a closed four-key
+  table (`service_id` / `status_code` / `cost` / `enforce_quota`); identity-shaped fields
+  (`contact_id`, `queue_address`, `pairwise_uid`, `prompt` and 15 more names — 19 in all) are
+  refused by name as `identity_field_refused` before any write, instead of being silently
+  dropped — "believed anonymised" is more dangerous than "refused". Each call sums the current
+  window inside the same transaction; over quota answers `allowed:false` and records nothing;
+  `cost` records several calls at once; the summary exports by window and status code, and
+  stays readable after the service is deregistered.
+- The console gained a "service catalog & metering" panel (register, browse, detail, record a
+  call, summary); its API table lines up with the catalog routes, and the route-drift checks
+  stay green in both directions.
 
 ## Open workflow and DAV connectors
 
@@ -463,7 +517,7 @@ token without the required scope gets 403 rather than 401 (`admin_auth.py:205`).
 deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
 also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
 its own shared token (`alert_ops_plugin.py:1216`). The console sends header and query at once
-(`gateway/app/static/index.html:652`–`:654`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:660`–`:662`) so one token works whichever route it lands on.
 Field names below are the ones the handlers read.
 
 ```bash
@@ -575,15 +629,18 @@ the plugin/node layer.
 
 ## API overview
 
-136 routes. The 66 declared in this file's tree are printed by
+142 routes. The 72 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
 `caldav_connector` 6, `slack_discord` 7); they arrive through `include_router`, invisible to
 `--print-routes`, so `every_plugin_*` plus a per-plugin
-`plugin_<id>_answers_status_at_its_own_prefix` cover the second half in the self-test. The
-seven new ones are the three data-lifecycle routes (`GET`/`PUT` policies, `POST` erase) and the
-four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup).
+`plugin_<id>_answers_status_at_its_own_prefix` cover the second half in the self-test. Of the
+declared routes, the three data-lifecycle routes (`GET`/`PUT` policies, `POST` erase), the
+four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup)
+and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
+loopback-admin writes: register, deregister, record a call, export the summary) are the three
+most recent batches.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
@@ -592,11 +649,11 @@ credential with an insufficient scope is 403. The credential is either the root 
 are accepted as `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3634`, `:3756`) instead of each assembling its own header test;
+(`gateway/app/main.py:3688`, `:3820`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
-(`gateway/app/static/index.html:652`–`:654`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:660`–`:662`) so one token works whichever route it lands on.
 Five classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
@@ -625,7 +682,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (58 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (61 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -635,13 +692,13 @@ Both production paths keep that file outside the working copy and **readable onl
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
 line, `install_ubuntu22.sh:326`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
-pointing at it (`config.py:369` honours it), and never a port or an address — process env
-outranks the file's values (`config.py:386-388`), so a second copy in the plist would be a
+pointing at it (`config.py:386` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:395-397`), so a second copy in the plist would be a
 source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
 code-level rule rather than documentation style: `_warn_if_world_readable()`
 (`gateway/app/config.py:117-136`) counts **any** bit outside the owner, so a group-readable
 `0640` earns the same warning as a world-readable `0644`, because any group that can read the
-file can read the bearer token inside it — `config.py:858`
+file can read the bearer token inside it — `config.py:940`
 (`a_group_readable_env_file_warns_too`) is the assertion that pins that.
 
 `load_config()` refuses to start with a sentence rather than a traceback when
@@ -654,7 +711,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 31 groups in total, run in one command:
+Every module ships a `self_test()`; 35 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -666,27 +723,29 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-11-29
+The authoritative count is the last line that command prints. On this machine on 2026-11-30
 `/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
-measured result was **2861 checks across 28 groups**: `app.crypto_service.crypto_self_test` (needs
+measured result was **3029 checks across 32 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running on the same machine inside a venv that has
-`gateway/requirements.txt` installed measured **3033 checks across 31 groups**, and the
-difference is exactly those three groups, the vault's real-cryptography branch, and the
-official channel's wheel-only checks: the runner prints `crypto_self_test 6 checks`,
-`http_self_test 82 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
+`gateway/requirements.txt` installed measured **3218 checks across 35 groups**, and the
+difference is exactly those three groups, the vault's real-cryptography branch, the official
+channel's 18 wheel-only checks, and the 4+2 real-signature checks in
+`marketplace.manifest`/`marketplace.store`: the runner prints `crypto_self_test 6 checks`,
+`http_self_test 93 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
 group, while `app.vault` reports 29 checks with `cryptography` present and only 13 without it
-(16 real seal/open checks are replaced by a named `VaultUnavailable` assertion), so
-`2861 + 6 + 50 + 82 + 16 = 3015`, and `presets.official_channel` adds 45-versus-27 = 18
-decrypt/tamper/rotation checks that only run with the wheel, which is how the total reaches
-3033. The protocol layer is the same 309 checks on both interpreters: without `cryptography`
+(16 real seal/open checks are replaced by a named `VaultUnavailable` assertion),
+`presets.official_channel` is 45-versus-27 (18 decrypt/tamper/rotation checks that only run
+with the wheel), and `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
+34-versus-32, so `3029 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3218`. The protocol layer is the same
+309 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-11-29: the repository `.venv`'s
-3.9.6 (fastapi 0.128.8) and a fresh venv built from `brew`'s Python 3.11.18 (fastapi 0.165.0)
-both measure **3033 checks across 31 groups, exit 0** with the wheels installed, while a
-wheel-less venv from the same 3.11.18 measures **2861 / 28**, group-for-group identical to
+being skipped. Every figure above was re-measured on 2026-11-30: the repository `.venv`'s
+3.9.6 (fastapi 0.128.8) and a venv built from `brew`'s Python 3.11.18 (fastapi 0.165.0)
+both measure **3218 checks across 35 groups, exit 0** with the wheels installed, while a
+wheel-less venv from the same 3.11.18 measures **3029 / 32**, group-for-group identical to
 `/usr/bin/python3`'s 3.9.6.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
@@ -700,7 +759,11 @@ The five data-lifecycle groups are `app.data_lifecycle.policy` (26), `retention`
 checks and cover the four required scenarios directly: in-memory pass-through never reaching
 the database, policy-driven erasure, content-free auditing, and default-deny node permissions;
 the HTTP group added 15 checks that drive the seven new routes from 401/403 to real bodies,
-including read/write separation for a hyphenated scoped token.
+including read/write separation for a hyphenated scoped token; the catalog routes add 11 more:
+anonymous browse, a token-less write at 401, register→filter→detail, quota 2 then refused on
+the 3rd, identity fields refused by name (`identity_field_refused`), a summary that counts by
+status code and carries no field that could name a caller, and deregistration removing the
+service from the public browse.
 The second run was not a formality: `requirements.txt` pins ranges, so the new venv resolved
 fastapi 0.165.0 with starlette 1.10.0, and starlette 1.x no longer flattens an
 `include_router()` into `app.routes` — it keeps one nested `_IncludedRouter` in their place.
@@ -713,7 +776,7 @@ comparing, and both fastapi versions give the same answer. The falsification con
 there: replace `include_router` with a no-op and both versions immediately report
 `every_declared_route_is_actually_mounted`.
 
-The node group (`app.agent_bridge`, now 143 checks) gained 3 in the same version, because the live
+The node group (`app.agent_bridge`, now 145 checks) gained 3 in the same version, because the live
 install hit a class the degraded boot did not cover: when something on 5225 answers with bytes that
 are not HTTP, `websockets` raises `InvalidMessage` — a `WebSocketException`, **not** an `OSError` —
 which passed straight through the handler in `AgentBridge.start()` and took the gateway down. Every
@@ -725,20 +788,34 @@ fallback rather than skipping, so it cannot quietly read true on the configurati
 
 Assertions cover the protocol layer, database, configuration, scoped tokens, encryption at
 rest, billing, cryptography, the node bridge, data lifecycle, compute authorization, the nine
-plugins, cross-implementation cryptography, the two official presets, and the HTTP group
+plugins, the service catalog, cross-implementation cryptography, the three official presets,
+and the HTTP group
 `app.main.http_self_test` — that last one issues real requests
 against the ASGI app, so it can tell a mounted route from a route that merely exists in source.
-The two new groups are `presets.utility_service` (46, identical on both interpreters) and
-`presets.official_channel` (45 with `cryptography`, 27 without): the first pins the 3×5 menu,
-URL tracking-parameter stripping, all three card styles and a byte-wise database scan with a
-control that must be found; the second pins decryption of the three welcome broadcasts, tamper
-refusal, the rotation envelope and "a subscription writes no table".
+The three preset groups are `presets.utility_service` (46, identical on both interpreters),
+`presets.official_channel` (45 with `cryptography`, 27 without) and `presets.booking_concierge`
+(62, identical on both interpreters): the first pins the menu (3 top items with 3/2/3
+children — 8 leaves), URL tracking-parameter stripping, all three card styles and a byte-wise
+database scan with a control that must be found; the second pins decryption of the three
+welcome broadcasts, tamper refusal, the rotation envelope and "a subscription writes no
+table"; the third pins the full `availability_query → booking_confirm → booking_receipt`
+chain, the signed slot and receipt tokens (tamper/expiry/wrong-kind refused one by one) and a
+whole-database byte scan proving no booking token lands on disk.
+
+The three catalog groups are `marketplace.manifest` (34 with `cryptography`, 30 without),
+`marketplace.store` (34-versus-32) and `marketplace.metering` (37, identical on both
+interpreters): the first pins the v1 closed vocabulary, the canonical SHA-256 and optional
+Ed25519 verification; the second pins the idempotent register/replace/soft-delete semantics;
+the third pins "the ledger has exactly five columns" — 19 identity-shaped field names are
+refused by name before any write (the suite names five of them), and `PRAGMA table_info` plus
+a byte-wise scan together prove caller identity, queue address and request body never land on
+disk (the scan carries a visible control that must be found).
 
 `--self-test` stays the only truth gate. The `gateway/tests/` adapter parametrises
 `SELF_TEST_MODULES` and calls the same `self_test()`, uses `importorskip` for
 `crypto_self_test`, `opaque_invite_self_test` and `http_self_test` to keep the runner's
 SKIPPED semantics, then calls `assert_routes_are_gated()` once; it does not copy a single
-assertion. Three dedicated files bypass `self_test()` and re-prove the four scenarios at the
+assertion. Five dedicated files bypass `self_test()` and re-prove the four scenarios at the
 API level: `test_data_lifecycle.py` (9 cases) scans every `*.db*` file byte-wise with an
 ephemeral control that does reach disk, proves a failed delivery still wipes and audits
 `reject`, and proves erasure is idempotent with a fixed audit column set;
@@ -752,13 +829,25 @@ stripping from a menu tap and from a typed command, all three card styles
 real keys plus tamper/AAD refusal, and an unchanged database hash across a subscription — the
 outer fake's `__getattr__` admits only the delivery and channel-material entry points, so
 touching any other method turns it red.
+`test_marketplace.py` (7 cases) re-proves the catalog and anonymous metering: a
+register→filter→detail→soft-delete round trip, an identical manifest registered twice adding
+no row, quota 2 then refused on the 3rd while a forced record still writes, exact `by_status`
+counts, four identity-shaped fields (`contact_id`/`queue_address`/`pairwise_uid`/`prompt`)
+refused by name plus an unknown field, and finally a `PRAGMA` column census (exactly five
+columns) with a byte-wise scan carrying a visible control proving the caller sentinel is
+absent from every `*.db*` file;
+`test_booking.py` (6 cases) walks the booking loop at the API level: menu→slot card→button→
+signed receipt card→voucher card, tampered/expired/wrong-kind tokens each returning a named
+error code, a zero-retention tap writing no cards or outbox rows, and the Webhook adapter's
+request to a fake merchant HMAC-signed with no contact, queue or UID in the body, while an
+unsigned merchant answer is refused.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 31 groups green, no SKIPPED (3033 here)
-../.venv/bin/python -m pytest                                # 66 passed: 31 adapter + 35 dedicated cases (lifecycle 9, compute 13, presets 13)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 35 groups green, no SKIPPED (3218 here)
+../.venv/bin/python -m pytest                                # 83 passed: 35 adapter + 48 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6)
 ```
 
 ### Remote CI (GitHub Actions)
@@ -768,11 +857,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 31 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3033 checks passed across 31 groups` with no
-  `group(s) skipped`, and pytest `66 passed`.
+  requires the self-test line `3218 checks passed across 35 groups` with no
+  `group(s) skipped`, and pytest `83 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `2861 checks passed across 28 groups` with exactly 3 named SKIPPED groups
+  `3029 checks passed across 32 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
   `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly

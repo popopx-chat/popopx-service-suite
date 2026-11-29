@@ -353,6 +353,14 @@ var API = {
   voucherRedeem:["POST", "/api/v1/vouchers/redeem"],
   h5Auth:       ["POST", "/api/v1/verifyH5Auth"],
 
+  /* —— 开放服务目录 —— */
+  catalogList:    ["GET", "/api/catalog/services"],
+  catalogGet:     ["GET", "/api/catalog/services/{service_id}"],
+  catalogRegister:["POST", "/api/catalog/services"],
+  catalogRemove:  ["DELETE", "/api/catalog/services/{service_id}"],
+  catalogUsage:   ["GET", "/api/catalog/services/{service_id}/usage"],
+  catalogRecord:  ["POST", "/api/catalog/services/{service_id}/usage"],
+
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],
   pluginStatus: ["GET", "/api/v1/plugins/{plugin_id}/status"],
@@ -498,6 +506,7 @@ var NAV = [
       { k: "articles", n: "图文与 H5" }
   ] },
   { grp: "频道", items: [{ k: "channels", n: "频道与密钥轮换" }] },
+  { grp: "开放生态", items: [{ k: "catalog", n: "服务目录与计量" }] },
   { grp: "计费", items: [
       { k: "billing", n: "账户与流水" },
       { k: "vouchers", n: "算力激活码" }
@@ -4156,7 +4165,160 @@ VIEWS.tokens = function (host) {
 };
 
 /* ======================================================================== *
- * 6j. 隐私运行时：数据生命周期与算力授权
+ * 6j. 开放服务目录与匿名用量计量
+ * ======================================================================== */
+
+VIEWS.catalog = function (host) {
+  var browseS = section("服务目录", "公开只读：任何客户端都可浏览；上架、下架与计量写入仅限本机管理员");
+  var regS = section("本地开发者上架", "manifest 按 popopx.service.manifest.v1 校验；替换已有条目需显式勾选");
+  var meterS = section("匿名用量计量", "账本只有 service_id、时间窗、调用次数与状态码；身份与正文类字段会被拒绝");
+  [browseS, regS, meterS].forEach(function (s) { host.appendChild(s.node); });
+
+  /* —— 浏览 —— */
+  var catSel = sel([["", "全部分类"], ["translation", "translation"], ["media", "media"],
+    ["booking", "booking"], ["ai_tool", "ai_tool"]], { class: "in mini" });
+  var priceSel = sel([["", "全部定价"], ["free", "free"], ["per_call", "per_call"],
+    ["subscription", "subscription"]], { class: "in mini" });
+  var qIn = inp({ placeholder: "按名称 / id / 描述搜索", class: "in mini" });
+  browseS.body.appendChild(h("div", { class: "row" }, catSel, priceSel, qIn,
+    btn("搜索", function () { return loadList(); }, { tone: "mini" }),
+    btn("重新读取", function () { return loadList(); }, { tone: "mini gho" })));
+  var listOut = h("div"), detailOut = h("div");
+  browseS.body.appendChild(listOut);
+  browseS.body.appendChild(detailOut);
+
+  function loadList() {
+    var query = {};
+    if (catSel.value) query.category = catSel.value;
+    if (priceSel.value) query.pricing = priceSel.value;
+    if (qIn.value.trim()) query.query = qIn.value.trim();
+    return call("catalogList", { query: query }).then(function (r) {
+      clear(listOut);
+      listOut.appendChild(tableOf([
+        { label: "service_id", get: function (s) { return h("span", { class: "mono", text: s.service_id }); } },
+        { label: "名称", get: function (s) { return h("b", { text: s.name }); } },
+        { label: "分类", get: function (s) { return chip(s.category, "i"); } },
+        { label: "定价", get: function (s) {
+            return chip(s.pricing, s.pricing === "free" ? "g" : "");
+          } },
+        { label: "单价", get: function (s) {
+            return s.price_per_call_cp === null || s.price_per_call_cp === undefined
+              ? h("span", { class: "nil", text: "—" }) : h("span", { class: "num", text: fmtInt(s.price_per_call_cp) + " CP" });
+          } },
+        { label: "签名", get: function (s) { return chip(s.signed ? "已签" : "未签", s.signed ? "g" : "w"); } },
+        { label: "配额", get: function (s) {
+            if (!s.quota_calls) return "不限";
+            return fmtInt(s.quota_calls) + " / " + Math.round(s.quota_window_ms / 60000) + " 分钟";
+          } },
+        { label: "操作", get: function (s) {
+            return h("span", { class: "row" },
+              btn("详情", function () {
+                return call("catalogGet", { params: { service_id: s.service_id } }).then(function (r) {
+                  meterIn.value = s.service_id;
+                  loadUsage();
+                  return detailBox(r.service);
+                });
+              }, { tone: "mini", out: function () { return detailOut; } }),
+              btn("用量", function () {
+                meterIn.value = s.service_id;
+                return loadUsage().then(function () { return null; });
+              }, { tone: "mini gho", out: function () { return detailOut; } }),
+              btn("下架", function () {
+                return call("catalogRemove", { params: { service_id: s.service_id } })
+                  .then(function (r) { loadList(); return r; });
+              }, { tone: "mini dan", out: function () { return detailOut; },
+                   confirm: "下架后浏览与详情不再返回该服务；确认？" }));
+          } }
+      ], r.services || [], "（目录为空：在下方粘贴 manifest 上架第一个服务）"));
+      return r;
+    });
+  }
+
+  function detailBox(s) {
+    return h("div", { class: "result" },
+      h("div", { class: "rh" }, h("b", { text: s.name }), chip(s.service_id, "i"),
+        h("span", { class: "grow" }), chip(s.signed ? "签名有效" : "未签名", s.signed ? "g" : "w")),
+      h("div", { class: "rb" }, kv([
+        ["描述", s.description || "—"],
+        ["能力", (s.capabilities || []).map(function (c) { return chip(c, ""); })],
+        ["版本", h("span", { class: "mono", text: s.api_version })],
+        ["endpoint", h("span", { class: "mono", text: s.endpoint || "（未声明）" })],
+        ["公钥", h("span", { class: "mono", text: s.public_key ? short(s.public_key, 12, 8) : "—" })],
+        ["算法", h("span", { class: "mono", text: s.key_algorithm || "—" })],
+        ["manifest 哈希", h("span", { class: "mono", text: s.manifest_hash })],
+        ["manifest", pretty(s.manifest || {}, "mini")]
+      ])));
+  }
+
+  /* —— 上架 —— */
+  var mfIn = area({ rows: 10, class: "in mono", spellcheck: "false",
+    placeholder: '{\n  "schema": "popopx.service.manifest.v1",\n  "service_id": "demo.translate",\n  "name": "示例翻译",\n  "category": "translation",\n  "capabilities": ["translate.text"],\n  "pricing": "free",\n  "api_version": "1"\n}' });
+  var replaceCk = chk("替换已有条目（同 service_id）", false);
+  var quotaIn = inp({ type: "number", min: "1", placeholder: "quota_calls（留空不限）", class: "in mini" });
+  var windowIn = inp({ type: "number", min: "1", placeholder: "quota_window_ms（默认 86400000）", class: "in mini" });
+  regS.body.appendChild(field("manifest（JSON）", mfIn, "service_id 与 manifest 哈希由网关计算，不要填签名"));
+  regS.body.appendChild(h("div", { class: "row", style: "margin-top:10px" },
+    replaceCk.node, h("span", { class: "grow" }), quotaIn, windowIn,
+    btn("校验并上架", function () {
+      var manifest;
+      try { manifest = JSON.parse(mfIn.value); }
+      catch (e) { toast("manifest 不是合法 JSON：" + e.message, "bad"); return null; }
+      var body = { manifest: manifest, replace: replaceCk.get() };
+      if (quotaIn.value) body.quota_calls = n(quotaIn.value);
+      if (windowIn.value) body.quota_window_ms = n(windowIn.value);
+      return call("catalogRegister", { body: body }).then(function (r) {
+        loadList();
+        return r;
+      });
+    }, { tone: "pri", out: function () { return detailOut; } })));
+
+  /* —— 计量 —— */
+  var meterIn = inp({ placeholder: "service_id", class: "in mono" });
+  var statusIn = inp({ type: "number", value: "200", min: "100", max: "599", class: "in mini" });
+  var costIn = inp({ type: "number", value: "1", min: "1", max: "1000", class: "in mini" });
+  var enforceCk = chk("超配额时拒绝（enforce_quota）", true);
+  meterS.body.appendChild(h("div", { class: "row" },
+    meterIn, statusIn, costIn, enforceCk.node, h("span", { class: "grow" }),
+    btn("记一次调用", function () {
+      return call("catalogRecord", { params: { service_id: meterIn.value.trim() },
+        body: { status_code: n(statusIn.value), cost: n(costIn.value), enforce_quota: enforceCk.get() } })
+        .then(function (r) { loadUsage(); return r; });
+    }, { tone: "pri", out: function () { return detailOut; } }),
+    btn("读取汇总", function () {
+      return loadUsage().then(function () { return null; });
+    }, { tone: "gho", out: function () { return detailOut; } })));
+  var usageOut = h("div");
+  meterS.body.appendChild(usageOut);
+
+  function loadUsage() {
+    var serviceId = meterIn.value.trim();
+    if (!serviceId) { toast("先填写 service_id（可在目录行点「用量」）", "bad"); return Promise.resolve(null); }
+    return call("catalogUsage", { params: { service_id: serviceId }, query: { limit: 50 } })
+      .then(function (r) {
+        clear(usageOut);
+        var states = Object.keys(r.by_status || {}).map(function (code) {
+          return chip("HTTP " + code + " × " + fmtInt(r.by_status[code]), code === "200" ? "g" : "w");
+        });
+        usageOut.appendChild(h("div", { class: "row", style: "margin:10px 0" },
+          chip("总调用 " + fmtInt(r.total_calls), "i"),
+          r.quota_calls ? chip("配额 " + fmtInt(r.quota_calls) + " / " +
+            Math.round(r.quota_window_ms / 60000) + " 分钟", "") : chip("未设配额", ""),
+          states));
+        usageOut.appendChild(tableOf([
+          { label: "时间窗起点", get: function (w) { return localDate(w.window_start_ms); } },
+          { label: "状态码", get: function (w) { return String(w.status_code); } },
+          { label: "调用次数", get: function (w) { return h("span", { class: "num", text: fmtInt(w.calls) }); } },
+          { label: "最近更新", get: function (w) { return ago(w.updated_at_ms); } }
+        ], r.windows || [], "（该服务还没有用量记录）"));
+        return r;
+      });
+  }
+
+  loadList().catch(function (e) { renderError(listOut, e); });
+};
+
+/* ======================================================================== *
+ * 6k. 隐私运行时：数据生命周期与算力授权
  * ======================================================================== */
 
 VIEWS.runtime = function (host) {

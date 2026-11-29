@@ -69,7 +69,15 @@ def _activate(args: argparse.Namespace) -> int:
     try:
         gateway = Gateway(config)
         module = load_preset(args.preset)
-        if args.preset == "utility_service":
+        if args.preset == "official_channel":
+            result = module.activate(
+                gateway.eco,
+                relay=args.relay,
+                channel_id=args.channel_id or module.CHANNEL_ID,
+            )
+        else:
+            # Both remaining presets are menu presets: store the revision and
+            # offer the same optional push.
             result = module.activate(gateway.eco)
             if args.push:
                 try:
@@ -80,12 +88,6 @@ def _activate(args: argparse.Namespace) -> int:
                 except Exception as exc:  # noqa: BLE001 — the menu is stored; the push is a bonus
                     result["pushed"] = False
                     result["push_error"] = "%s: %s" % (type(exc).__name__, exc)
-        else:
-            result = module.activate(
-                gateway.eco,
-                relay=args.relay,
-                channel_id=args.channel_id or module.CHANNEL_ID,
-            )
         _print(result)
         return 0 if result.get("ok", True) else 1
     except PresetError as exc:

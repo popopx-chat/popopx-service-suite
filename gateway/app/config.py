@@ -345,6 +345,9 @@ class Config:
     web3_evm_rpc_url: str
     web3_solana_rpc_url: str
     web3_poll_interval_seconds: int
+    catalog_local_writes: bool
+    booking_webhook_url: str
+    booking_webhook_secret: str
     log_level: str
     warnings: List[str] = field(default_factory=list)
 
@@ -524,9 +527,22 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         web3_evm_rpc_url=_as_url(source, _ENV_PREFIX + "WEB3_EVM_RPC_URL", "https://eth.llamarpc.com", ["http", "https"]),
         web3_solana_rpc_url=_as_url(source, _ENV_PREFIX + "WEB3_SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com", ["http", "https"]),
         web3_poll_interval_seconds=_as_int(source, _ENV_PREFIX + "WEB3_POLL_INTERVAL_SECONDS", 30, minimum=5),
+        catalog_local_writes=_as_bool(source, _ENV_PREFIX + "CATALOG_LOCAL_WRITES", True),
+        booking_webhook_url=_as_url(source, _ENV_PREFIX + "BOOKING_WEBHOOK_URL", "", ["http", "https"]),
+        booking_webhook_secret=_as_str(source, _ENV_PREFIX + "BOOKING_WEBHOOK_SECRET"),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         warnings=warnings,
     )
+
+    # A webhook URL without the HMAC secret means the merchant cannot tell a
+    # real booking request from a forged one, and a secret without a URL means
+    # the operator believes a merchant is wired in when the demo adapter is
+    # still answering. Both are silent misconfigurations, so neither loads.
+    if bool(config.booking_webhook_url) != bool(config.booking_webhook_secret):
+        raise ConfigError(
+            "POPOPX_BOOKING_WEBHOOK_URL and POPOPX_BOOKING_WEBHOOK_SECRET must be set together "
+            "or left both empty (empty selects the built-in demo adapter)"
+        )
 
     if plugins.alert_ops and not config.alert_webhook_token:
         config.warnings.append(
@@ -901,6 +917,18 @@ def self_test() -> List[str]:
     check("the_public_rpc_defaults_are_two_chain_endpoints", three_lines.web3_evm_rpc_url == "https://eth.llamarpc.com" and three_lines.web3_solana_rpc_url == "https://api.mainnet-beta.solana.com")
     check("the_meter_defaults_match_the_published_price_list", [three_lines.billing.per_card, three_lines.billing.per_menu_push, three_lines.billing.per_key_rotation, three_lines.billing.per_ai_message, three_lines.billing.per_alert, three_lines.billing.per_sso_login, three_lines.billing.per_poll, three_lines.billing.per_web3_event, three_lines.billing.per_workflow_event, three_lines.billing.per_carddav_query, three_lines.billing.per_caldav_query, three_lines.billing.per_slack_discord_event] == [1, 1, 2, 5, 2, 1, 1, 1, 1, 1, 1, 1])
     check("sso_defaults_are_a_three_minute_login", three_lines.sso_ttl_seconds == 180 and three_lines.sso_poll_interval_ms == 2000)
+
+    # ── 9b. the catalog and the booking adapter ─────────────────────────────
+    check("catalog_registration_writes_default_to_local_only", three_lines.catalog_local_writes is True)
+    check("the_catalog_local_write_rule_can_be_relaxed_explicitly", load({"POPOPX_CATALOG_LOCAL_WRITES": "0"}).catalog_local_writes is False)
+    check("the_booking_webhook_is_disabled_by_default",
+          three_lines.booking_webhook_url == "" and three_lines.booking_webhook_secret == "")
+    check("a_booking_webhook_url_without_its_secret_is_refused",
+          "must be set together" in refusal("must be set together", lambda: load({"POPOPX_BOOKING_WEBHOOK_URL": "https://merchant.example.test/hook"})))
+    check("a_booking_webhook_secret_without_its_url_is_refused",
+          "must be set together" in refusal("must be set together", lambda: load({"POPOPX_BOOKING_WEBHOOK_SECRET": "s" * 32})))
+    paired = load({"POPOPX_BOOKING_WEBHOOK_URL": "https://merchant.example.test/hook", "POPOPX_BOOKING_WEBHOOK_SECRET": "s" * 32})
+    check("a_complete_booking_webhook_pair_loads", paired.booking_webhook_url.startswith("https://") and paired.booking_webhook_secret == "s" * 32)
 
     # ── 10. warnings: the settings that run, but not as the operator means ──
     check("alert_ops_without_a_webhook_token_warns_and_says_401", any("ALERT_WEBHOOK_TOKEN" in w and "401" in w for w in load({"POPOPX_ALERT_WEBHOOK_TOKEN": None}).warnings))
