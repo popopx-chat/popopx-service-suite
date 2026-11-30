@@ -54,7 +54,8 @@ popopx-service-suite/
     ├── requirements-dev.txt the same runtime set plus pytest (test adapter only; no launcher reads it)
     ├── presets/             official presets: utility_service / official_channel / booking_concierge (python -m presets)
     ├── marketplace/         open service catalog: manifest / store / metering (popopx.service.manifest.v1)
-    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking unit tests
+    ├── connectors/          commercial connectors: payment_adapter / commerce_adapter / docs_adapter
+    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs unit tests
     └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
@@ -71,9 +72,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3603`). What a standard-library-only machine *can* do is
-  run 32 of the 35 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3152 checks across 34 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3636`). What a standard-library-only machine *can* do is
+  run 37 of the 40 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3271 checks across 37 groups** figure below is, and it is
   not a gateway answering requests.
 - A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
   `127.0.0.1:5225`.
@@ -171,7 +172,7 @@ Three choices **deliberately diverge from Ubuntu**, and the script prints all th
    only it set those headers, or you do not use `--lan`. The script never touches a firewall
    rule.
 3. `src` is installed as `root:wheel 0755` and **deliberately not chowned to the service
-   account** (diverging from `install_ubuntu22.sh:309`): a daemon should not be able to edit
+   account** (diverging from `install_ubuntu22.sh:484`): a daemon should not be able to edit
    its own code. The price is that the logs are private too — launchd creates
    `gateway.err.log`/`gateway.out.log` under `Umask 077`, owner `_popopx`, mode 0600, so
    reading them takes sudo, which is the same posture as reading the journal on Ubuntu.
@@ -468,6 +469,84 @@ All four connectors ship disabled and need configuration first; the console's
   covers signing, charging/refund, workspace updates and audit against a local HTTP receiver,
   but **no real Slack or Discord workspace has been contacted**.
 
+## Commercial connectors: payments, commerce orders, docs/sheets sync
+
+The three adapters under `gateway/connectors/` add no plugin and change no phone protocol; the
+console's "Commercial connectors" panel is their management surface. All three only write to
+the database and sign locally; the one outbound path (docs push) goes through
+`app.connectors.request_pinned` (no redirects, no proxy, DNS checked before connecting). The
+two inbound webhooks are **public** routes — a payment provider or a shop does not hold the
+operator's token, so the request signature *is* the authentication.
+
+**Payments (`payment_adapter`)**
+- `POST /api/v1/connectors/payment/checkout` builds a "支付确认" card: amount and currency,
+  POPX-CP credits or a subscription plan, an expiry, and a button that opens the merchant's
+  hosted checkout. A session holds only those facts plus an optional internal `contact_id` —
+  there is no column for a name, PAN, expiry date, CVV or billing address, and the card body
+  says so ("this service does not store card numbers, expiry dates or CVVs"). At least one of
+  credits/plan is required (`settlement_required`).
+- `POST /api/v1/connectors/payment/webhook` takes the provider's settlement event:
+  `Stripe-Signature` (`t=<seconds>,v1=<hex>`) or `X-Popopx-Signature` (`t=<ms>,v1=<hex>`),
+  HMAC-SHA256 over `timestamp + "." + exact bytes`. The timestamp is inside the signed bytes,
+  so a delivery outside the five-minute window is `signature_stale`. The event id is the
+  primary key of `payment_events`, and the POPX-CP grant is keyed by the **session** id, so a
+  provider retrying with a fresh event id still gets `credits_granted: 0`. Success events grant
+  credits or activate the plan; failure events only mark the session `failed`; an amount or
+  currency mismatch is `payment_mismatch`.
+- `POST /api/v1/admin/connectors/payment/refund` needs **two credentials**: the root admin
+  token and an HMAC of the exact body under `POPOPX_PAYMENT_WEBHOOK_SECRET`
+  (`X-Popopx-Signature`). Full and partial refunds return a "退款回执" card; POPX-CP comes back
+  through `BillingService.clawback` — a consume clamped at the balance, not a negative grant —
+  and the receipt records both the proportional ask and what the balance could actually
+  return. Three read routes (session list/detail, refund list) feed the console.
+
+**Commerce orders (`commerce_adapter`)**
+- SKU registration/sync (id, name, price, stock status; re-registering replaces) and a standard
+  product card; the list hides inactive SKUs unless `include_inactive=1`. Creating an order
+  returns a `pending_payment` order, the product card and a `pxaa1.` receipt minted by
+  `ActionApprovalGate`; the receipt is bound to this order's task id.
+- `POST .../orders/{order_id}/confirm` must present that receipt: missing, forged or
+  cross-order receipts are refused before anything is popped or executed
+  (`approval_refused` over HTTP, with the gate's own `receipt_mismatch` in the detail), and a
+  genuine one is consumed exactly once.
+  Settlement arrives from two paths: the payment adapter's reconciliation hook (matched by
+  `order_id`) or a signed Shopify/WooCommerce webhook; only then does the order move from
+  `pending_payment` to `paid`. `fulfill`/`refund` follow the one-way machine
+  `paid → fulfilled → refunded`, `pending_payment → cancelled`; an out-of-order move is
+  `order_status_transition`.
+- `POST /api/v1/connectors/commerce/webhook`: Shopify signs with `X-Shopify-Hmac-Sha256`,
+  WooCommerce with `X-WC-Webhook-Signature`, both base64 HMAC-SHA256 over the exact body.
+  Neither carries a timestamp, so deliveries are deduplicated by delivery id in
+  `commerce_events`, and one-way transitions mean a replayed body cannot move an order twice.
+  The parser reads only the order reference and the topic/status; names, addresses and phone
+  numbers in the body never enter the parse path and have no column to land in.
+
+**Docs/sheets sync (`docs_adapter`)**
+- A receiver (`google_sheets` / `notion` / `generic`) is just a kind, a URL and a signing
+  secret; with `POPOPX_VAULT_KEY` set both URL and secret are stored as `vault1:` ciphertext,
+  and the list route never returns the secret. The host must appear **exactly** in
+  `POPOPX_CONNECTOR_ALLOWED_DOMAINS` (bare hosts only — schemes, wildcards and credentials are
+  refused when the config loads), and every push/pull re-checks the stored URL against the
+  list.
+- `POST .../receivers/{receiver_id}/push` strips PII **unconditionally** from booking receipts,
+  form tallies and metering summaries: keys named `email`/`phone`/`card_number`/`address`/`cvc`
+  are dropped whole, and values are scrubbed by shape (e-mail, phone, 13–19-digit card runs,
+  18-character id numbers) before the payload is serialised, signed
+  (`X-Popopx-Timestamp` + `X-Popopx-Signature` over `timestamp + "." + body`) and sent; a
+  non-2xx answer is recorded as `docs_push_rejected`.
+- `POST .../receivers/{receiver_id}/pull` reads a structured document
+  (`{"menus":[{title, entries:[…]}]}` or a flat `{"entries":[…]}`), runs the same PII filter,
+  and builds the two-level dynamic menu the client accepts (at most 3 top items, 5 sub-items
+  each, 80-character titles); a larger shape is `docs_menu_invalid`, entry URLs face the same
+  allowlist, and the menu is handed to `menu_sink`.
+- `docs_sync_log` stores the receiver id, time, direction, entry count and a status word —
+  never the entries, the body or the URL.
+
+Only three keys are involved: `POPOPX_PAYMENT_WEBHOOK_SECRET`,
+`POPOPX_COMMERCE_WEBHOOK_SECRET` (the matching webhook answers `webhook_not_configured` when
+unset) and `POPOPX_CONNECTOR_ALLOWED_DOMAINS`. Of this batch's 19 routes, every one except the
+two webhooks uses the unified admin credential, and the refund route additionally requires root.
+
 ## Secrets at rest, scoped tokens and signed alert intake
 
 All three controls leave an existing deployment unchanged: the vault and the alert signature
@@ -708,7 +787,7 @@ the plugin/node layer.
 
 ## API overview
 
-149 routes. The 79 declared in this file's tree are printed by
+168 routes. The 98 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -719,12 +798,17 @@ declared routes, the three data-lifecycle routes (`GET`/`PUT` policies, `POST` e
 four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup)
 and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
 loopback-admin writes: register, deregister, record a call, export the summary) were the
-previous batches. This batch adds seven more: the review view
+previous batches. The previous batch added seven: the review view
 `GET /api/v1/admin/catalog/services` (root-only, including drafts/rejects/suspensions/
 tombstones), `POST /api/catalog/services/{service_id}/lifecycle` (owner submits for review)
 and `…/review` (root-only verdict), plus the four `/api/v1/admin/service-tokens*` routes
-(list, mint, audit, revoke). The public set is unchanged: the two catalog `GET`s remain the
-only token-free data routes.
+(list, mint, audit, revoke). This batch adds nineteen: six payment (session create/list/detail,
+refund list, the public signed webhook, the root-only two-credential refund), eight commerce
+(SKU upsert/list, order create/list/confirm/fulfill/refund, the public shop webhook) and five
+docs (receiver register/list/toggle, push, pull). Nine routes are public: the two catalog
+`GET`s remain the only token-free data reads, this batch's two webhooks authenticate with the
+provider's HMAC (no admin token), and the other five are pages, health, and the device-signed
+and workflow-token entries.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
@@ -737,18 +821,20 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3728`, `:3906`) instead of each assembling its own header test;
+(`gateway/app/main.py:3760`, `:3946`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
-(`gateway/app/static/index.html:667`–`:669`) so one token works whichever route it lands on.
-Five classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
+(`gateway/app/static/index.html:691`–`:693`) so one token works whichever route it lands on.
+Six classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
 scope-checked), for which the admin token is meaningless; plugin paths ending in `/webhook`,
 `/verify` or `/callback` skip the token (they carry a per-source token or a back-to-back
-caller); and `GET /api/v1/plugins/sso/sessions/{id}` is exempt because the scan page has to
-poll it before any login state exists.
+caller); `GET /api/v1/plugins/sso/sessions/{id}` is exempt because the scan page has to
+poll it before any login state exists; and the two `/api/v1/connectors/**/webhook` routes serve
+the payment provider or the shop, which hold only their own webhook signing secret — a failed
+verification is `signature_missing`/`signature_invalid`.
 
 Errors are always `{"ok": false, "error": "<code>", "detail": "…"}`, and the HTTP code is
 chosen by the operational action it implies:
@@ -770,7 +856,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (61 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (64 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -778,15 +864,15 @@ orchestrator wins).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
-line, `install_ubuntu22.sh:326`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
+line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
-pointing at it (`config.py:386` honours it), and never a port or an address — process env
-outranks the file's values (`config.py:395-397`), so a second copy in the plist would be a
+pointing at it (`config.py:422` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:431-433`), so a second copy in the plist would be a
 source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
 code-level rule rather than documentation style: `_warn_if_world_readable()`
-(`gateway/app/config.py:117-136`) counts **any** bit outside the owner, so a group-readable
+(`gateway/app/config.py:118-137`) counts **any** bit outside the owner, so a group-readable
 `0640` earns the same warning as a world-readable `0644`, because any group that can read the
-file can read the bearer token inside it — `config.py:940`
+file can read the bearer token inside it — `config.py:1006`
 (`a_group_readable_env_file_warns_too`) is the assertion that pins that.
 
 `load_config()` refuses to start with a sentence rather than a traceback when
@@ -799,7 +885,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 37 groups in total, run in one command:
+Every module ships a `self_test()`; 40 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -813,12 +899,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-11-30
 `/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
-measured result was **3152 checks across 34 groups**: `app.crypto_service.crypto_self_test` (needs
+measured result was **3271 checks across 37 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running on the same machine inside a venv that has
-`gateway/requirements.txt` installed measured **3341 checks across 37 groups**, and the
+`gateway/requirements.txt` installed measured **3460 checks across 40 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the official
 channel's 18 wheel-only checks, and the 4+2 real-signature checks in
 `marketplace.manifest`/`marketplace.store`: the runner prints `crypto_self_test 6 checks`,
@@ -827,13 +913,13 @@ group, while `app.vault` reports 29 checks with `cryptography` present and only 
 (16 real seal/open checks are replaced by a named `VaultUnavailable` assertion),
 `presets.official_channel` is 45-versus-27 (18 decrypt/tamper/rotation checks that only run
 with the wheel), and `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
-52-versus-50, so `3152 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3341`. The protocol layer is the same
+52-versus-50, so `3271 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3460`. The protocol layer is the same
 309 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-11-30: the repository `.venv`'s
 3.9.6 (fastapi 0.128.8) and a venv built from `brew`'s Python 3.11.18 (fastapi 0.165.0)
-both measure **3341 checks across 37 groups, exit 0** with the wheels installed, while a
-wheel-less venv from the same 3.11.18 measures **3152 / 34**, group-for-group identical to
+both measure **3460 checks across 40 groups, exit 0** with the wheels installed, while a
+wheel-less venv from the same 3.11.18 measures **3271 / 37**, group-for-group identical to
 `/usr/bin/python3`'s 3.9.6.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
@@ -876,19 +962,19 @@ fallback rather than skipping, so it cannot quietly read true on the configurati
 
 Assertions cover the protocol layer, database, configuration, scoped tokens, encryption at
 rest, billing, cryptography, the node bridge, data lifecycle, compute authorization, the nine
-plugins, the service catalog, the high-risk action gate, cross-implementation cryptography, the
-three official presets,
-and the HTTP group
+plugins, the service catalog, the high-risk action gate, the three commercial connectors,
+cross-implementation cryptography, the three official presets, and the HTTP group
 `app.main.http_self_test` — that last one issues real requests
 against the ASGI app, so it can tell a mounted route from a route that merely exists in source.
-This batch's two groups are `security.scoped_acl` (51, identical on both interpreters) and
-`presets.action_approval` (42, identical on both interpreters): the first pins the closed six
-scopes, "a `pxs_` token stores only the SHA-256 and a 16-character prefix", the cross-service
-and cross-plugin denial matrix, and the audit table's exact 8 columns (no column can hold a
-caller or a body); the second pins the canonical `popopx.agent.task.v1` JSON and the
-`::POPOPX_AGENT::v1::` marker, byte-exact receipt verification, one-shot consumption,
-failure-closed expiry/restart, and a byte-wise database scan proving pending state stays in
-memory (with a control that must be found).
+The previous batch's two groups are `security.scoped_acl` (51, identical on both interpreters)
+and `presets.action_approval` (44, identical on both interpreters): the first pins the closed
+six scopes, "a `pxs_` token stores only the SHA-256 and a 16-character prefix", the
+cross-service and cross-plugin denial matrix, and the audit table's exact 8 columns (no column
+can hold a caller or a body); the second pins the canonical `popopx.agent.task.v1` JSON and the
+`::POPOPX_AGENT::v1::` marker, byte-exact receipt verification, one-shot consumption, the
+receipt-to-task binding (a receipt for another order is refused as `receipt_mismatch` before
+anything is popped), failure-closed expiry/restart, and a byte-wise database scan proving
+pending state stays in memory (with a control that must be found).
 The three preset groups are `presets.utility_service` (46, identical on both interpreters),
 `presets.official_channel` (45 with `cryptography`, 27 without) and `presets.booking_concierge`
 (62, identical on both interpreters): the first pins the menu (3 top items with 3/2/3
@@ -911,11 +997,24 @@ refused by name before any write (the suite names five of them), and `PRAGMA tab
 a byte-wise scan together prove caller identity, queue address and request body never land on
 disk (the scan carries a visible control that must be found).
 
+This batch's three groups are `connectors.payment_adapter` (35), `connectors.commerce_adapter`
+(31) and `connectors.docs_adapter` (32), identical on both interpreters: the first pins both
+signature headers, the five-minute replay window, the `event_id` primary-key and per-session
+credit idempotency, amount/currency mismatch refusal, refund claw-back clamped at the balance,
+and a whole-database byte scan proving there is no card column (with a control that must be
+found); the second pins that a `pending_payment` order can only be confirmed by a `pxaa1.`
+receipt bound to that order, the one-way machine refusing out-of-order moves, both base64
+signatures and delivery-id dedupe, and that names/addresses/phone numbers in an order body
+never enter the parse path and never land in a column; the third pins PII key dropping and
+shape scrubbing (e-mail, phone, card, id number), the exact allowlist enforced both at config
+load and on every request, byte-verifiable outbound signatures, the menu shape limits and
+entry-URL re-check, and a sync log with counts but no body.
+
 `--self-test` stays the only truth gate. The `gateway/tests/` adapter parametrises
 `SELF_TEST_MODULES` and calls the same `self_test()`, uses `importorskip` for
 `crypto_self_test`, `opaque_invite_self_test` and `http_self_test` to keep the runner's
 SKIPPED semantics, then calls `assert_routes_are_gated()` once; it does not copy a single
-assertion. Eight dedicated files bypass `self_test()` and re-prove the four scenarios at the
+assertion. Eleven dedicated files bypass `self_test()` and re-prove the four scenarios at the
 API level: `test_data_lifecycle.py` (9 cases) scans every `*.db*` file byte-wise with an
 ephemeral control that does reach disk, proves a failed delivery still wipes and audits
 `reject`, and proves erasure is idempotent with a fixed audit column set;
@@ -941,7 +1040,7 @@ signed receipt card→voucher card, tampered/expired/wrong-kind tokens each retu
 error code, a zero-retention tap writing no cards or outbox rows, and the Webhook adapter's
 request to a fake merchant HMAC-signed with no contact, queue or UID in the body, while an
 unsigned merchant answer is refused.
-This batch adds three more: `test_scoped_acl.py` (7 cases) proves over real HTTP that a
+The previous batch adds three more: `test_scoped_acl.py` (7 cases) proves over real HTTP that a
 read-only token gets 403 on a write and lands no row, that service A's token touching service B
 is always `foreign_service`/`operator_only`, that a revoked token's next request is 401, that
 the plugin allowlist is exact to the id (an unmounted prefix is `unknown_plugin`), that an
@@ -957,13 +1056,21 @@ times, that a genuine receipt releases exactly once and a replay is `receipt_not
 that deny/cancel/expiry execute nothing, that a restart fails closed, and that only the HMAC
 key row persists while pending payloads stay in memory (another byte-wise scan with a control
 that must be found).
+This batch adds three more: `test_payment_adapter.py` (6 cases) drives real HTTP through both
+signature headers, the three named refusals for forged/stale/missing signatures, replay and
+per-session idempotency granting exactly once, and the root+HMAC refund with a balance-clamped
+claw-back; `test_commerce_adapter.py` (4 cases) walks order→receipt confirm→settlement→
+fulfilment→refund and proves a forged receipt and a replayed webhook change no state;
+`test_docs_adapter.py` (6 cases) proves PII is stripped before egress and never stored, an
+off-list URL is refused again at push time, an oversized menu is refused, and the sync log
+carries no body or URL.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 37 groups green, no SKIPPED (3341 here)
-../.venv/bin/python -m pytest                                # 106 passed: 37 adapter + 69 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 groups green, no SKIPPED (3460 here)
+../.venv/bin/python -m pytest                                # 125 passed: 40 adapter + 85 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6)
 ```
 
 ### Remote CI (GitHub Actions)
@@ -973,11 +1080,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 37 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3341 checks passed across 37 groups` with no
-  `group(s) skipped`, and pytest `106 passed`.
+  requires the self-test line `3460 checks passed across 40 groups` with no
+  `group(s) skipped`, and pytest `125 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3152 checks passed across 34 groups` with exactly 3 named SKIPPED groups
+  `3271 checks passed across 37 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
   `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly

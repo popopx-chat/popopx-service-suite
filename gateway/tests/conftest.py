@@ -38,7 +38,11 @@ def gateway_client(tmp_path, monkeypatch):
         "POPOPX_PUBLIC_BASE_URL=http://127.0.0.1:8099\n"
         "POPOPX_SERVICE_ID=svc-pytest\n"
         "POPOPX_NODE_WS_URL=ws://127.0.0.1:1\n"
-        "POPOPX_CATALOG_LOCAL_WRITES=0\n" % (tmp_path / "gateway.db", ADMIN_TOKEN),
+        "POPOPX_CATALOG_LOCAL_WRITES=0\n"
+        "POPOPX_CONNECTOR_ALLOWED_DOMAINS=sheets.googleapis.com\n"
+        "POPOPX_PAYMENT_WEBHOOK_SECRET=pytest-payment-secret-0123456789ab\n"
+        "POPOPX_COMMERCE_WEBHOOK_SECRET=pytest-commerce-secret-0123456789ab\n"
+        % (tmp_path / "gateway.db", ADMIN_TOKEN),
         encoding="utf-8",
     )
     env_file.chmod(0o600)

@@ -170,6 +170,11 @@ from app.data_lifecycle import policy_engine as lifecycle_engine
 from presets import official_channel as official_channel_preset
 from presets import utility_service as utility_service_preset
 from presets import booking_concierge as booking_preset
+from presets.action_approval import ActionApprovalGate
+from connectors import AdapterError as ConnectorAdapterError
+from connectors import commerce_adapter as commerce_connector
+from connectors import docs_adapter as docs_connector
+from connectors import payment_adapter as payment_connector
 from security import scoped_acl
 from presets.booking_concierge import adapter as booking_adapter_module
 from marketplace import errors as marketplace_errors
@@ -3124,6 +3129,33 @@ class Gateway:
             send_files=config.node.send_files,
         )
         self.eco = EcoService(config, self.db, self.billing, self.bridge)
+        # The commercial connectors share one approval gate: an order is the only
+        # high-risk action that also needs a place to park a pending verdict, and a
+        # second in-memory registry would let two receipts for the same order
+        # coexist after the first was spent.
+        self.approval_gate = ActionApprovalGate(self.db)
+        self.payment = payment_connector.PaymentAdapter(
+            self.db,
+            self.billing,
+            service_id=self.eco.service_id,
+            webhook_secret=config.payment_webhook_secret,
+        )
+        self.commerce = commerce_connector.CommerceAdapter(
+            self.db,
+            self.approval_gate,
+            service_id=self.eco.service_id,
+            webhook_secret=config.commerce_webhook_secret,
+        )
+        # A paid checkout that names an order reconciles it without the payment
+        # adapter importing the commerce one. A failure there is reported, not
+        # raised: the money is already settled and the order can be retried.
+        self.payment.attach_order_reconciler(self.commerce.reconcile_payment)
+        self.docs = docs_connector.DocsAdapter(
+            self.db,
+            allowed_domains=config.connector_allowed_domains,
+            vault=vault_for(config.vault_key),
+            menu_sink=self.eco.store_menu,
+        )
         self.gate = PluginGate(config, self.billing, self.eco.bridge_connected)
         self.plugins: Dict[str, MountedPlugin] = {}
         # Zero-retention task bodies live here and nowhere else: a dict of
@@ -3815,6 +3847,14 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def _billing_error(_request: Request, exc: BillingError) -> JSONResponse:
         return JSONResponse(
             {"ok": False, "error": exc.code, "detail": exc.message}, status_code=exc.http_status or 402
+        )
+
+    @app.exception_handler(ConnectorAdapterError)
+    async def _connector_adapter_error(_request: Request, exc: ConnectorAdapterError) -> JSONResponse:
+        # The code is the contract (`signature_missing`, `payment_mismatch`, …) and
+        # the message is this package's own wording, never a provider's body.
+        return JSONResponse(
+            {"ok": False, "error": exc.code, "detail": exc.message}, status_code=exc.http_status
         )
 
     @app.exception_handler(EcoError)
@@ -5238,6 +5278,181 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             gw.db, service_id, since_ms=since, until_ms=until, limit=clamp_limit(limit or None, 200, 1000)
         )
 
+    # ── commercial connectors: payment, commerce, docs ──────────────────────
+    #
+    # Three adapters, one wire rule each, and two deliberately public endpoints:
+    # the payment and commerce webhooks authenticate with an HMAC over the exact
+    # body (`Stripe-Signature`/`X-Popopx-Signature`, Shopify/Woo base64), not with
+    # the console's admin token, because the caller is a payment provider and not
+    # an operator. Everything a human clicks stays behind `admin_required`.
+
+    @app.post("/api/v1/connectors/payment/checkout")
+    async def connector_payment_checkout(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        optional: Dict[str, Any] = {}
+        if body.get("ttl_ms") is not None:
+            optional["ttl_ms"] = body.get("ttl_ms")
+        if body.get("contact_id") is not None:
+            optional["contact_id"] = body.get("contact_id")
+        return gw.payment.create_session(
+            amount_cents=body.get("amount_cents"),
+            currency=body.get("currency") or "CNY",
+            credits=body.get("credits") or 0,
+            plan=body.get("plan") or "",
+            checkout_url=body.get("checkout_url"),
+            order_id=body.get("order_id") or "",
+            **optional,
+        )
+
+    @app.get("/api/v1/connectors/payment/sessions")
+    async def connector_payment_sessions(
+        request: Request, status: str = "", limit: str = ""
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        return {
+            "ok": True,
+            "sessions": gw.payment.list_sessions(clamp_limit(limit or None, 50, 500), status=status),
+        }
+
+    @app.get("/api/v1/connectors/payment/sessions/{session_id}")
+    async def connector_payment_session(session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "session": gw.payment.session(session_id)}
+
+    @app.get("/api/v1/connectors/payment/refunds")
+    async def connector_payment_refunds(
+        request: Request, session_id: str = "", limit: str = ""
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        return {
+            "ok": True,
+            "refunds": gw.payment.refunds(session_id, clamp_limit(limit or None, 50, 500)),
+        }
+
+    @app.post("/api/v1/connectors/payment/webhook")
+    async def connector_payment_webhook(request: Request) -> Dict[str, Any]:
+        """A provider's settlement event: HMAC over the exact bytes, no admin token."""
+
+        raw = await request.body()
+        return gw.payment.handle_webhook(raw, request.headers)
+
+    @app.post("/api/v1/admin/connectors/payment/refund")
+    async def connector_payment_refund(request: Request) -> Dict[str, Any]:
+        """The operator's signed refund: root token *and* the refund secret's HMAC.
+
+        Two credentials, because this route moves money back and claws POPX-CP
+        out; a leaked console token alone cannot call it.
+        """
+
+        admin_required(request, root_only=True)
+        raw = await request.body()
+        return gw.payment.handle_refund(raw, request.headers)
+
+    @app.post("/api/v1/connectors/commerce/skus")
+    async def connector_commerce_sku_upsert(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        raw = body.get("sku") if isinstance(body.get("sku"), dict) else body
+        return gw.commerce.upsert_sku(raw)
+
+    @app.get("/api/v1/connectors/commerce/skus")
+    async def connector_commerce_skus(
+        request: Request, limit: str = "", include_inactive: str = ""
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        return {
+            "ok": True,
+            "skus": gw.commerce.list_skus(
+                clamp_limit(limit or None, 100, 500),
+                include_inactive=str(include_inactive).lower() in ("1", "true", "yes", "on"),
+            ),
+        }
+
+    @app.post("/api/v1/connectors/commerce/orders")
+    async def connector_commerce_order_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        optional: Dict[str, Any] = {}
+        if body.get("contact_id") is not None:
+            optional["contact_id"] = body.get("contact_id")
+        return gw.commerce.create_order(
+            sku_id=body.get("sku_id"),
+            quantity=body.get("quantity") if body.get("quantity") is not None else 1,
+            external_ref=body.get("external_ref") or "",
+            **optional,
+        )
+
+    @app.get("/api/v1/connectors/commerce/orders")
+    async def connector_commerce_orders(
+        request: Request, status: str = "", limit: str = ""
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        return {
+            "ok": True,
+            "orders": gw.commerce.list_orders(clamp_limit(limit or None, 100, 500), status=status),
+        }
+
+    @app.post("/api/v1/connectors/commerce/orders/{order_id}/confirm")
+    async def connector_commerce_order_confirm(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return gw.commerce.confirm_order(order_id, body.get("receipt"))
+
+    @app.post("/api/v1/connectors/commerce/orders/{order_id}/fulfill")
+    async def connector_commerce_order_fulfill(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return gw.commerce.fulfill_order(order_id)
+
+    @app.post("/api/v1/connectors/commerce/orders/{order_id}/refund")
+    async def connector_commerce_order_refund(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return gw.commerce.refund_order(order_id)
+
+    @app.post("/api/v1/connectors/commerce/webhook")
+    async def connector_commerce_webhook(request: Request) -> Dict[str, Any]:
+        """Shopify / WooCommerce status sync: provider HMAC, one-way transitions."""
+
+        raw = await request.body()
+        return gw.commerce.handle_provider_webhook(raw, request.headers)
+
+    @app.post("/api/v1/connectors/docs/receivers")
+    async def connector_docs_receiver_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {
+            "ok": True,
+            "receiver": gw.docs.register(
+                kind=body.get("kind"), url=body.get("url"), secret=body.get("secret")
+            ),
+        }
+
+    @app.get("/api/v1/connectors/docs/receivers")
+    async def connector_docs_receivers(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {
+            "ok": True,
+            "receivers": gw.docs.list_receivers(),
+            "allowed_domains": list(gw.config.connector_allowed_domains),
+        }
+
+    @app.post("/api/v1/connectors/docs/receivers/{receiver_id}/active")
+    async def connector_docs_receiver_active(receiver_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "receiver": gw.docs.set_active(receiver_id, body.get("active"))}
+
+    @app.post("/api/v1/connectors/docs/receivers/{receiver_id}/push")
+    async def connector_docs_push(receiver_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return gw.docs.push(receiver_id, body.get("payload"), event=body.get("event") or "summary")
+
+    @app.post("/api/v1/connectors/docs/receivers/{receiver_id}/pull")
+    async def connector_docs_pull(receiver_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return gw.docs.pull(receiver_id)
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -5254,10 +5469,12 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 #: `/healthz` carries no data, `/` is the static console shell, `/h5` and
 #: `/api/v1/verifyH5Auth` authenticate the caller with the per-follower H5 HMAC,
 #: `/api/v1/workflows/trigger` authenticates with a scoped workflow token that
-#: an operator mints and can revoke, and the two `GET /api/catalog/services…`
+#: an operator mints and can revoke, the two `GET /api/catalog/services…`
 #: routes are the read-only directory the open-catalog brief publishes on
-#: purpose (registration stays admin + loopback). Anything added here is a
-#: decision to publish, so it is written out.
+#: purpose (registration stays admin + loopback), and the two connector webhooks
+#: authenticate with an HMAC over the exact request body — the payment provider
+#: and Shopify/WooCommerce hold only the webhook secret, never an admin token.
+#: Anything added here is a decision to publish, so it is written out.
 PUBLIC_ROUTE_KEYS = frozenset(
     {
         ("GET", "/healthz"),
@@ -5267,6 +5484,8 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("POST", "/api/v1/workflows/trigger"),
         ("GET", "/api/catalog/services"),
         ("GET", "/api/catalog/services/{service_id}"),
+        ("POST", "/api/v1/connectors/payment/webhook"),
+        ("POST", "/api/v1/connectors/commerce/webhook"),
     }
 )
 
@@ -7701,6 +7920,9 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "presets.booking_concierge",
     "security.scoped_acl",
     "presets.action_approval",
+    "connectors.payment_adapter",
+    "connectors.commerce_adapter",
+    "connectors.docs_adapter",
 )
 
 

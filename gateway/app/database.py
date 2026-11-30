@@ -887,6 +887,164 @@ CREATE TABLE IF NOT EXISTS usage_meter (
     updated_at_ms       INTEGER NOT NULL,
     PRIMARY KEY (service_id, window_start_ms, status_code)
 );
+
+-- ───────────────────────── payment gateway (POPX-CP) ─────────────────────
+-- One row per hosted-checkout intent. The card number, holder name and any
+-- billing address never reach this file: the merchant gateway keeps them, and
+-- the webhook handler extracts only the money fields below. `order_id` links a
+-- checkout to a commerce order for reconciliation; `event_id` is the one webhook
+-- event that paid this session.
+CREATE TABLE IF NOT EXISTS payment_sessions (
+    session_id          TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL,
+    amount_cents        INTEGER NOT NULL CHECK (amount_cents > 0),
+    currency            TEXT NOT NULL,
+    credits             INTEGER NOT NULL DEFAULT 0 CHECK (credits >= 0),
+    plan                TEXT NOT NULL DEFAULT '',
+    checkout_url        TEXT NOT NULL DEFAULT '',
+    contact_id          INTEGER,
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','paid','failed','refunded','expired')),
+    order_id            TEXT NOT NULL DEFAULT '',
+    event_id            TEXT NOT NULL DEFAULT '',
+    refunded_cents      INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0),
+    credits_revoked     INTEGER NOT NULL DEFAULT 0 CHECK (credits_revoked >= 0),
+    created_at_ms       INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    paid_at_ms          INTEGER
+);
+CREATE INDEX IF NOT EXISTS payment_sessions_browse
+    ON payment_sessions (service_id, status, created_at_ms DESC);
+
+-- The idempotency ledger for inbound payment webhooks. The primary key is the
+-- provider's event id, so a replay of the same signed event cannot grant a
+-- second time even if the billing idempotency key were lost.
+CREATE TABLE IF NOT EXISTS payment_events (
+    event_id            TEXT PRIMARY KEY,
+    provider            TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    session_id          TEXT NOT NULL DEFAULT '',
+    amount_cents        INTEGER NOT NULL DEFAULT 0,
+    currency            TEXT NOT NULL DEFAULT '',
+    credits             INTEGER NOT NULL DEFAULT 0,
+    outcome             TEXT NOT NULL,
+    received_at_ms      INTEGER NOT NULL
+);
+
+-- Refund receipts. `credits_requested` is the proportional claw-back the
+-- arithmetic asked for; `credits_revoked` is what the balance could actually
+-- give back. The difference is kept as two numbers rather than one because a
+-- merchant who already spent the credits is owed a smaller deduction, and an
+-- operator reading an invoice needs to see both.
+CREATE TABLE IF NOT EXISTS payment_refunds (
+    refund_id           TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL,
+    amount_cents        INTEGER NOT NULL CHECK (amount_cents > 0),
+    credits_requested   INTEGER NOT NULL DEFAULT 0 CHECK (credits_requested >= 0),
+    credits_revoked     INTEGER NOT NULL DEFAULT 0 CHECK (credits_revoked >= 0),
+    reason_code         TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'applied',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS payment_refunds_browse
+    ON payment_refunds (session_id, created_at_ms DESC);
+
+-- A paid checkout with a plan activates one subscription row. No card data,
+-- no customer identity: the plan name and the session that paid for it.
+CREATE TABLE IF NOT EXISTS payment_subscriptions (
+    subscription_id     TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL,
+    plan                TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('active','cancelled')),
+    activated_at_ms     INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS payment_subscriptions_plan
+    ON payment_subscriptions (plan, status);
+
+-- ───────────────────────── commerce SKU / order ──────────────────────────
+CREATE TABLE IF NOT EXISTS commerce_skus (
+    sku_id              TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    price_cents         INTEGER NOT NULL CHECK (price_cents >= 0),
+    currency            TEXT NOT NULL,
+    stock_status        TEXT NOT NULL DEFAULT 'in_stock'
+                        CHECK (stock_status IN ('in_stock','preorder','out_of_stock','discontinued')),
+    active              INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- `external_ref` is the merchant's own order id (Shopify/WooCommerce); the
+-- webhook resolves through it. `contact_id` is the gateway's opaque local id,
+-- never a name, phone number or address.
+CREATE TABLE IF NOT EXISTS commerce_orders (
+    order_id            TEXT PRIMARY KEY,
+    sku_id              TEXT NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    amount_cents        INTEGER NOT NULL CHECK (amount_cents >= 0),
+    currency            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'pending_payment'
+                        CHECK (status IN ('pending_payment','paid','fulfilled','refunded','cancelled')),
+    external_ref        TEXT NOT NULL DEFAULT '',
+    payment_session_id  TEXT NOT NULL DEFAULT '',
+    approval_task_id    TEXT NOT NULL DEFAULT '',
+    approval_state      TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (approval_state IN ('pending','confirmed','denied')),
+    contact_id          INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commerce_orders_browse
+    ON commerce_orders (status, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS commerce_orders_external
+    ON commerce_orders (external_ref);
+
+CREATE TABLE IF NOT EXISTS commerce_order_events (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            TEXT NOT NULL,
+    from_status         TEXT NOT NULL,
+    to_status           TEXT NOT NULL,
+    source              TEXT NOT NULL,
+    note_code           TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commerce_order_events_order
+    ON commerce_order_events (order_id, id);
+
+-- Webhook idempotency. A duplicate delivery id is acknowledged, not applied.
+CREATE TABLE IF NOT EXISTS commerce_events (
+    event_id            TEXT PRIMARY KEY,
+    provider            TEXT NOT NULL,
+    order_ref           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT '',
+    outcome             TEXT NOT NULL,
+    received_at_ms      INTEGER NOT NULL
+);
+
+-- ───────────────────────── docs / sheets sync ────────────────────────────
+-- Receiver endpoints and their signing secrets. Both are sealed with the
+-- operator vault when POPOPX_VAULT_KEY is set, exactly like the Slack bridge;
+-- the list route returns neither value, only an id and a fingerprint.
+CREATE TABLE IF NOT EXISTS docs_receivers (
+    receiver_id         TEXT PRIMARY KEY,
+    kind                TEXT NOT NULL CHECK (kind IN ('google_sheets','notion','generic')),
+    url_sealed          TEXT NOT NULL,
+    secret_sealed       TEXT NOT NULL,
+    active              INTEGER NOT NULL DEFAULT 1,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- Counts only: how many scrubbed entries crossed the boundary and whether the
+-- peer accepted them. The entries themselves are never written anywhere.
+CREATE TABLE IF NOT EXISTS docs_sync_log (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    receiver_id         TEXT NOT NULL,
+    direction           TEXT NOT NULL CHECK (direction IN ('push','pull')),
+    entry_count         INTEGER NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list

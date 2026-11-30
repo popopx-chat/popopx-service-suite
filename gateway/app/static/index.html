@@ -364,6 +364,27 @@ var API = {
   catalogSubmit:  ["POST", "/api/catalog/services/{service_id}/lifecycle"],
   catalogReview:  ["POST", "/api/catalog/services/{service_id}/review"],
 
+  /* —— 商业连接器：支付 / 电商 / 文档 —— */
+  paymentCheckout:  ["POST", "/api/v1/connectors/payment/checkout"],
+  paymentSessions:  ["GET", "/api/v1/connectors/payment/sessions"],
+  paymentSession:   ["GET", "/api/v1/connectors/payment/sessions/{session_id}"],
+  paymentRefunds:   ["GET", "/api/v1/connectors/payment/refunds"],
+  paymentWebhook:   ["POST", "/api/v1/connectors/payment/webhook"],
+  paymentRefund:    ["POST", "/api/v1/admin/connectors/payment/refund"],
+  commerceSkuUpsert:["POST", "/api/v1/connectors/commerce/skus"],
+  commerceSkus:     ["GET", "/api/v1/connectors/commerce/skus"],
+  commerceOrderNew: ["POST", "/api/v1/connectors/commerce/orders"],
+  commerceOrders:   ["GET", "/api/v1/connectors/commerce/orders"],
+  commerceConfirm:  ["POST", "/api/v1/connectors/commerce/orders/{order_id}/confirm"],
+  commerceFulfill:  ["POST", "/api/v1/connectors/commerce/orders/{order_id}/fulfill"],
+  commerceRefund:   ["POST", "/api/v1/connectors/commerce/orders/{order_id}/refund"],
+  commerceWebhook:  ["POST", "/api/v1/connectors/commerce/webhook"],
+  docsReceivers:    ["GET", "/api/v1/connectors/docs/receivers"],
+  docsReceiverAdd:  ["POST", "/api/v1/connectors/docs/receivers"],
+  docsReceiverActive:["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/active"],
+  docsPush:         ["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/push"],
+  docsPull:         ["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/pull"],
+
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],
   pluginStatus: ["GET", "/api/v1/plugins/{plugin_id}/status"],
@@ -513,7 +534,10 @@ var NAV = [
       { k: "articles", n: "图文与 H5" }
   ] },
   { grp: "频道", items: [{ k: "channels", n: "频道与密钥轮换" }] },
-  { grp: "开放生态", items: [{ k: "catalog", n: "服务目录与计量" }] },
+  { grp: "开放生态", items: [
+      { k: "catalog", n: "服务目录与计量" },
+      { k: "connectors", n: "商业连接器" }
+  ] },
   { grp: "计费", items: [
       { k: "billing", n: "账户与流水" },
       { k: "vouchers", n: "算力激活码" }
@@ -4475,6 +4499,253 @@ VIEWS.catalog = function (host) {
   loadList().catch(function (e) { renderError(listOut, e); });
   loadReview().catch(function () {});
   loadTokens().catch(function () {});
+};
+
+/* ======================================================================== *
+ * 6j. 商业连接器：支付网关 / 电商订单 / 文档与表格同步
+ * ======================================================================== */
+
+VIEWS.connectors = function (host) {
+  var payS = section("支付结算", "卡号与持卡人信息从不经过网关；回调必须带时间戳签名，重复 event_id 不重复发放 POPX-CP");
+  var skuS = section("电商 SKU 与订单", "订单先进入待支付，需要用户端的 pxaa1 回执确认；付款回调核对金额后才进入已支付，履约/退款是单向流转");
+  var docsS = section("文档 / 表格同步", "出站推送先脱敏再签名（邮箱、手机、卡号按形状替换）；接收端与菜单链接都只允许管理员配置的域名");
+  var signS = section("外部签名端点", "这三个端点由支付商、Shopify/WooCommerce 或运维脚本持密钥调用，控制台不代签");
+  [payS, skuS, docsS, signS].forEach(function (s) { host.appendChild(s.node); });
+
+  /* —— 支付 —— */
+  var payAmount = inp({ type: "number", placeholder: "金额（分）", class: "in mini" });
+  var payCurrency = inp({ placeholder: "CNY", value: "CNY", class: "in mini" });
+  var payCredits = inp({ type: "number", placeholder: "赠 POPX-CP", class: "in mini" });
+  var payPlan = inp({ placeholder: "订阅计划名（可选）", class: "in mini" });
+  var payUrl = inp({ placeholder: "商户收银台 https://…", class: "in" });
+  var payOrder = inp({ placeholder: "关联订单 order_id（可选）", class: "in mini" });
+  var payOut = h("div");
+  payS.body.appendChild(h("div", { class: "row" }, payAmount, payCurrency, payCredits, payPlan));
+  payS.body.appendChild(h("div", { class: "row", style: "margin:8px 0" }, payUrl, payOrder,
+    btn("创建收银卡片", function () {
+      var body = { amount_cents: Number(payAmount.value), checkout_url: payUrl.value.trim() };
+      if (payCurrency.value.trim()) body.currency = payCurrency.value.trim();
+      if (payCredits.value.trim()) body.credits = Number(payCredits.value);
+      if (payPlan.value.trim()) body.plan = payPlan.value.trim();
+      if (payOrder.value.trim()) body.order_id = payOrder.value.trim();
+      return call("paymentCheckout", { body: body }).then(function (r) {
+        return loadSessions().then(function () { return r; });
+      });
+    }, { out: function () { return payOut; } })));
+  payS.body.appendChild(payOut);
+
+  var sessOut = h("div");
+  var refundOut = h("div");
+  payS.body.appendChild(h("div", { class: "row", style: "margin:10px 0" },
+    btn("刷新会话", function () { return loadSessions(); }, { tone: "mini gho" }),
+    btn("刷新退款", function () { return loadRefunds(); }, { tone: "mini gho" })));
+  payS.body.appendChild(sessOut);
+  payS.body.appendChild(refundOut);
+
+  function loadSessions() {
+    return call("paymentSessions", { query: { limit: 50 } }).then(function (r) {
+      clear(sessOut);
+      sessOut.appendChild(tableOf([
+        { label: "会话", get: function (s) { return h("span", { class: "mono", text: short(s.session_id, 10, 6) }); } },
+        { label: "金额", get: function (s) { return fmtInt(s.amount_cents) + " " + s.currency; } },
+        { label: "POPX-CP", get: function (s) { return s.credits ? fmtInt(s.credits) : "—"; } },
+        { label: "计划", get: function (s) { return s.plan || "—"; } },
+        { label: "状态", get: function (s) { return chip(s.status, s.status === "paid" ? "g" : ""); } },
+        { label: "订单", get: function (s) { return s.order_id || "—"; } },
+        { label: "到期", get: function (s) { return inOrAgo(s.expires_at_ms); } },
+        { label: "操作", get: function (s) {
+            return btn("详情", function () {
+              return call("paymentSession", { params: { session_id: s.session_id } });
+            }, { tone: "mini", out: function () { return payOut; } });
+          } }
+      ], r.sessions || [], "（还没有收银会话）"));
+      return r;
+    });
+  }
+
+  function loadRefunds() {
+    return call("paymentRefunds", { query: { limit: 50 } }).then(function (r) {
+      clear(refundOut);
+      refundOut.appendChild(tableOf([
+        { label: "退款", get: function (f) { return h("span", { class: "mono", text: short(f.refund_id, 10, 6) }); } },
+        { label: "会话", get: function (f) { return h("span", { class: "mono", text: short(f.session_id, 10, 6) }); } },
+        { label: "金额", get: function (f) { return fmtInt(f.amount_cents); } },
+        { label: "扣回 CP", get: function (f) { return f.credits_revoked ? fmtInt(f.credits_revoked) : "—"; } },
+        { label: "状态", get: function (f) { return chip(f.status, f.status === "applied" ? "g" : "w"); } },
+        { label: "时间", get: function (f) { return ago(f.created_at_ms); } }
+      ], r.refunds || [], "（还没有退款）"));
+      return r;
+    });
+  }
+
+  /* —— 电商 —— */
+  var skuId = inp({ placeholder: "sku_id", class: "in mini" });
+  var skuName = inp({ placeholder: "商品名", class: "in mini" });
+  var skuPrice = inp({ type: "number", placeholder: "价格（分）", class: "in mini" });
+  var skuCurrency = inp({ placeholder: "CNY", value: "CNY", class: "in mini" });
+  var skuStock = sel([["in_stock", "in_stock"], ["preorder", "preorder"],
+    ["out_of_stock", "out_of_stock"], ["discontinued", "discontinued"]], { class: "in mini" });
+  var skuOut = h("div");
+  skuS.body.appendChild(h("div", { class: "row" }, skuId, skuName, skuPrice, skuCurrency, skuStock,
+    btn("保存 SKU", function () {
+      return call("commerceSkuUpsert", { body: { sku: {
+        sku_id: skuId.value.trim(), name: skuName.value.trim(),
+        price_cents: Number(skuPrice.value), currency: skuCurrency.value.trim(),
+        stock_status: skuStock.value, active: true
+      } } }).then(function (r) { return loadSkus().then(function () { return r; }); });
+    }, { tone: "mini", out: function () { return skuOut; } })));
+  var skuListOut = h("div");
+  skuS.body.appendChild(skuListOut);
+
+  var ordSku = inp({ placeholder: "sku_id", class: "in mini" });
+  var ordQty = inp({ type: "number", value: "1", class: "in mini" });
+  var ordRef = inp({ placeholder: "外部单号（可选）", class: "in mini" });
+  var ordOut = h("div");
+  skuS.body.appendChild(h("div", { class: "row", style: "margin:10px 0" }, ordSku, ordQty, ordRef,
+    btn("创建订单", function () {
+      return call("commerceOrderNew", { body: {
+        sku_id: ordSku.value.trim(), quantity: Number(ordQty.value),
+        external_ref: ordRef.value.trim()
+      } }).then(function (r) { return loadOrders().then(function () { return r; }); });
+    }, { tone: "mini", out: function () { return ordOut; } })));
+  skuS.body.appendChild(ordOut);
+
+  var ordListOut = h("div");
+  skuS.body.appendChild(h("div", { class: "row", style: "margin:10px 0" },
+    btn("刷新 SKU", function () { return loadSkus(); }, { tone: "mini gho" }),
+    btn("刷新订单", function () { return loadOrders(); }, { tone: "mini gho" })));
+  skuS.body.appendChild(ordListOut);
+
+  function loadSkus() {
+    return call("commerceSkus", { query: { limit: 100, include_inactive: "true" } }).then(function (r) {
+      clear(skuListOut);
+      skuListOut.appendChild(tableOf([
+        { label: "sku_id", get: function (s) { return h("span", { class: "mono", text: s.sku_id }); } },
+        { label: "名称", get: function (s) { return s.name; } },
+        { label: "价格", get: function (s) { return fmtInt(s.price_cents) + " " + s.currency; } },
+        { label: "库存", get: function (s) {
+            return chip(s.stock_status, s.stock_status === "in_stock" ? "g"
+              : s.stock_status === "out_of_stock" || s.stock_status === "discontinued" ? "w" : "");
+          } },
+        { label: "上架", get: function (s) { return s.active ? chip("是", "g") : chip("否", "w"); } },
+        { label: "更新时间", get: function (s) { return ago(s.updated_at_ms); } }
+      ], r.skus || [], "（还没有 SKU）"));
+      return r;
+    });
+  }
+
+  function loadOrders() {
+    return call("commerceOrders", { query: { limit: 100 } }).then(function (r) {
+      clear(ordListOut);
+      ordListOut.appendChild(tableOf([
+        { label: "订单", get: function (o) { return h("span", { class: "mono", text: short(o.order_id, 10, 6) }); } },
+        { label: "SKU", get: function (o) { return o.sku_id; } },
+        { label: "数量", get: function (o) { return o.quantity; } },
+        { label: "金额", get: function (o) { return fmtInt(o.amount_cents) + " " + o.currency; } },
+        { label: "状态", get: function (o) { return chip(o.status, o.status === "fulfilled" ? "g"
+              : (o.status === "refunded" || o.status === "cancelled") ? "w" : ""); } },
+        { label: "回执", get: function (o) { return chip(o.approval_state, o.approval_state === "confirmed" ? "g" : ""); } },
+        { label: "操作", get: function (o) {
+            var acts = [];
+            if (o.status === "pending_payment" && o.approval_state === "pending") {
+              acts.push(btn("回执确认", function () {
+                var receipt = window.prompt("粘贴用户端生成的 pxaa1. 回执", "");
+                if (!receipt) return Promise.resolve(null);
+                return call("commerceConfirm", { params: { order_id: o.order_id },
+                  body: { receipt: receipt.trim() } })
+                  .then(function (x) { return loadOrders().then(function () { return x; }); });
+              }, { tone: "mini", out: function () { return ordOut; } }));
+            }
+            if (o.status === "paid") {
+              acts.push(btn("履约", function () {
+                return call("commerceFulfill", { params: { order_id: o.order_id } })
+                  .then(function (x) { return loadOrders().then(function () { return x; }); });
+              }, { tone: "mini", out: function () { return ordOut; } }));
+              acts.push(btn("退款", function () {
+                return call("commerceRefund", { params: { order_id: o.order_id } })
+                  .then(function (x) { return loadOrders().then(function () { return x; }); });
+              }, { tone: "mini dan", out: function () { return ordOut; },
+                   confirm: "订单退款只改变订单状态；POPX-CP 扣回请走支付退款端点。确认？" }));
+            }
+            return acts.length ? h("span", { class: "row" }, acts) : h("span", { class: "nil", text: "—" });
+          } }
+      ], r.orders || [], "（还没有订单）"));
+      return r;
+    });
+  }
+
+  /* —— 文档 / 表格 —— */
+  var recvKind = sel([["google_sheets", "google_sheets"], ["notion", "notion"],
+    ["generic", "generic"]], { class: "in mini" });
+  var recvUrl = inp({ placeholder: "https://…（必须在允许域名内）", class: "in" });
+  var recvSecret = inp({ placeholder: "签名密钥 ≥16 字符", type: "password", class: "in mini" });
+  var allowOut = h("div", { class: "note" });
+  var docsOut = h("div");
+  docsS.body.appendChild(h("div", { class: "row" }, recvKind, recvUrl, recvSecret,
+    btn("注册接收端", function () {
+      return call("docsReceiverAdd", { body: {
+        kind: recvKind.value, url: recvUrl.value.trim(), secret: recvSecret.value
+      } }).then(function () { return loadDocs(); });
+    }, { tone: "mini", out: function () { return docsOut; } })));
+  docsS.body.appendChild(allowOut);
+  docsS.body.appendChild(docsOut);
+
+  function loadDocs() {
+    return call("docsReceivers").then(function (r) {
+      clear(allowOut);
+      allowOut.textContent = "允许域名：" + ((r.allowed_domains || []).join("、")
+        || "（未配置 POPOPX_CONNECTOR_ALLOWED_DOMAINS，注册会被拒绝）");
+      clear(docsOut);
+      docsOut.appendChild(tableOf([
+        { label: "接收端", get: function (x) { return h("span", { class: "mono", text: short(x.receiver_id, 8, 6) }); } },
+        { label: "类型", get: function (x) { return chip(x.kind, "i"); } },
+        { label: "主机", get: function (x) { return h("span", { class: "mono", text: x.host }); } },
+        { label: "启用", get: function (x) { return x.active ? chip("是", "g") : chip("否", "w"); } },
+        { label: "操作", get: function (x) {
+            return h("span", { class: "row" },
+              btn(x.active ? "停用" : "启用", function () {
+                return call("docsReceiverActive", { params: { receiver_id: x.receiver_id },
+                  body: { active: !x.active } })
+                  .then(function (y) { return loadDocs().then(function () { return y; }); });
+              }, { tone: "mini gho", out: function () { return docsOut; } }),
+              btn("推送", function () {
+                var raw = window.prompt("粘贴要推送的 JSON（姓名/电话/卡号等字段会在发送前被剥离）",
+                  '{"event":"booking_receipt","entries":[{"slot_id":"slot_1","amount_cents":9900}]}');
+                if (!raw) return Promise.resolve(null);
+                var payload;
+                try { payload = JSON.parse(raw); }
+                catch (e) { throw new Error("JSON 解析失败：" + e.message); }
+                return call("docsPush", { params: { receiver_id: x.receiver_id },
+                  body: { payload: payload, event: "summary" } });
+              }, { tone: "mini", out: function () { return docsOut; } }),
+              btn("拉取菜单", function () {
+                return call("docsPull", { params: { receiver_id: x.receiver_id } });
+              }, { tone: "mini", out: function () { return docsOut; } }));
+          } }
+      ], r.receivers || [], "（还没有接收端）"));
+      return r;
+    });
+  }
+
+  /* —— 签名端点 —— */
+  signS.body.appendChild(tableOf([
+    { label: "控制台键", get: function (x) { return h("span", { class: "mono", text: x.key }); } },
+    { label: "路由", get: function (x) { return h("span", { class: "mono", text: x.route }); } },
+    { label: "鉴权", get: function (x) { return x.proof; } }
+  ], [
+    { key: "paymentWebhook", route: "POST /api/v1/connectors/payment/webhook",
+      proof: "Stripe-Signature 或 X-Popopx-Signature（t=…,v1=… HMAC-SHA256，300 秒窗口）" },
+    { key: "commerceWebhook", route: "POST /api/v1/connectors/commerce/webhook",
+      proof: "X-Shopify-Hmac-Sha256 或 X-WC-Webhook-Signature（base64 HMAC）" },
+    { key: "paymentRefund", route: "POST /api/v1/admin/connectors/payment/refund",
+      proof: "根管理令牌 + X-Popopx-Signature 双凭据；控制台不持有退款密钥" }
+  ], "（无）"));
+
+  loadSessions().catch(function (e) { renderError(sessOut, e); });
+  loadRefunds().catch(function (e) { renderError(refundOut, e); });
+  loadSkus().catch(function (e) { renderError(skuListOut, e); });
+  loadOrders().catch(function (e) { renderError(ordListOut, e); });
+  loadDocs().catch(function (e) { renderError(docsOut, e); });
 };
 
 /* ======================================================================== *

@@ -47,7 +47,8 @@ popopx-service-suite/
     ├── requirements-dev.txt 同一批运行时依赖 + pytest（生产启动器不读）
     ├── presets/             官方预设包：utility_service / official_channel / booking_concierge（python -m presets）
     ├── marketplace/         开放服务目录：manifest / store / metering（popopx.service.manifest.v1）
-    ├── tests/               pytest：self_test 适配器 + 数据生命周期/算力授权/官方预设/目录/预约单元测试
+    ├── connectors/          商业连接器：payment_adapter / commerce_adapter / docs_adapter
+    ├── tests/               pytest：self_test 适配器 + 生命周期/算力/预设/目录/预约/支付/电商/文档单元测试
     └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
@@ -63,8 +64,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3603`）。这种机器能做的是跑 37 组自检里的 34 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3152 条 / 34 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3636`）。这种机器能做的是跑 40 组自检里的 37 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3271 条 / 37 组** 就是这么来的，它不是一台正在
   应答的网关。
 - 需要一个正在运行的 `popopx-agent` / `popopx-chat` 节点，它的 WebSocket 控制口在
   `127.0.0.1:5225`。没有节点也能起服务，见下面「启动行为与插件开关」。
@@ -141,7 +142,7 @@ sudo ./install_macos.sh --uninstall     # 服务、账号、代码、配置都�
    无条件信任 `X-Forwarded-*`（uvicorn 以 `forwarded_allow_ips='*'` 运行），默认 `0.0.0.0` 等于"装完即
    整局域网可打"。要局域网可达必须显式 `--lan`，脚本同时会打印"要么配反代并只让反代改这些头，要么别用
    `--lan`"。防火墙任何一条规则都不代你加。
-3. `src` 装成 `root:wheel 0755`，**故意不 chown 给服务账号**（与 `install_ubuntu22.sh:309` 分歧）：
+3. `src` 装成 `root:wheel 0755`，**故意不 chown 给服务账号**（与 `install_ubuntu22.sh:484` 分歧）：
    守护进程不该能改自己的代码。代价是日志也得自己看——launchd 按 `Umask 077` 建
    `gateway.err.log`/`gateway.out.log`，属主 `_popopx`、0600，读它要 sudo，和 Ubuntu 上读 journal 同姿态。
 
@@ -374,6 +375,65 @@ python -m presets activate booking_concierge                         # 会议室
 - 按 `slack_discord_event` 计费，投递失败自动退款并写审计；离线测试用本地 HTTP 接收器
   验过签名、计费/退款、工作区更新和审计，但**没有连过真实的 Slack 或 Discord**。
 
+## 商业连接器：支付、电商订单与文档/表格同步
+
+`gateway/connectors/` 下三个适配器都不新增插件、不改手机协议；控制台「商业连接器」面板是它们
+的管理入口。三个模块都只做数据库写入与本地签名，唯一的外呼路径（文档推送）走
+`app.connectors.request_pinned`（不跟随重定向、不走代理、先解析并校验 DNS 再连接）。
+两条入站 webhook 是**公开**路由——支付商与商城不持有运营商的令牌，鉴权就是请求签名本身。
+
+**支付（`payment_adapter`）**
+- `POST /api/v1/connectors/payment/checkout` 生成一张「支付确认」卡：应付金额与币种、POPX-CP
+  数量或订阅套餐、有效期，以及打开商家托管收银台的按钮。结算会话只有金额、币种、CP 数、套餐、
+  链接、过期时间与可选的内部 `contact_id`——数据库没有姓名、卡号、有效期、CVV 或账单地址的列，
+  卡片正文也直接写明「本服务不保存银行卡号、有效期或 CVV」。CP 数量与套餐至少给一个，否则
+  `settlement_required`。
+- `POST /api/v1/connectors/payment/webhook` 收支付商的结算事件：`Stripe-Signature`
+  （`t=<秒>,v1=<hex>`）或 `X-Popopx-Signature`（`t=<毫秒>,v1=<hex>`），HMAC-SHA256 盖
+  `timestamp + "." + 原始字节`；时间戳在签名串里，超出 5 分钟窗口按 `signature_stale` 拒绝。
+  `event_id` 是 `payment_events` 的主键，POPX-CP 入账又以**会话** id 为幂等键，所以换了事件 id
+  的重投也只会得到 `credits_granted: 0`。成功事件按会话发放 POPX-CP 或激活订阅；失败事件只把
+  会话记为 `failed`；金额或币种与结算会话不符按 `payment_mismatch` 拒绝。
+- `POST /api/v1/admin/connectors/payment/refund` 需要**两把钥匙**：root 管理令牌 + 用
+  `POPOPX_PAYMENT_WEBHOOK_SECRET` 对原始字节的 HMAC（`X-Popopx-Signature`）。全额/部分退款都
+  返回「退款回执」卡；POPX-CP 通过 `BillingService.clawback` 回收——按余额封顶的消费，不是
+  负数发放，回执同时记录按比例申请的数额与余额实际退回的数额。会话列表/详情与退款列表三条
+  只读路由给控制台。
+
+**电商订单（`commerce_adapter`）**
+- SKU 注册/同步（ID、名称、价格、库存状态；重复注册即替换）与标准商品卡；列表默认只列在售，
+  `include_inactive=1` 才带上已下架。下单返回 `pending_payment` 订单、商品卡与一张
+  `ActionApprovalGate` 铸出的 `pxaa1.` 回执；回执绑定这张订单的 task id。
+- `POST .../orders/{order_id}/confirm` 必须带这张回执：缺失、伪造或串单在弹栈与执行之前就被拒
+  （HTTP 错误码 `approval_refused`，detail 里是门自己的 `receipt_mismatch` 等代号），真回执恰好
+  消费一次。付款对账来自两条路：支付适配器
+  的结算回调（按 `order_id` 关联），或 Shopify/WooCommerce 的签名 webhook；对账后订单才从
+  `pending_payment` 变 `paid`。之后 `fulfill`/`refund` 走单向状态机：
+  `paid → fulfilled → refunded`，`pending_payment → cancelled`；乱序转移是 `order_status_transition`。
+- `POST /api/v1/connectors/commerce/webhook`：Shopify 带 `X-Shopify-Hmac-Sha256`、WooCommerce
+  带 `X-WC-Webhook-Signature`，都是对原始字节的 base64 HMAC-SHA256。两者不带时间戳，所以按
+  投递 id 在 `commerce_events` 去重，加上单向状态机，重放的正文动不了第二次。解析器只读订单
+  引用与 topic/status，请求体里的姓名、地址、电话没有进入解析路径，也没有落库的列。
+
+**文档/表格同步（`docs_adapter`）**
+- 接收方（`google_sheets` / `notion` / `generic`）注册时只收 `kind`、URL 与签名密钥；URL 与
+  密钥在设置 `POPOPX_VAULT_KEY` 时以 `vault1:` 密文落库，列表路由永不回显密钥。主机必须**精确**
+  出现在 `POPOPX_CONNECTOR_ALLOWED_DOMAINS`（裸域名、通配符、带协议/凭据/端口的写法在加载配置
+  时就拒绝），每次 push/pull 还会对库里那行 URL 再查一次白名单。
+- `POST .../receivers/{receiver_id}/push` 对预约回执、表单汇总或计量摘要做**无条件** PII 剥离：
+  键名命中 `email`/`phone`/`card_number`/`address`/`cvc` 等整键丢弃，值再按形状擦掉邮箱、电话、
+  13–19 位卡号与 18 位证件号，之后才序列化、签名（`X-Popopx-Timestamp` +
+  `X-Popopx-Signature`，盖 `timestamp + "." + body`）并出站；非 2xx 记 `docs_push_rejected`。
+- `POST .../receivers/{receiver_id}/pull` 拉一份结构化文档（`{"menus":[{title, entries:[…]}]}`
+  或扁平 `{"entries":[…]}`），逐项再过同一套 PII 过滤，构造成客户端认的两级动态菜单（最多
+  3 个一级项、每项 5 个子项、标题 80 字符）；超出形状按 `docs_menu_invalid` 拒绝，条目 URL 也
+  走同一白名单，然后经 `menu_sink` 更新服务号的动态菜单。
+- `docs_sync_log` 只有接收方 id、时间、方向、条目数、状态词，绝不存正文、条目或 URL。
+
+相关配置只有三个键：`POPOPX_PAYMENT_WEBHOOK_SECRET`、`POPOPX_COMMERCE_WEBHOOK_SECRET`
+（未配置时对应 webhook 一律 `webhook_not_configured`）与 `POPOPX_CONNECTOR_ALLOWED_DOMAINS`。
+本批 19 条路由里，除两条 webhook 外都走统一管理凭据，退款那条额外要求 root。
+
 ## 静态加密、作用域令牌与签名告警
 
 这一节的三项控制都默认不改变既有部署：vault 与告警签名只在设置对应环境变量时启用，
@@ -573,7 +633,7 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 
 ## 接口一览
 
-149 条路由。本文件声明的 79 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+168 条路由。本文件声明的 98 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -581,10 +641,14 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 声明路由里，数据生命周期三条（`GET`/`PUT` 策略、`POST` 擦除）、算力四条
 （`POST` 分配、`GET` 节点、`POST` 心跳、`POST` 工作区清理）与开放服务目录六条
 （两条公开只读 `GET /api/catalog/services*`，四条本机管理员写路由：上架、下架、记一次调用、
-汇总导出）是前几批新增；本批再添七条：目录审核视图 `GET /api/v1/admin/catalog/services`
+汇总导出）是前几批新增；上一批加七条：目录审核视图 `GET /api/v1/admin/catalog/services`
 （root-only，含草稿/驳回/暂停/墓碑）、`POST /api/catalog/services/{service_id}/lifecycle`
 （上架方提交审核）与 `…/review`（root-only 裁决），以及四条 `/api/v1/admin/service-tokens*`
-（服务令牌的列出/铸造/审计/吊销）。公开路由集合不变：两条目录 `GET` 仍是唯一免令牌的数据路由。
+（服务令牌的列出/铸造/审计/吊销）。本批再添十九条：支付六条（结算会话创建/列表/详情、退款列表、
+公开签名 webhook、root 双凭据退款）、电商八条（SKU 上/查、订单建/查/回执确认/履约/退款、公开
+商城 webhook）与文档同步五条（接收方注册/列表/启停、推送、拉取）。公开路由共 9 条：两条目录
+`GET` 仍是唯一免令牌的数据读路由，本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
+其余五条是页面、健康检查、设备签名与工作流令牌入口。
 
 鉴权只有一条规则：`/api/v1/*` 要管理凭据，也收 `?token=`；缺失或不对一律
 `401 {"ok":false,"error":"unauthorized"}`，凭据有效但 scope 不够是 403。凭据可以是根令牌
@@ -595,15 +659,17 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 三种凭据都接受 `x-admin-token`、`X-Popopx-Admin-Token`、`Authorization: Bearer` 与 `?token=`
 这四种写法（`admin_auth.presented_credential`，`gateway/app/admin_auth.py:205`）。核心
 `admin_required` 与插件中间件 `admin_gate` 都走同一个解析器
-（`gateway/app/main.py:3728`、`:3906`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
+（`gateway/app/main.py:3760`、`:3946`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
 路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
 控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
-一起发（`gateway/app/static/index.html:667`–`:669`），一个令牌不用按路由切换。五类例外：
+一起发（`gateway/app/static/index.html:691`–`:693`），一个令牌不用按路由切换。六类例外：
 `/`、`/healthz`、`/h5/{article_id}` 公开；
 `POST /api/v1/verifyH5Auth` 靠手机侧的 HMAC 签名证明调用者；`POST /api/v1/workflows/trigger`
 只认 `X-PPX-Workflow-Token`（带过期、可撤销、按 scope 拒绝），管理令牌对它是无意义的；插件路径以 `/webhook`、`/verify`、
 `/callback` 结尾的不问 token（它们各自有 per-source token 或背靠背调用方）；
-`GET /api/v1/plugins/sso/sessions/{id}` 也免 token——扫码页要能在拿到登录态之前轮询它。
+`GET /api/v1/plugins/sso/sessions/{id}` 也免 token——扫码页要能在拿到登录态之前轮询它；
+两条 `/api/v1/connectors/**/webhook` 的调用方是支付商或商城，只持有各自的 webhook 签名密钥，
+验签失败按 `signature_missing`/`signature_invalid` 拒绝。
 
 出错一律 `{"ok": false, "error": "<code>", "detail": "…"}`，HTTP 码按运营动作分：
 
@@ -623,19 +689,19 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（61 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（64 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
-`/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:326`），
+`/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
 macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `EnvironmentFile=` 这个键，
-所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:386` 认它），
-端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:395-397`），进了就是第二份会悄悄赢的真相源。
+所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:422` 认它），
+端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:431-433`），进了就是第二份会悄悄赢的真相源。
 两边都是 0600、属主为服务账号，这不是文档口径而是代码里的判定：`_warn_if_world_readable()`
-（`gateway/app/config.py:117-136`）把 owner 之外**任何**一位都算一件事，`0640` 组可读和 `0644`
-世界可读收到同一句警告，因为能读这个文件的组就能读里面的 bearer token——`config.py:940` 的
+（`gateway/app/config.py:118-137`）把 owner 之外**任何**一位都算一件事，`0640` 组可读和 `0644`
+世界可读收到同一句警告，因为能读这个文件的组就能读里面的 bearer token——`config.py:1006` 的
 `a_group_readable_env_file_warns_too` 就是钉住这一条的断言。
 
 `load_config()` 拒绝启动的条件都会打成一句人话而不是 traceback：`POPOPX_ADMIN_TOKEN` 缺失、
@@ -646,7 +712,7 @@ macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `Environ
 
 ## 自检
 
-每个模块都自带 `self_test()`，共 37 组，用下面这条命令一次性跑完：
+每个模块都自带 `self_test()`，共 40 组，用下面这条命令一次性跑完：
 
 ```bash
 # 两个代码块都从仓库根目录起跑
@@ -658,10 +724,10 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-11-30 用 `/usr/bin/python3` 跑只有标准库那一档
-（`cryptography` 和 `fastapi` 都没装），实测是 **3152 条 / 34 组**：`app.crypto_service.crypto_self_test`（缺 `cryptography`）、
+（`cryptography` 和 `fastapi` 都没装），实测是 **3271 条 / 37 组**：`app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-同一台机器上换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3341 条 / 37 组**，多出来的
+同一台机器上换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3460 条 / 40 组**，多出来的
 正是那三组、vault 的真实密码学分支、官方频道组里依赖 `cryptography` 的 18 条，以及
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条：运行器逐组打印
 `crypto_self_test 6 checks`、`http_self_test 93 checks` 与
@@ -669,11 +735,11 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 没有时只有 13 条（16 条真实封装/解封检查被换成一个具名的 `VaultUnavailable` 断言），
 `presets.official_channel` 是 45 对 27（18 条加解密/篡改/轮换检查只在有 wheel 时跑），
 `marketplace.manifest` 是 34 对 30、`marketplace.store` 是 52 对 50，
-所以 3152 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3341。协议层在两种解释器下
+所以 3271 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3460。协议层在两种解释器下
 都是同样的 309 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-11-30 重测过：
 仓库 `.venv` 的 3.9.6（fastapi 0.128.8）与 brew 的 3.11.18 建的 venv（fastapi 0.165.0）装了 wheel 时
-同为 **3341 条 / 37 组、exit 0**；同一台 3.11.18 建的无 wheel venv 是 **3152 条 / 34 组**，
+同为 **3460 条 / 40 组、exit 0**；同一台 3.11.18 建的无 wheel venv 是 **3271 条 / 37 组**，
 与 `/usr/bin/python3` 的 3.9.6 逐组一致。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
 （57）、`carddav_connector`（43）、`caldav_connector`（48）与 `slack_discord_plugin`（27）；它们把
 HMAC/SSRF、令牌过期与撤销、vCard 敏感字段剥离、CalDAV 标题零泄漏、逐工作区签名与失败退款
@@ -702,14 +768,16 @@ OpenAPI 里也在——是量具瞎了，不是网关坏了。所以那条检查
 `websockets` 一致——缺 wheel 那档断言的是三元回退表，不是"跳过"，所以它不会在测不到的配置里悄悄为真。
 
 断言分布在：协议层、数据库、配置、作用域令牌、服务作用域 ACL、静态加密、计费、密码学、节点桥、
-数据生命周期、算力授权、九个插件、服务目录、高风险动作确认、跨实现密码学、三个官方预设、
-以及 HTTP 组 `app.main.http_self_test`
+数据生命周期、算力授权、九个插件、服务目录、高风险动作确认、三个商业连接器、跨实现密码学、
+三个官方预设、以及 HTTP 组 `app.main.http_self_test`
 ——最后一组真的向 ASGI 应用发请求，所以它能证明一个路由是被装上了还是只是写在源码里。
-本批两组是 `security.scoped_acl`（51，两种解释器相同）与 `presets.action_approval`（42，两种
+上一批两组是 `security.scoped_acl`（51，两种解释器相同）与 `presets.action_approval`（44，两种
 解释器相同）：前者钉住封闭的六个 scope、`pxs_` 令牌只存 SHA-256 与 16 字符前缀、跨服务与
 跨插件拒绝矩阵、审计表恰好的 8 列（没有任何列能装下调用者或正文）；后者钉住
 `popopx.agent.task.v1` 的规范 JSON 与 `::POPOPX_AGENT::v1::` 前置、回执必须逐字节验签、
-一次性消费、过期/重启即失败关闭，以及待确认内容只存内存的逐字节数据库扫描（带必中对照）。
+一次性消费、回执与 task 的绑定校验（拿另一张订单的回执来确认本单会在弹栈前按
+`receipt_mismatch` 拒绝）、过期/重启即失败关闭，以及待确认内容只存内存的逐字节数据库扫描
+（带必中对照）。
 官方预设三组是 `presets.utility_service`（46，两种解释器相同）、`presets.official_channel`
 （有 `cryptography` 45、无则 27）与 `presets.booking_concierge`（62，两种解释器相同）：
 第一组钉住 3 个一级菜单（子项 3/2/3、共 8 个叶子项）、URL 追踪参数剥离、三种卡片样式和
@@ -727,11 +795,21 @@ SHA-256 与可选 Ed25519 验签，第二组钉住注册/替换/软删除的幂�
 `PRAGMA table_info` 的列清单与逐字节扫描共同证明
 调用者身份、队列地址和请求正文都没有落库（扫描带一个必须命中的可见对照）。
 
+本批三组是 `connectors.payment_adapter`（35）、`connectors.commerce_adapter`（31）与
+`connectors.docs_adapter`（32），两种解释器下相同：第一组钉住两种签名头、
+5 分钟重放窗、`event_id` 主键幂等与按会话发放的 CP 幂等、金额/币种不符拒绝、退款回收按余额
+封顶，以及「数据库里没有卡号列」的整库字节扫描（带必中对照）；第二组钉住 `pending_payment`
+订单只能被绑定本单的 `pxaa1.` 回执确认、单向状态机拒绝乱序、Shopify/WooCommerce 两种
+base64 签名与投递 id 去重，以及订单正文里的姓名/地址/电话不进入解析路径也不落库；第三组
+钉住 PII 键名整键丢弃与形状擦除（邮箱/电话/卡号/证件号）、精确域名白名单在配置加载与每次
+请求两处生效、出站签名逐字节可验、拉取菜单的形状上限与条目 URL 复检，以及同步日志只有计数
+没有正文。
+
 `--self-test` 仍是唯一的真值门。`gateway/tests/` 的适配器参数化
 `SELF_TEST_MODULES` 并调用同一个 `self_test()`，对 `crypto_self_test`、
 `opaque_invite_self_test`、`http_self_test` 用 `importorskip` 保持与运行器相同的
 SKIPPED 语义，再调一次 `assert_routes_are_gated()`；它没有复制任何一条断言。
-另外八个专用文件不经过 `self_test()`，从 API 语义层重证那四个场景：
+另外十一个专用文件不经过 `self_test()`，从 API 语义层重证那四个场景：
 `test_data_lifecycle.py`（9 条）把每个 `*.db*` 文件按字节扫一遍、并用一条会落库的
 ephemeral 状态做对照证明扫描非空转，还证明失败投递仍擦除并记 `reject`、擦除幂等且审计列固定；
 `test_compute.py`（13 条）逐一拒绝未注册/未心跳/未声明能力/未批准/超并发，断言一次成功分配
@@ -748,7 +826,7 @@ manifest 重复注册不新增行、配额 2 次后第 3 次被拒而强制记�
 `test_booking.py`（6 条）从 API 层走完预约闭环：菜单→槽位卡片→按钮→签名回执卡→凭证卡，
 令牌篡改/过期/错类型分别返回具名错误码，零留存点击不写卡片与发件箱，Webhook 适配器发给
 假商户的请求带 HMAC 签名且请求体不含联系人、队列或 UID，未签名的商户答复被拒。
-本批新增三个专用文件：`test_scoped_acl.py`（7 条）用真实 HTTP 证明只读令牌写 403 且不落行、
+上一批新增三个专用文件：`test_scoped_acl.py`（7 条）用真实 HTTP 证明只读令牌写 403 且不落行、
 A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后的下一个请求即 401、
 插件白名单精确到 id（未挂载前缀是 `unknown_plugin`）、过期令牌被拒，以及审计表恰好 8 列
 加带可见对照的整库字节扫描（请求体里的哨兵串不在任何文件里）；`test_catalog_lifecycle.py`
@@ -758,13 +836,18 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 `test_action_approval.py`（8 条）证明空/伪造/篡改/串卡回执执行次数始终为零、真回执恰好放行
 一次且重放是 `receipt_not_pending`、拒绝/取消/过期都不执行、重启后旧回执失败关闭，
 以及只有 HMAC 密钥一行落库、待确认正文只存内存（同样带必中对照的逐字节扫描）。
+本批新增三个专用文件：`test_payment_adapter.py`（6 条）走真实 HTTP 验两种签名头、伪造/过期/
+缺失签名的三种具名拒绝、重放与按会话幂等只入账一次、root+HMAC 双凭据退款与按余额回补；
+`test_commerce_adapter.py`（4 条）走完下单→回执确认→支付对账→履约→退款，并证明伪造回执与
+重放 webhook 都不改状态；`test_docs_adapter.py`（6 条）证明 PII 在出站前被剥离且不落库、
+白名单外的 URL 在推送时被再次拒绝、拉取菜单超形状被拒，以及同步日志不含正文/URL。
 
 ```bash
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 37 组全绿、无 SKIPPED（本机实测 3341 条）
-../.venv/bin/python -m pytest                                # 106 passed：37 条适配器 + 69 条专用断言（生命周期 9、算力 13、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8）
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 组全绿、无 SKIPPED（本机实测 3460 条）
+../.venv/bin/python -m pytest                                # 125 passed：40 条适配器 + 85 条专用断言（生命周期 9、算力 13、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6）
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -773,9 +856,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 37 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。三个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `3341 checks passed across 37 groups` 且没有任何 `group(s) skipped`，pytest 要求 `106 passed`。
+  `3460 checks passed across 40 groups` 且没有任何 `group(s) skipped`，pytest 要求 `125 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `3152 checks passed across 34 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `3271 checks passed across 37 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - **`CI Gate`**：固定名称的聚合 job，`needs: [self-test, wheel-less]` 且 `if: always()`，
   解析 `toJSON(needs)` 要求每个必选 job 的结果恰好是 `success`，再下载每条腿上传的结果

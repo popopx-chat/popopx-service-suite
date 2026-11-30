@@ -692,6 +692,61 @@ class BillingService:
             row = self._heal_credit_suspension(conn, row)
             return ChargeResult(charged=0, cost=amount, balance_after=balance, account_status=row["status"], idempotent_replay=False), None
 
+    def clawback(self, *, amount: int, reason: str, idempotency_key: Optional[str] = None, ref: Optional[str] = None) -> ChargeResult:
+        """Take back credits whose sale has been reversed.
+
+        A refund at the payment provider returns the payer's money, so the
+        POPX-CP that payment granted has to leave as well. Modelled as a
+        ``consume`` — the credits were really spent, just involuntarily — so
+        ``lifetime_spent`` rises and ``balance == lifetime_granted -
+        lifetime_spent`` keeps reading true.
+
+        Unlike :meth:`charge` it is **clamped at the balance**: the money is
+        already going back, and refusing to settle the ledger because the user
+        spent the credits first would leave our two sides disagreeing.
+        ``cost`` reports what the reversal asked for, ``charged`` what the
+        balance still held; a zero row is written when nothing was left, so a
+        keyed retry replays "we already looked" instead of taking a later
+        top-up.
+        """
+        value = _positive(amount, "amount")
+        text = _text(reason, "reason")
+        key = _clean_key(idempotency_key)
+        try:
+            result, refusal = self._clawback_txn(value, text, key, ref)
+        except sqlite3.IntegrityError as exc:
+            replay = self._resolve_integrity(exc, key)
+            if replay is not None:
+                return replay
+            raise BillingError("ledger_conflict", "billing write rejected: %s" % exc, http_status=500) from exc
+        if refusal is not None:
+            raise refusal
+        assert result is not None
+        return result
+
+    def _clawback_txn(self, amount: int, reason: str, key: Optional[str], ref: Optional[str]) -> Tuple[Optional[ChargeResult], Optional[BillingError]]:
+        with self.db.transaction(immediate=True) as conn:
+            row = self._ensure_account(conn)
+            replay = self._replay_for_key(conn, key)
+            if replay is not None:
+                return replay, None
+            balance = int(row["balance"])
+            effective = min(amount, balance)
+            balance, row = self._post(
+                conn,
+                kind=KIND_CONSUME,
+                amount=effective,
+                balance=balance,
+                row=row,
+                ref=ref,
+                subject=None,
+                key=key,
+                ts=now_ms(),
+                meta={"reason": reason, "source": "clawback", "requested": amount, "clamped": effective < amount},
+            )
+            row = self._heal_credit_suspension(conn, row)
+            return ChargeResult(charged=effective, cost=amount, balance_after=balance, account_status=row["status"], idempotent_replay=False), None
+
     # ── vouchers ────────────────────────────────────────────────────────────
 
     def redeem_voucher(self, code: str, *, redeemed_by: str = "console") -> Dict[str, Any]:
@@ -2002,6 +2057,28 @@ def self_test() -> List[str]:
         exhausted.charge("ai_message")
         check("a_refund_un_fuses_an_exhaustion_halt", exhausted.refund(amount=1, reason="the action failed").account_status == STATUS_ONLINE)
         check("the_refund_row_is_the_last_word", int(exhausted_db.query_one("SELECT balance_after FROM billing_ledger ORDER BY id DESC LIMIT 1")["balance_after"]) == 1)
+        claws, claws_db = new_service(name="claws")
+        activate(claws, 50)
+        taken = claws.clawback(amount=30, reason="payment reversed", ref="pay-1")
+        check("a_clawback_takes_the_credits_back", taken.charged == 30 and claws.account().balance == 20)
+        check("a_clawback_is_a_spend_not_a_grant", claws.account().lifetime_spent == 30 and claws.account().lifetime_granted == 50)
+        check("a_clawback_rows_keep_the_invariant", claws.summary()["ledger_balanced"] is True)
+        check("a_clawback_is_a_consume_row", claws_db.query_one("SELECT kind FROM billing_ledger ORDER BY id DESC LIMIT 1")["kind"] == KIND_CONSUME)
+        clamped = claws.clawback(amount=99, reason="second reversal")
+        check("a_clawback_is_clamped_at_the_balance", clamped.charged == 20 and clamped.cost == 99 and claws.account().balance == 0)
+        check("a_clamped_clawback_marks_itself", '"clamped":true' in claws_db.query_one("SELECT meta_json FROM billing_ledger ORDER BY id DESC LIMIT 1")["meta_json"])
+        empty = claws.clawback(amount=5, reason="nothing left")
+        check("a_clawback_on_an_empty_balance_takes_zero", empty.charged == 0 and empty.cost == 5 and claws.account().balance == 0)
+        first_zero = claws.clawback(amount=5, reason="nothing left", idempotency_key="claw-0")
+        repeated = claws.clawback(amount=5, reason="nothing left", idempotency_key="claw-0")
+        check("a_keyed_zero_clawback_replays_instead_of_double_taking",
+              first_zero.idempotent_replay is False and repeated.idempotent_replay is True
+              and claws_db.scalar("SELECT COUNT(*) FROM billing_ledger WHERE idempotency_key = 'claw-0'") == 1)
+        claws.grant(credits=10, reason="top-up after reversal")
+        check("a_zero_clawback_key_does_not_eat_a_later_top_up",
+              claws.clawback(amount=5, reason="nothing left", idempotency_key="claw-0").charged == 0 and claws.account().balance == 10)
+        refuses("a_clawback_needs_a_positive_amount", "invalid_amount", lambda: claws.clawback(amount=0, reason="x"))
+        refuses("a_clawback_needs_a_reason", "invalid_argument", lambda: claws.clawback(amount=1, reason=""))
 
         # ── the engine cannot post what it does not model ────────────────────
         guard, guard_db = new_service(name="guard")

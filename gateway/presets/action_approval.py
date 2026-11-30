@@ -318,9 +318,15 @@ class ActionApprovalGate:
         }
 
     # ── the confirmation side ───────────────────────────────────────────────
-    def _take(self, receipt: Any, *, now_ms_value: Optional[int]) -> Tuple[_Pending, Dict[str, Any]]:
+    def _take(self, receipt: Any, *, now_ms_value: Optional[int], expect_task_id: Optional[str] = None) -> Tuple[_Pending, Dict[str, Any]]:
         claims = _verify(self.db, receipt, now_ms_value=now_ms_value)
         task_id = str(claims.get("task") or "")
+        if expect_task_id is not None and not hmac.compare_digest(task_id, str(expect_task_id)):
+            # A receipt is bound to the task it was minted for. A caller that
+            # knows which task it is asking about (an order, a subscription)
+            # passes it here so a valid receipt for one record cannot release
+            # another — refused before anything is popped or executed.
+            raise ApprovalError("receipt_mismatch")
         pending = self._pending.get(task_id)
         if pending is None:
             # Either already used, cancelled, expired by sweep, or lost with a
@@ -344,10 +350,11 @@ class ActionApprovalGate:
         *,
         execute: Callable[[], Any],
         now_ms_value: Optional[int] = None,
+        expect_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Release the action exactly once, then wipe its temporary state."""
 
-        pending, _claims = self._take(receipt, now_ms_value=now_ms_value)
+        pending, _claims = self._take(receipt, now_ms_value=now_ms_value, expect_task_id=expect_task_id)
         try:
             result = execute()
         finally:
@@ -363,8 +370,8 @@ class ActionApprovalGate:
             "pending": len(self._pending),
         }
 
-    def deny(self, receipt: Any, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
-        pending, _claims = self._take(receipt, now_ms_value=now_ms_value)
+    def deny(self, receipt: Any, *, now_ms_value: Optional[int] = None, expect_task_id: Optional[str] = None) -> Dict[str, Any]:
+        pending, _claims = self._take(receipt, now_ms_value=now_ms_value, expect_task_id=expect_task_id)
         try:
             pass
         finally:
@@ -522,7 +529,22 @@ def self_test() -> List[str]:
                 title="变更订阅套餐", detail="把演示订阅从基础版换到专业版。",
                 payload=sentinel, now_ms_value=now,
             )
-            done = gate.confirm(str(reopened["receipt"]), execute=execute, now_ms_value=now)
+            other = gate.request(
+                action="order.confirm", service_id="svc_a",
+                title="另一张订单", detail="用于绑定校验，不应被执行。",
+                payload="other", now_ms_value=now,
+            )
+            refuses("receipt_mismatch", lambda: gate.confirm(
+                str(reopened["receipt"]), execute=execute, now_ms_value=now,
+                expect_task_id=str(other["task_id"]),
+            ))
+            check("a_mismatched_expectation_pops_nothing",
+                  executed == [] and gate.pending_count() == 2)
+            gate.cancel(str(other["task_id"]))
+            done = gate.confirm(
+                str(reopened["receipt"]), execute=execute, now_ms_value=now,
+                expect_task_id=str(reopened["task_id"]),
+            )
             check("a_valid_receipt_releases_the_action_once",
                   done["executed"] is True and done["result"] == "merchant-ack" and executed == ["ran"])
             check("the_only_recorded_execution_is_the_confirmed_one", executed == ["ran"])

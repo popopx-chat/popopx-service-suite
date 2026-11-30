@@ -21,6 +21,7 @@ echoed back in an error message: :class:`ConfigError` names the *key*.
 import base64
 import binascii
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -197,6 +198,38 @@ def _as_url(source: Dict[str, str], key: str, default: str, schemes: List[str]) 
     raise ConfigError("%s is not a valid %s URL" % (key, "/".join(schemes)))
 
 
+_HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _as_host_list(source: Dict[str, str], key: str) -> List[str]:
+    """A comma/space separated allowlist of exact hostnames.
+
+    A bare hostname is the only accepted spelling. ``https://…``, a port, a
+    path, a wildcard or a trailing dot are all refused instead of being
+    normalised, because an operator who believes ``*.example.com`` is in force
+    and later learns it was stored as a literal would be relying on a guard
+    that does not guard. Matching is exact (see ``docs_adapter.host_allowed``);
+    subdomains must be listed one by one.
+    """
+    raw = _as_str(source, key)
+    if not raw:
+        return []
+    out: List[str] = []
+    for part in re.split(r"[,\s]+", raw):
+        host = part.strip().lower()
+        if not host:
+            continue
+        if len(host) > 253 or not _HOSTNAME_RE.match(host):
+            raise ConfigError(
+                "%s entry %r is not a bare hostname (no scheme, port, path or wildcard)" % (key, host[:60])
+            )
+        if host not in out:
+            out.append(host)
+    if len(out) > 32:
+        raise ConfigError("%s allows at most 32 hostnames" % key)
+    return out
+
+
 def _as_ed25519_public_key(source: Dict[str, str], key: str) -> Optional[bytes]:
     """Decode the official voucher verification key: 32 raw bytes, base64 or hex.
 
@@ -348,6 +381,9 @@ class Config:
     catalog_local_writes: bool
     booking_webhook_url: str
     booking_webhook_secret: str
+    connector_allowed_domains: List[str]
+    payment_webhook_secret: str
+    commerce_webhook_secret: str
     log_level: str
     warnings: List[str] = field(default_factory=list)
 
@@ -530,6 +566,9 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         catalog_local_writes=_as_bool(source, _ENV_PREFIX + "CATALOG_LOCAL_WRITES", True),
         booking_webhook_url=_as_url(source, _ENV_PREFIX + "BOOKING_WEBHOOK_URL", "", ["http", "https"]),
         booking_webhook_secret=_as_str(source, _ENV_PREFIX + "BOOKING_WEBHOOK_SECRET"),
+        connector_allowed_domains=_as_host_list(source, _ENV_PREFIX + "CONNECTOR_ALLOWED_DOMAINS"),
+        payment_webhook_secret=_as_str(source, _ENV_PREFIX + "PAYMENT_WEBHOOK_SECRET"),
+        commerce_webhook_secret=_as_str(source, _ENV_PREFIX + "COMMERCE_WEBHOOK_SECRET"),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         warnings=warnings,
     )
@@ -543,6 +582,15 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             "POPOPX_BOOKING_WEBHOOK_URL and POPOPX_BOOKING_WEBHOOK_SECRET must be set together "
             "or left both empty (empty selects the built-in demo adapter)"
         )
+
+    for label, secret in (
+        ("POPOPX_PAYMENT_WEBHOOK_SECRET", config.payment_webhook_secret),
+        ("POPOPX_COMMERCE_WEBHOOK_SECRET", config.commerce_webhook_secret),
+    ):
+        if secret and len(secret.encode("utf-8")) < 16:
+            raise ConfigError(
+                "%s must be at least 16 bytes: an HMAC secret this short is brute-forceable offline" % label
+            )
 
     if plugins.alert_ops and not config.alert_webhook_token:
         config.warnings.append(
@@ -929,6 +977,24 @@ def self_test() -> List[str]:
           "must be set together" in refusal("must be set together", lambda: load({"POPOPX_BOOKING_WEBHOOK_SECRET": "s" * 32})))
     paired = load({"POPOPX_BOOKING_WEBHOOK_URL": "https://merchant.example.test/hook", "POPOPX_BOOKING_WEBHOOK_SECRET": "s" * 32})
     check("a_complete_booking_webhook_pair_loads", paired.booking_webhook_url.startswith("https://") and paired.booking_webhook_secret == "s" * 32)
+
+    # ── 5b. the commercial connectors: allowlist and HMAC secrets ───────────
+    check("the_connector_allowlist_is_empty_by_default", three_lines.connector_allowed_domains == [])
+    hosts = load({"POPOPX_CONNECTOR_ALLOWED_DOMAINS": "sheets.googleapis.com, api.notion.com"})
+    check("a_connector_allowlist_splits_on_commas_and_spaces", hosts.connector_allowed_domains == ["sheets.googleapis.com", "api.notion.com"])
+    check("a_scheme_in_the_allowlist_is_refused_not_normalised",
+          "bare hostname" in refusal("bare hostname", lambda: load({"POPOPX_CONNECTOR_ALLOWED_DOMAINS": "https://sheets.googleapis.com"})))
+    check("a_wildcard_in_the_allowlist_is_refused",
+          "bare hostname" in refusal("bare hostname", lambda: load({"POPOPX_CONNECTOR_ALLOWED_DOMAINS": "*.googleapis.com"})))
+    check("a_port_in_the_allowlist_is_refused",
+          "bare hostname" in refusal("bare hostname", lambda: load({"POPOPX_CONNECTOR_ALLOWED_DOMAINS": "sheets.googleapis.com:443"})))
+    check("a_short_payment_secret_is_refused_before_it_can_sign",
+          "at least 16 bytes" in refusal("at least 16 bytes", lambda: load({"POPOPX_PAYMENT_WEBHOOK_SECRET": "short"})))
+    check("a_short_commerce_secret_is_refused_before_it_can_sign",
+          "at least 16 bytes" in refusal("at least 16 bytes", lambda: load({"POPOPX_COMMERCE_WEBHOOK_SECRET": "short"})))
+    connector_secrets = load({"POPOPX_PAYMENT_WEBHOOK_SECRET": "p" * 32, "POPOPX_COMMERCE_WEBHOOK_SECRET": "c" * 32})
+    check("a_payment_and_commerce_secret_round_trip",
+          connector_secrets.payment_webhook_secret == "p" * 32 and connector_secrets.commerce_webhook_secret == "c" * 32)
 
     # ── 10. warnings: the settings that run, but not as the operator means ──
     check("alert_ops_without_a_webhook_token_warns_and_says_401", any("ALERT_WEBHOOK_TOKEN" in w and "401" in w for w in load({"POPOPX_ALERT_WEBHOOK_TOKEN": None}).warnings))
