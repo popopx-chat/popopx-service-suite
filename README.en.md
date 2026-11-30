@@ -675,7 +675,7 @@ token without the required scope gets 403 rather than 401 (`admin_auth.py:205`).
 deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
 also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
 its own shared token (`alert_ops_plugin.py:1216`). The console sends header and query at once
-(`gateway/app/static/index.html:667`–`:669`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:691`–`:693`) so one token works whichever route it lands on.
 Field names below are the ones the handlers read.
 
 ```bash
