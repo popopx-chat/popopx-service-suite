@@ -170,6 +170,7 @@ from app.data_lifecycle import policy_engine as lifecycle_engine
 from presets import official_channel as official_channel_preset
 from presets import utility_service as utility_service_preset
 from presets import booking_concierge as booking_preset
+from security import scoped_acl
 from presets.booking_concierge import adapter as booking_adapter_module
 from marketplace import errors as marketplace_errors
 from marketplace import is_loopback_host
@@ -3680,9 +3681,16 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         """Who is acting: the token's label (root is labelled ``root``).
 
         Only the label, never the token: the label is what an operator minted it
-        with, and a secret has no business in an audit row or a log line.
+        with, and a secret has no business in an audit row or a log line. A
+        service-account grant is named by its ``service_id``, which is the
+        identity the catalog and the audit columns are keyed by.
         """
-        grant = admin_auth.grant_from_request(request) or {}
+        grant = admin_auth.grant_from_request(request)
+        if grant is None:
+            service = scoped_acl.grant_from_request(request) or {}
+            if service:
+                return "service:%s" % (service.get("service_id") or "unknown")
+            grant = {}
         return str(grant.get("label") or grant.get("token_id") or "root")
 
     def admin_required(request: Request, *, root_only: bool = False) -> None:
@@ -3693,6 +3701,25 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         middleware (a unit test, an included router in another app). Keeping the
         check in the handler is what makes ``route_census()`` able to see it.
         """
+        service = scoped_acl.grant_from_request(request)
+        if service is not None:
+            # A service-account token has no ``core:`` resources: its whole
+            # vocabulary is the six-scope map in `scoped_acl.authorize`. Asking
+            # for root-only is always a refusal, by the documented name.
+            if root_only:
+                raise GatewayError(
+                    403, "insufficient_scope", "a service token cannot administer this route"
+                )
+            verdict = scoped_acl.authorize(
+                service, request.method, request.url.path, plugin_prefixes=ADMIN_PLUGIN_PREFIXES
+            )
+            if not verdict["allowed"]:
+                scoped_acl.record_decision(
+                    gw.db, request, action=verdict["action"], target=verdict["target"],
+                    outcome="deny", reason=verdict["reason"],
+                )
+                raise GatewayError(403, "insufficient_scope", verdict["reason"])
+            return
         grant = admin_auth.grant_from_request(request)
         if grant is None:
             presented = admin_auth.presented_credential(
@@ -3829,6 +3856,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         bury the scoped decisions this table exists to show.
         """
         path = request.url.path
+        catalog_path = path == "/api/catalog/services" or path.startswith("/api/catalog/services/")
         public_plugin = path.startswith("/api/v1/plugins/") and (
             path.endswith(PUBLIC_PLUGIN_SUFFIXES) or plugin_route_is_public(request.method, path)
         )
@@ -3838,15 +3866,57 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             and not public_plugin
             and (str(request.method).upper(), path) not in PUBLIC_ROUTE_KEYS
         )
-        if not plugin_path and not core_path:
+        if not plugin_path and not core_path and not catalog_path:
             return await call_next(request)
         presented = admin_auth.presented_credential(
             request.headers, request.query_params.get("token") or ""
         )
+        # The service-account tier is checked before the admin tier: a `pxs_`
+        # token is not a credential `admin_auth` knows, and returning 401 from
+        # there would hide the scoped decision this branch exists to make.
+        if presented.startswith(scoped_acl.TOKEN_PREFIX):
+            service_grant, service_rejected = scoped_acl.resolve_presented(gw.db, presented, path=path)
+            if service_grant is not None:
+                setattr(request.state, scoped_acl.STATE_ATTR, service_grant)
+                verdict = scoped_acl.authorize(
+                    service_grant, request.method, path, plugin_prefixes=ADMIN_PLUGIN_PREFIXES
+                )
+                scoped_acl.record_audit(
+                    gw.db,
+                    token_id=service_grant.get("token_id"),
+                    service_id=str(service_grant.get("service_id") or ""),
+                    target=verdict["target"],
+                    action=verdict["action"],
+                    outcome="allow" if verdict["allowed"] else "deny",
+                    reason=verdict["reason"],
+                )
+                if not verdict["allowed"]:
+                    return JSONResponse(
+                        {"ok": False, "error": "insufficient_scope", "detail": verdict["reason"]},
+                        status_code=403,
+                    )
+                return await call_next(request)
+            if service_rejected is not None or catalog_path:
+                body = {"ok": False, "error": "unauthorized"}
+                if service_rejected:
+                    body["detail"] = "this service token is %s" % service_rejected.get("reason")
+                return JSONResponse(body, status_code=401)
+            # An unknown `pxs_` token on a plugin/core path falls through and is
+            # refused there exactly like an unknown admin token (401).
         grant, rejected = admin_auth.resolve_presented(
             gw.db, presented, gw.config.admin_token, path=path
         )
         if grant is None:
+            if catalog_path:
+                # The two public GETs stay public; a *dead* credential is still
+                # worth a 401 so an operator notices a rotated token.
+                if rejected:
+                    return JSONResponse(
+                        {"ok": False, "error": "unauthorized",
+                         "detail": "this admin token is %s" % rejected.get("reason")},
+                        status_code=401,
+                    )
+                return await call_next(request)
             if plugin_path:
                 body: Dict[str, Any] = {"ok": False, "error": "unauthorized"}
                 if rejected:
@@ -3862,20 +3932,25 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 )
             return await call_next(request)
         setattr(request.state, admin_auth.STATE_ATTR, grant)
-        resource, root_only = admin_auth.resource_for_path(path, ADMIN_PLUGIN_PREFIXES)
-        if not admin_auth.scope_allows(
-            grant, resource, write=admin_auth.write_method(request.method), root_only=root_only
-        ):
-            admin_auth.record_audit(
-                gw.db, grant.get("token_id"), "request", path, "scope_denied", 403
-            )
-            return JSONResponse(
-                {"ok": False, "error": "forbidden",
-                 "detail": "this admin token does not allow %s %s" % (request.method, path)},
-                status_code=403,
-            )
+        if not catalog_path:
+            # Catalog reads were public before scoped admin tokens existed, and
+            # the handlers decide who may see an unpublished row; the admin
+            # scope check would otherwise turn a tokenless public GET into a 403
+            # for every token holder.
+            resource, root_only = admin_auth.resource_for_path(path, ADMIN_PLUGIN_PREFIXES)
+            if not admin_auth.scope_allows(
+                grant, resource, write=admin_auth.write_method(request.method), root_only=root_only
+            ):
+                admin_auth.record_audit(
+                    gw.db, grant.get("token_id"), "request", path, "scope_denied", 403
+                )
+                return JSONResponse(
+                    {"ok": False, "error": "forbidden",
+                     "detail": "this admin token does not allow %s %s" % (request.method, path)},
+                    status_code=403,
+                )
         response = await call_next(request)
-        if not grant.get("root"):
+        if not grant.get("root") and not catalog_path:
             admin_auth.record_audit(
                 gw.db, grant.get("token_id"), "request", path, "used", response.status_code
             )
@@ -4053,6 +4128,58 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         if row is None:
             raise not_found("token_not_found", "no scoped admin token with that id")
         changed = admin_auth.revoke_token(gw.db, token_id)
+        return {"ok": True, "id": token_id, "revoked": changed}
+
+    # ── per-service scoped tokens (`pxs_`) ──────────────────────────────────
+    # Same shape as the admin-token block above, same root-only rule: a service
+    # token can never mint, list or revoke service tokens (the middleware refuses
+    # every `/api/v1/admin/*` path for it as an unmapped route).
+
+    @app.get("/api/v1/admin/service-tokens")
+    async def admin_service_tokens_list(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        return {"ok": True, "tokens": scoped_acl.list_tokens(gw.db)}
+
+    @app.post("/api/v1/admin/service-tokens")
+    async def admin_service_tokens_mint(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        days = int_or_none(body.get("expires_in_days"))
+        if days is not None and (days < 1 or days > 3650):
+            raise bad_request("expires_in_days_out_of_range", "expires_in_days must be between 1 and 3650")
+        expires_at = now_ms() + days * 86_400_000 if days is not None else None
+        try:
+            minted = scoped_acl.mint_token(
+                gw.db,
+                body.get("label"),
+                body.get("service_id"),
+                body.get("scopes"),
+                allowed_plugins=body.get("allowed_plugins"),
+                expires_at_ms=expires_at,
+            )
+        except ValueError as exc:
+            raise bad_request("invalid_token_request", str(exc)) from exc
+        return minted
+
+    @app.get("/api/v1/admin/service-tokens/audit")
+    async def admin_service_tokens_audit(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        raw_limit = request.query_params.get("limit") if request.query_params else None
+        try:
+            limit = int(raw_limit) if raw_limit not in (None, "") else 50
+        except (TypeError, ValueError):
+            raise bad_request("invalid_limit", "limit must be an integer")
+        if limit < 1 or limit > 500:
+            raise bad_request("invalid_limit", "limit must be between 1 and 500")
+        return {"ok": True, "audit": scoped_acl.list_audit(gw.db, limit=limit)}
+
+    @app.delete("/api/v1/admin/service-tokens/{token_id}")
+    async def admin_service_tokens_revoke(token_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        row = gw.db.query_one("SELECT id FROM service_tokens WHERE id = ?", (token_id,))
+        if row is None:
+            raise not_found("token_not_found", "no service token with that id")
+        changed = scoped_acl.revoke_token(gw.db, token_id)
         return {"ok": True, "id": token_id, "revoked": changed}
 
     @app.post("/api/v1/node/address")
@@ -4922,15 +5049,53 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 
     @app.get("/api/catalog/services")
     async def catalog_services(category: str = "", pricing: str = "", query: str = "", limit: int = 50) -> Dict[str, Any]:
+        # Anonymous and published-only by default; the review queue (any other
+        # status) is an operator question and lives on the root-only route below,
+        # so this endpoint's guard story stays "public GET, no credential read".
         services = catalog_store.list_services(
             gw.db, category=category or None, pricing=pricing or None, query=query or None, limit=limit
         )
         return {"ok": True, "count": len(services), "services": services}
 
+    @app.get("/api/v1/admin/catalog/services")
+    async def admin_catalog_services(
+        request: Request, category: str = "", pricing: str = "", query: str = "", status: str = "", limit: int = 50
+    ) -> Dict[str, Any]:
+        """The operator's view of the same table: drafts, rejects, suspensions, tombstones."""
+        admin_required(request, root_only=True)
+        services = catalog_store.list_services(
+            gw.db,
+            category=category or None,
+            pricing=pricing or None,
+            query=query or None,
+            status=status or None,
+            include_removed=True,
+            limit=limit,
+        )
+        return {"ok": True, "count": len(services), "services": services}
+
     @app.get("/api/catalog/services/{service_id}")
-    async def catalog_service_detail(service_id: str) -> Dict[str, Any]:
-        service = catalog_store.get_service(gw.db, service_id, include_manifest=True)
-        if service is None:
+    async def catalog_service_detail(service_id: str, request: Request) -> Dict[str, Any]:
+        service = catalog_store.get_service(gw.db, service_id, include_removed=True, include_manifest=True)
+        visible = service is not None and service.get("status") == "published"
+        if service is not None and not visible:
+            admin = admin_auth.grant_from_request(request)
+            service_grant = scoped_acl.grant_from_request(request)
+            if admin is not None and bool(admin.get("root")):
+                visible = True
+            elif service_grant is not None and scoped_acl.grant_owns(service_grant, service_id):
+                visible = True
+            elif service_grant is not None:
+                scoped_acl.record_decision(
+                    gw.db, request, action="catalog:read", target=service_id,
+                    outcome="deny", reason="foreign_service",
+                )
+        if service is not None and service.get("status") == "removed":
+            visible = False
+        if not visible:
+            # Anonymous callers cannot tell a draft from a missing id: same 404.
+            if service is not None:
+                service = None
             raise not_found("service_not_found", "%r is not in the catalog" % service_id)
         return {"ok": True, "service": service}
 
@@ -4942,13 +5107,100 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         raw_manifest = body.get("manifest")
         if not isinstance(raw_manifest, dict):
             raise bad_request("manifest_required", "pass {\"manifest\": {…}} with the service descriptor")
+        service_grant = scoped_acl.grant_from_request(request)
+        quota_calls = body.get("quota_calls")
+        quota_window_ms = body.get("quota_window_ms")
+        initial_status: Optional[str] = None
+        manifest_id = str(raw_manifest.get("service_id") or "")
+        existing = catalog_store.get_service(gw.db, manifest_id, include_removed=True) if manifest_id else None
+        if (
+            body.get("replace")
+            and existing is not None
+            and existing.get("status") == "pending_review"
+        ):
+            # Editing a listing while the operator is reviewing it would silently
+            # swap the bytes under the verdict; withdraw or let the review land.
+            raise GatewayError(
+                409, "status_locked",
+                "this service is pending review; the operator must reject, approve or "
+                "suspend it before its manifest can be replaced",
+            )
+        if service_grant is not None:
+            manifest_service = str(raw_manifest.get("service_id") or "")
+            if not scoped_acl.grant_owns(service_grant, manifest_service):
+                scoped_acl.record_decision(
+                    gw.db, request, action="catalog:write", target=manifest_service,
+                    outcome="deny", reason="foreign_service",
+                )
+                raise GatewayError(
+                    403, "insufficient_scope",
+                    "this token is bound to %r and cannot register %r"
+                    % (service_grant["service_id"], manifest_service or "<empty>"),
+                )
+            if quota_calls is not None or quota_window_ms is not None:
+                raise GatewayError(
+                    403, "quota_operator_only",
+                    "call quotas are operator configuration; they are set by the root admin after review",
+                )
+            if existing is not None and existing.get("status") not in ("draft", "rejected", "suspended", "removed"):
+                if body.get("replace"):
+                    raise GatewayError(
+                        409, "status_locked",
+                        "a service in status %r is under review or live; ask the operator to suspend it "
+                        "before replacing it" % existing.get("status"),
+                    )
+                # Re-registering the same bytes under the live row is a no-op below.
+            # A token-minted listing always starts (or restarts) as a draft; an
+            # operator publish goes through /review.
+            if existing is None or existing.get("status") in ("removed", "draft", "rejected", "suspended"):
+                initial_status = "draft"
+        else:
+            requested = str(body.get("initial_status") or "").strip().lower()
+            initial_status = requested or None
         result = catalog_store.register(
             gw.db,
             raw_manifest,
             replace=bool(body.get("replace")),
             signature=body.get("signature") or "",
-            quota_calls=body.get("quota_calls"),
-            quota_window_ms=body.get("quota_window_ms"),
+            quota_calls=quota_calls,
+            quota_window_ms=quota_window_ms,
+            initial_status=initial_status,
+        )
+        return {"ok": True, **result}
+
+    @app.post("/api/catalog/services/{service_id}/lifecycle")
+    async def catalog_lifecycle(service_id: str, request: Request) -> Dict[str, Any]:
+        """The owner's one lifecycle verb: submit a draft for review."""
+        admin_required(request)
+        catalog_local_only(request)
+        body = await json_body(request)
+        action = str(body.get("action") or "").strip().lower()
+        if action != "submit":
+            raise bad_request(
+                "action_invalid",
+                "the lifecycle route accepts action=submit; verdicts go through /review",
+            )
+        service_grant = scoped_acl.grant_from_request(request)
+        if service_grant is not None and not scoped_acl.grant_owns(service_grant, service_id):
+            scoped_acl.record_decision(
+                gw.db, request, action="catalog:write", target=service_id,
+                outcome="deny", reason="foreign_service",
+            )
+            raise GatewayError(403, "insufficient_scope", "foreign_service")
+        result = catalog_store.transition(gw.db, service_id, action, reason=str(body.get("reason") or ""))
+        return {"ok": True, **result}
+
+    @app.post("/api/catalog/services/{service_id}/review")
+    async def catalog_review(service_id: str, request: Request) -> Dict[str, Any]:
+        """The operator's verdict: approve / reject (with reason) / publish / suspend."""
+        admin_required(request, root_only=True)
+        catalog_local_only(request)
+        body = await json_body(request)
+        result = catalog_store.transition(
+            gw.db,
+            service_id,
+            str(body.get("action") or "").strip().lower(),
+            reason=str(body.get("reason") or ""),
         )
         return {"ok": True, **result}
 
@@ -7447,6 +7699,8 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "marketplace.store",
     "marketplace.metering",
     "presets.booking_concierge",
+    "security.scoped_acl",
+    "presets.action_approval",
 )
 
 

@@ -28,23 +28,50 @@ MIN_WINDOW_MS = 60_000
 MAX_WINDOW_MS = 31 * DAY_MS
 MAX_QUOTA_CALLS = 1_000_000_000
 
+#: The review lifecycle, in the order a self-submission walks it. `rejected`
+#: and `suspended` are operator verdicts with a reason; `removed` is the soft
+#: delete and is reachable from any live status, deliberately outside the flow.
+STATUSES = ("draft", "pending_review", "approved", "published", "rejected", "suspended", "removed")
+
+#: What a *registration* may ask for. `approved`/`published` are the operator's
+#: call via the default or the lifecycle route; a caller cannot self-approve.
+REGISTRATION_STATUSES = ("draft", "pending_review", "published")
+
+#: Two synchronous operator verdicts need a reason; publish/submit clear it.
+_REASON_REQUIRED = ("reject", "suspend")
+
+#: action → (from-statuses, to-status)
+TRANSITIONS = {
+    "submit": (("draft", "rejected"), "pending_review"),
+    "approve": (("pending_review",), "approved"),
+    "reject": (("pending_review", "approved"), "rejected"),
+    "publish": (("approved",), "published"),
+    "suspend": (("published",), "suspended"),
+}
+
+MAX_REASON_LEN = 280
+
 __all__ = [
     "DAY_MS",
     "MAX_QUOTA_CALLS",
     "MAX_WINDOW_MS",
     "MIN_WINDOW_MS",
+    "REGISTRATION_STATUSES",
+    "STATUSES",
+    "TRANSITIONS",
     "get_service",
     "list_services",
     "register",
     "remove",
     "self_test",
+    "transition",
 ]
 
 _COLUMNS = (
     "service_id, schema, name, description, category, capabilities_json, pricing,"
     " price_per_call_cp, api_version, endpoint, public_key, key_algorithm,"
     " manifest_json, manifest_hash, signature, quota_calls, quota_window_ms,"
-    " status, created_at_ms, updated_at_ms"
+    " status, status_reason, created_at_ms, updated_at_ms"
 )
 
 
@@ -73,6 +100,7 @@ def _public(row: Mapping[str, Any], *, include_manifest: bool = False) -> Dict[s
         "quota_calls": row.get("quota_calls"),
         "quota_window_ms": int(row.get("quota_window_ms") or DAY_MS),
         "status": str(row.get("status") or ""),
+        "status_reason": str(row.get("status_reason") or ""),
         "created_at_ms": int(row.get("created_at_ms") or 0),
         "updated_at_ms": int(row.get("updated_at_ms") or 0),
     }
@@ -110,6 +138,19 @@ def _now(now_ms_value: Optional[int]) -> int:
     return int(now_ms_value) if now_ms_value is not None else now_ms()
 
 
+def _registration_status(initial_status: Any) -> str:
+    if initial_status is None:
+        return "published"
+    wanted = str(initial_status or "").strip().lower()
+    if wanted not in REGISTRATION_STATUSES:
+        raise MarketplaceError(
+            "status_invalid",
+            "%r is not a registration status; expected one of %s"
+            % (wanted, list(REGISTRATION_STATUSES)),
+        )
+    return wanted
+
+
 def register(
     db: Any,
     raw_manifest: Any,
@@ -118,17 +159,25 @@ def register(
     signature: Any = "",
     quota_calls: Any = None,
     quota_window_ms: Any = None,
+    initial_status: Any = None,
     now_ms_value: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Register or refresh one manifest. Idempotent for identical bytes.
 
     Outcomes:
-    * new id (or a previously removed one) → ``created`` true;
+    * new id (or a previously removed one) → ``created`` true, at
+      ``initial_status`` (default ``published``, so a pre-lifecycle caller sees
+      the same directory it always did);
     * identical manifest + quota, no ``replace`` → no write, ``unchanged`` true;
     * different manifest for a live id without ``replace`` → 409
       ``service_exists`` (the deliberate anti-hijack rule: owning a name is not
       permission to overwrite it);
     * ``replace`` → the row is updated in place and keeps ``created_at_ms``.
+
+    ``replace`` never changes the review status: a rejected or suspended row
+    stays exactly that until the operator publishes it, so re-posting bytes is
+    not a way to skip review. ``initial_status`` is therefore refused on a live
+    row unless it names the status the row already has.
     """
 
     parsed = manifest_module.normalize(raw_manifest)
@@ -140,14 +189,24 @@ def register(
     quota, window = _normalize_quota(quota_calls, quota_window_ms)
     now = _now(now_ms_value)
     signature_text = str(signature or "").strip()
+    requested_status = _registration_status(initial_status)
 
     with db.transaction(immediate=True):
         row = db.query_one("SELECT * FROM catalog_services WHERE service_id = ?", (parsed["service_id"],))
         if row is not None:
             current = _row(row)
+            current_status = str(current.get("status") or "")
+            live = current_status != "removed"
             same_bytes = current.get("manifest_hash") == digest
             same_quota = current.get("quota_calls") == quota and int(current.get("quota_window_ms") or 0) == window
-            if current.get("status") == "active" and same_bytes and same_quota and not replace:
+            if initial_status is not None and live and current_status != requested_status:
+                raise MarketplaceError(
+                    "status_via_lifecycle",
+                    "%r is %r; move it with the lifecycle route, not a re-registration"
+                    % (parsed["service_id"], current_status),
+                    status=409,
+                )
+            if live and same_bytes and same_quota and not replace:
                 return {
                     "created": False,
                     "updated": False,
@@ -155,26 +214,29 @@ def register(
                     "signed": signed or bool(current.get("signature")),
                     "service": _public(current),
                 }
-            if current.get("status") == "active" and not replace:
+            if live and not replace:
                 raise MarketplaceError(
                     "service_exists",
                     "%r is already registered with different bytes; pass replace=true to overwrite"
                     % parsed["service_id"],
                     status=409,
                 )
+            new_status = current_status if live else requested_status
             db.execute(
                 "UPDATE catalog_services SET schema = ?, name = ?, description = ?, category = ?,"
                 " capabilities_json = ?, pricing = ?, price_per_call_cp = ?, api_version = ?,"
                 " endpoint = ?, public_key = ?, key_algorithm = ?, manifest_json = ?,"
                 " manifest_hash = ?, signature = ?, quota_calls = ?, quota_window_ms = ?,"
-                " status = 'active', updated_at_ms = ? WHERE service_id = ?",
+                " status = ?, status_reason = ?, updated_at_ms = ? WHERE service_id = ?",
                 (
                     parsed["schema"], parsed["name"], parsed["description"], parsed["category"],
                     json.dumps(parsed["capabilities"], ensure_ascii=False, separators=(",", ":")),
                     parsed["pricing"], parsed["price_per_call_cp"], parsed["api_version"],
                     parsed["endpoint"], parsed["public_key"], parsed["key_algorithm"],
                     json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
-                    digest, signature_text, quota, window, now, parsed["service_id"],
+                    digest, signature_text, quota, window, new_status,
+                    str(current.get("status_reason") or "") if live else "",
+                    now, parsed["service_id"],
                 ),
             )
             updated = _row(db.query_one("SELECT * FROM catalog_services WHERE service_id = ?", (parsed["service_id"],)))
@@ -196,7 +258,7 @@ def register(
                 parsed["pricing"], parsed["price_per_call_cp"], parsed["api_version"],
                 parsed["endpoint"], parsed["public_key"], parsed["key_algorithm"],
                 json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
-                digest, signature_text, quota, window, "active", now, now,
+                digest, signature_text, quota, window, requested_status, "", now, now,
             ),
         )
         created = _row(db.query_one("SELECT * FROM catalog_services WHERE service_id = ?", (parsed["service_id"],)))
@@ -206,6 +268,68 @@ def register(
             "unchanged": False,
             "signed": signed,
             "service": _public(created),
+        }
+
+
+def transition(
+    db: Any,
+    service_id: Any,
+    action: Any,
+    *,
+    reason: Any = "",
+    now_ms_value: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Move one service through the review lifecycle, or refuse with a code.
+
+    Legal edges are exactly ``TRANSITIONS``: submit (draft/rejected →
+    pending_review), approve (pending_review → approved), reject (pending_review
+    or approved → rejected, reason required), publish (approved → published) and
+    suspend (published → suspended, reason required). Anything else — including
+    an edge that would skip a step — is ``transition_invalid`` with 409, so an
+    approval cannot be forged out of a draft by posting the right action name.
+    """
+
+    wanted = str(service_id or "").strip()
+    if not wanted:
+        raise MarketplaceError("service_id_required")
+    verb = str(action or "").strip().lower()
+    if verb not in TRANSITIONS:
+        raise MarketplaceError(
+            "action_invalid",
+            "%r is not a lifecycle action; expected one of %s" % (verb, sorted(TRANSITIONS)),
+        )
+    note = " ".join(str(reason or "").split())
+    if verb in _REASON_REQUIRED and not note:
+        raise MarketplaceError("reason_required", "%s needs a non-empty reason" % verb)
+    if len(note) > MAX_REASON_LEN:
+        raise MarketplaceError("reason_invalid", "reason must be %d characters or fewer" % MAX_REASON_LEN)
+    if verb not in _REASON_REQUIRED and note:
+        raise MarketplaceError("reason_invalid", "%s does not take a reason (use reject or suspend)" % verb)
+    now = _now(now_ms_value)
+    with db.transaction(immediate=True):
+        row = db.query_one("SELECT * FROM catalog_services WHERE service_id = ?", (wanted,))
+        if row is None:
+            raise MarketplaceError("service_not_found", wanted, status=404)
+        current = _row(row)
+        current_status = str(current.get("status") or "")
+        allowed_from, target_status = TRANSITIONS[verb]
+        if current_status not in allowed_from:
+            raise MarketplaceError(
+                "transition_invalid",
+                "%s → %s is not a legal edge" % (current_status, target_status),
+                status=409,
+            )
+        db.execute(
+            "UPDATE catalog_services SET status = ?, status_reason = ?, updated_at_ms = ?"
+            " WHERE service_id = ? AND status = ?",
+            (target_status, note if verb in _REASON_REQUIRED else "", now, wanted, current_status),
+        )
+        updated = _row(db.query_one("SELECT * FROM catalog_services WHERE service_id = ?", (wanted,)))
+        return {
+            "ok": True,
+            "previous": current_status,
+            "status": target_status,
+            "service": _public(updated),
         }
 
 
@@ -234,6 +358,14 @@ def remove(db: Any, service_id: Any, *, now_ms_value: Optional[int] = None) -> D
 def get_service(
     db: Any, service_id: Any, *, include_removed: bool = False, include_manifest: bool = False
 ) -> Optional[Dict[str, Any]]:
+    """One entry; by default only a *published* row exists to the public.
+
+    ``include_removed`` keeps its historical meaning for operators ("show me
+    rows the public directory hides") and now covers every unpublished status.
+    The detail route uses it for an owner or an admin; a draft is never visible
+    without a credential.
+    """
+
     wanted = str(service_id or "").strip()
     if not wanted:
         return None
@@ -241,7 +373,7 @@ def get_service(
     if row is None:
         return None
     current = _row(row)
-    if current.get("status") != "active" and not include_removed:
+    if current.get("status") != "published" and not include_removed:
         return None
     return _public(current, include_manifest=include_manifest)
 
@@ -252,15 +384,27 @@ def list_services(
     category: Any = None,
     pricing: Any = None,
     query: Any = None,
+    status: Any = None,
     include_removed: bool = False,
     limit: Any = 50,
 ) -> List[Dict[str, Any]]:
-    """Browse the directory. Filters are validated, not silently ignored."""
+    """Browse the directory. Filters are validated, not silently ignored.
+
+    Only ``published`` rows are listed unless the caller explicitly asks for a
+    status (operator review queue) or for every row; the route restricts both
+    to the root credential.
+    """
 
     clauses: List[str] = []
     params: List[Any] = []
-    if not include_removed:
-        clauses.append("status = 'active'")
+    if status is not None and str(status).strip():
+        wanted_status = str(status).strip().lower()
+        if wanted_status not in STATUSES:
+            raise MarketplaceError("status_unknown", "%r is not one of %s" % (wanted_status, list(STATUSES)))
+        clauses.append("status = ?")
+        params.append(wanted_status)
+    elif not include_removed:
+        clauses.append("status = 'published'")
     if category:
         wanted = str(category).strip().lower()
         if wanted not in manifest_module.CATEGORIES:
@@ -293,6 +437,9 @@ def list_services(
 
 
 def self_test() -> List[str]:
+    # `importlib.util` is a submodule: another suite having imported it once is
+    # not a guarantee, and a Group-A-only run must not fail on its absence.
+    import importlib.util
     import tempfile
     from pathlib import Path
 
@@ -345,7 +492,8 @@ def self_test() -> List[str]:
             register(db, dict(unpriced, service_id="demo.translate", name="翻译", category="translation", pricing="free"))
             register(db, dict(unpriced, service_id="demo.media", name="图片", category="media", pricing="subscription"))
             names = [entry["service_id"] for entry in list_services(db)]
-            check("the_directory_lists_every_active_service_sorted", names == ["demo.booking", "demo.media", "demo.translate"])
+            check("the_directory_lists_every_published_service_sorted", names == ["demo.booking", "demo.media", "demo.translate"])
+            check("a_plain_registration_publishes_immediately", first["service"]["status"] == "published")
             check("the_category_filter_works",
                   [entry["service_id"] for entry in list_services(db, category="translation")] == ["demo.translate"])
             check("the_pricing_filter_works",
@@ -372,6 +520,56 @@ def self_test() -> List[str]:
             check("re_registering_a_removed_id_revives_it", revived["created"] is False and revived["updated"] is True)
             check("the_revived_row_is_visible_again", "demo.media" in [e["service_id"] for e in list_services(db)])
 
+            # ── the review lifecycle ─────────────────────────────────────────
+            draft_manifest = dict(unpriced, service_id="demo.review", name="待审服务", category="translation", pricing="free")
+            drafted = register(db, draft_manifest, initial_status="draft", now_ms_value=10_000)
+            check("a_self_submission_starts_as_a_draft", drafted["service"]["status"] == "draft")
+            check("a_draft_is_invisible_to_the_directory",
+                  "demo.review" not in [e["service_id"] for e in list_services(db)]
+                  and get_service(db, "demo.review") is None
+                  and get_service(db, "demo.review", include_removed=True)["status"] == "draft")
+            refusal("status_invalid", lambda: register(db, dict(draft_manifest, service_id="demo.selfpub"),
+                                                       initial_status="approved"))
+            refusal("transition_invalid", lambda: transition(db, "demo.review", "publish"))
+            submitted = transition(db, "demo.review", "submit", now_ms_value=11_000)
+            check("submit_moves_a_draft_into_review",
+                  submitted["previous"] == "draft" and submitted["status"] == "pending_review")
+            check("the_review_queue_is_a_status_filter",
+                  [e["service_id"] for e in list_services(db, status="pending_review")] == ["demo.review"]
+                  and list_services(db, query="待审") == [])
+            refusal("reason_required", lambda: transition(db, "demo.review", "reject"))
+            refused = transition(db, "demo.review", "reject", reason="缺少端点说明", now_ms_value=12_000)
+            check("a_rejection_carries_its_reason",
+                  refused["status"] == "rejected" and refused["service"]["status_reason"] == "缺少端点说明"
+                  and get_service(db, "demo.review") is None)
+            check("reason_is_cleared_on_resubmission",
+                  transition(db, "demo.review", "submit")["service"]["status_reason"] == "")
+            check("approve_then_publish_reaches_the_directory",
+                  transition(db, "demo.review", "approve")["status"] == "approved"
+                  and get_service(db, "demo.review") is None
+                  and transition(db, "demo.review", "publish")["status"] == "published"
+                  and "demo.review" in [e["service_id"] for e in list_services(db)])
+            refusal("reason_required", lambda: transition(db, "demo.review", "suspend"))
+            suspended = transition(db, "demo.review", "suspend", reason="合规复核", now_ms_value=13_000)
+            check("suspend_takes_a_published_row_off_the_directory",
+                  suspended["status"] == "suspended" and get_service(db, "demo.review") is None)
+            kept = register(db, dict(draft_manifest, name="待审服务二"), replace=True, now_ms_value=14_000)
+            check("replace_does_not_change_the_review_status",
+                  kept["service"]["status"] == "suspended" and kept["service"]["status_reason"] == "合规复核")
+            refusal("status_via_lifecycle", lambda: register(db, dict(draft_manifest, service_id="demo.review"),
+                                                             initial_status="published", replace=True))
+            removed_review = remove(db, "demo.review")
+            try:
+                transition(db, "demo.review", "submit")
+            except MarketplaceError as exc:
+                closed_code = exc.code
+            else:
+                closed_code = ""
+            check("removal_closes_the_lifecycle",
+                  removed_review["service"]["status"] == "removed" and closed_code == "transition_invalid")
+            refusal("action_invalid", lambda: transition(db, "demo.review", "teleport"))
+            refusal("status_unknown", lambda: list_services(db, status="nowhere"))
+
             refusal("quota_invalid", lambda: register(db, dict(base, service_id="q1"), quota_calls=0))
             refusal("quota_invalid", lambda: register(db, dict(base, service_id="q2"), quota_calls=5, quota_window_ms=1))
             refusal("service_id_required", lambda: remove(db, ""))
@@ -383,7 +581,7 @@ def self_test() -> List[str]:
                   table.isdisjoint({"contact_id", "queue", "address", "text", "body", "payload", "uid"}))
             check("the_catalog_schema_keeps_the_manifest_as_one_json_column", "manifest_json" in table)
 
-            if __import__("importlib").util.find_spec("cryptography") is not None:
+            if importlib.util.find_spec("cryptography") is not None:
                 from base64 import urlsafe_b64encode
 
                 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey

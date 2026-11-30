@@ -84,8 +84,11 @@ def _service_for_meter(db: Any, service_id: Any) -> Dict[str, Any]:
     wanted = str(service_id or "").strip()
     if not wanted:
         raise MarketplaceError("service_id_required")
+    # Only a published row is a live contract; metering a draft, a suspended
+    # or a removed service would hand out free quota to something the directory
+    # does not offer.
     row = db.query_one("SELECT * FROM catalog_services WHERE service_id = ?", (wanted,))
-    if row is None or str(row["status"]) != "active":
+    if row is None or str(row["status"]) != "published":
         raise MarketplaceError("service_not_found", wanted, status=404)
     return {key: row[key] for key in row.keys()}
 
@@ -326,6 +329,14 @@ def self_test() -> List[str]:
             check("a_service_without_a_quota_is_unlimited",
                   free["allowed"] is True and free["quota_calls"] is None and free["remaining"] is None)
 
+            store_module.register(db, dict(base, service_id="meter.draft"), initial_status="draft", now_ms_value=1_500)
+            try:
+                record_call(db, "meter.draft", now_ms_value=1_500)
+            except MarketplaceError as exc:
+                draft_code = exc.code
+            else:
+                draft_code = ""
+            check("a_draft_is_not_a_live_contract", draft_code == "service_not_found")
             refusal("service_not_found", lambda: record_call(db, "meter.missing"))
             store_module.remove(db, "meter.free", now_ms_value=2_000)
             refusal("service_not_found", lambda: record_call(db, "meter.free"))

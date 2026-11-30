@@ -9,7 +9,7 @@ gateway objects (a menu, a channel, a few cards) and proves itself with its own
 deployment that never activates a preset, and it keeps every preset auditable
 on a machine with no wheels installed.
 
-Three presets ship today:
+Four presets ship today:
 ``utility_service``
     The POPOPX 实用工具服务号. A standard 3x5 two-level menu whose leaves do
     local-only work (URL tracking-parameter scrubbing, a salted memo
@@ -33,6 +33,13 @@ Three presets ship today:
     and receipt are HMAC-signed, expiring tokens carrying slot metadata only —
     no contact, no phone number, no free text — and every click runs under
     ``zero_retention``.
+
+``action_approval``
+    The high-risk action gate used by service-account code, not a menu. It
+    builds a ``popopx.agent.task.v1`` approval card, mints one HMAC-signed
+    expiring confirmation receipt, and releases the action exactly once — only
+    for a valid receipt, from memory only, wiped on confirm/deny/cancel/expiry.
+    It has nothing to activate: no route, no menu revision, no table.
 
 Activation is explicit and can be done without a browser or a new endpoint::
 
@@ -69,6 +76,9 @@ class PresetSpec:
     title: str
     description: str
     needs_crypto: bool = False
+    #: False for a preset that configures nothing in a database (a library gate
+    #: the service code calls); ``python -m presets activate`` must not offer it.
+    activatable: bool = True
 
 
 PRESET_SPECS: Tuple[PresetSpec, ...] = (
@@ -90,6 +100,13 @@ PRESET_SPECS: Tuple[PresetSpec, ...] = (
         package="presets.booking_concierge",
         title="智能会议室与日程预约演示服务号",
         description="Slot query → signed booking receipt → verifiable voucher, zero-retention, no contact data.",
+    ),
+    PresetSpec(
+        preset_id="action_approval",
+        package="presets.action_approval",
+        title="高风险操作人工确认门",
+        description="popopx.agent.task.v1 approval card; one HMAC-signed receipt releases the action exactly once.",
+        activatable=False,
     ),
 )
 

@@ -73,7 +73,7 @@ popopx-service-suite/
   the `ImportError`
   text appended (`gateway/app/main.py:3603`). What a standard-library-only machine *can* do is
   run 32 of the 35 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3029 checks across 32 groups** figure below is, and it is
+  as `SKIPPED` — that is what the **3152 checks across 34 groups** figure below is, and it is
   not a gateway answering requests.
 - A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
   `127.0.0.1:5225`.
@@ -309,8 +309,11 @@ what the nine console panels read.
 
 ### Official presets (Utility Service Account / Zero-Knowledge Channel / Booking Concierge)
 
-`gateway/presets/` ships three out-of-the-box official presets. None adds an HTTP route or
-changes an existing interface:
+`gateway/presets/` ships three out-of-the-box official presets, plus a fourth module that is
+only called from service-account code: the high-risk action gate `action_approval` (see the
+last subsection of "Secrets at rest, scoped tokens and signed alert intake"). It has nothing
+to write into a database, so `python -m presets activate` does not offer it. None of the four
+adds an HTTP route or changes an existing interface:
 
 - `utility_service` (`popopx_utility_service`): a two-level bottom menu (3 top items with 3/2/3
   children — 8 leaves; Privacy tools / Security checkup / Ecosystem guides); any tap answers
@@ -344,7 +347,7 @@ Manage and activate with `python -m presets` (from `gateway/`, reading the same 
 
 ```bash
 cd gateway
-python -m presets list                                                # the three presets and their dependency status
+python -m presets list                                                # four entries (one not activatable) and their dependency status
 python -m presets activate utility_service                            # store the menu only, push to nobody
 python -m presets activate utility_service --push                     # optional: push to every follower with a session (billed per menu_push)
 python -m presets activate official_channel --relay smp1.example.com  # create the channel and record a relay
@@ -369,12 +372,19 @@ adds no plugin and touches no phone protocol:
   (`manifest_hash`); the optional signature verifies against the manifest's own key, which
   proves key possession only, and refuses by name as `crypto_unavailable` when `cryptography`
   is missing instead of pretending it verified.
-- **Browsing is public**: `GET /api/catalog/services` (filtered by `category` / `pricing` /
-  `query` / `limit`) and `GET /api/catalog/services/{service_id}` (manifest included) need no
-  token.
+- **Browsing is public and published-only**: `GET /api/catalog/services` (filtered by
+  `category` / `pricing` / `query` / `limit`) and `GET /api/catalog/services/{service_id}`
+  (manifest included) need no token, but return `published` rows only; drafts, pending
+  reviews, rejects, suspensions and tombstones are 404/absent for an anonymous caller.
+- **Review lifecycle**: `draft → pending_review → approved → published`, with `rejected`
+  (reason required, resubmittable) and `suspended` off a published row. The owner calls
+  `POST …/{service_id}/lifecycle` (`action=submit`); the operator calls `…/review` with the
+  root token (`approve`/`reject`/`publish`/`suspend`), and `GET /api/v1/admin/catalog/services?status=`
+  is the review queue. The lifecycle subsection under "Secrets at rest…" has the details.
 - **Writes are loopback-only by default**: `POST /api/catalog/services` (register/replace),
   `DELETE …/{service_id}` (deregister, soft delete), `POST …/{service_id}/usage` (record one
-  call) and `GET …/{service_id}/usage` (export the summary) each require the admin token *and*
+  call) and `GET …/{service_id}/usage` (export the summary) each require a management
+  credential (root, a `pxa_` token, or a `pxs_` token bound to the same `service_id`) *and*
   a loopback `request.client.host`, otherwise `403 local_writes_only`;
   `POPOPX_CATALOG_LOCAL_WRITES=0` is the documented relaxation for deployments behind a
   reverse proxy. A deregistered service leaves the public browse, but its historical usage
@@ -388,9 +398,11 @@ adds no plugin and touches no phone protocol:
   window inside the same transaction; over quota answers `allowed:false` and records nothing;
   `cost` records several calls at once; the summary exports by window and status code, and
   stays readable after the service is deregistered.
-- The console gained a "service catalog & metering" panel (register, browse, detail, record a
-  call, summary); its API table lines up with the catalog routes, and the route-drift checks
-  stay green in both directions.
+- Beside the "service catalog & metering" panel (register, browse, detail, record a call,
+  summary), this batch adds a "review & publish" panel (pull the queue by status, submit /
+  approve / reject / publish / suspend) and a "service tokens" panel (mint, list, revoke,
+  audit); their API table lines up with the catalog and token routes, and the route-drift
+  checks stay green in both directions.
 
 ## Open workflow and DAV connectors
 
@@ -495,6 +507,72 @@ path beside the root token. The root token stays unstored and behaves exactly as
   `scope_denied`/`revoked` with the status code, keeping the latest 5000 rows. The console's
   "API tokens" panel is the management surface for these four routes.
 
+**Service-scoped tokens (`gateway/security/scoped_acl.py`, `pxs_…`, four `/api/v1/admin/service-tokens*` routes)**
+- A second fine-grained credential beside `pxa_…`: each token serves **exactly one `service_id`**,
+  and its scope is the closed six-tuple `catalog:read` / `catalog:write` / `plugin:invoke` /
+  `channel:publish` / `booking:manage` / `metering:read`, with read and write fully separate
+  (`catalog:read` never implies write and vice versa). `plugin:invoke` requires a non-empty
+  `allowed_plugins` allowlist, which may only appear with it; `service_id` follows the catalog
+  id rule (lowercase, 2–64 characters, address shapes refused). The admin-token `*` and
+  `core:*` scopes do not exist here.
+- The database holds only the SHA-256 and a 16-character prefix; the plaintext appears once in
+  the `POST /api/v1/admin/service-tokens` response. `GET` (list), `GET …/audit?limit=` and
+  `DELETE …/{token_id}` are root-only, and revocation is instant: the next request is 401,
+  with no restart.
+- The middleware decides before the route runs: plugin paths go through `allowed_plugins`
+  (an unmounted prefix is `unknown_plugin`, never a wildcard); `/api/catalog/*` maps by method
+  to the read or write scope, and a `service_id` in the path must equal the token's own
+  (`foreign_service`); `POST /api/catalog/services` is re-checked in the handler, and a denial
+  there is audited too; channel create / URI change / rotation need `channel:publish`; card
+  settlement needs `booking:manage` (the settlement target is left empty in the audit because
+  a card id can embed contact hints); `/review` is `operator_only` for every service token.
+  An insufficient scope is uniformly `403 insufficient_scope`. The two public catalog `GET`s
+  stay backward compatible: anonymous callers still get 200, and only a dead credential earns
+  a 401.
+- The `service_token_audit` table has exactly eight columns (`token_id`, `service_id`,
+  `target`, `action`, `outcome`, `reason`, `created_at_ms` and an autoincrement `id`), records
+  only allow/deny verdicts, sanitises targets by shape (address-shaped ones are dropped) and
+  keeps the latest 5000 rows — no column can hold a caller, a request body or a raw path. The
+  console's "service tokens" panel is the management surface for these four routes.
+
+**Catalog review lifecycle (`marketplace/store.transition()`, the `/lifecycle` and `/review` catalog routes)**
+- The state machine is closed: `draft → pending_review → approved → published`, plus
+  `rejected` (a reason is mandatory, ≤280 characters, stored in `status_reason`, resubmittable)
+  and `suspended` (from published; public browse and detail stop returning it at once). An
+  action outside the transition table is `409 transition_invalid`, an unknown action is
+  `400 action_invalid`, and a duplicate submit is refused by the same table.
+- The public `GET /api/catalog/services` returns `published` only (that is the one visible
+  behaviour change: before, there was no status concept and every row was browsable), and the
+  detail route answers drafts/rejects/suspensions/tombstones with 404 — an anonymous caller
+  cannot tell "never existed" from "not listed". The root token reads the review queue through
+  `GET /api/v1/admin/catalog/services?status=` (without `status`: every non-removed row); a
+  service token sees only its own row.
+- Loopback + management-token registration is unchanged (no `initial_status` still means
+  `published`); `initial_status=draft` creates a draft. Rows registered by a service token are
+  **always `draft`**, quota fields are operator configuration (`quota_operator_only`), and
+  while a row is pending review a replace from either side is `409 status_locked`. The
+  `catalog_services` v2→v3 upgrade rebuilds in place: `active` reads as `published`, usage
+  counters and manifest hashes survive (11 self-test checks pin that migration).
+
+**High-risk action approval (`gateway/presets/action_approval.py`, no HTTP route)**
+- Before an order confirmation, subscription change or sensitive outbound call, service-account
+  code calls `ActionApprovalGate.request()` to build a `popopx.agent.task.v1` confirmation card
+  (`::POPOPX_AGENT::v1::` + canonical JSON) and mint a `pxaa1.` receipt:
+  b64url(canonical claims) + "." + b64url(HMAC-SHA256). The claims bind the task, the service,
+  the action, a one-shot nonce and a 5-minute expiry; the receipt goes only to the requester,
+  and pending state lives in process memory only.
+- Only a receipt verified by this module releases the action: pop the pending entry, execute,
+  then wipe, so one receipt releases exactly once. Replayed, expired and post-restart receipts
+  are `receipt_not_pending` / `receipt_expired` and the action never runs. The client-side
+  receipt is an Ed25519 device signature whose public key travels inside it, so the server
+  cannot use it to authenticate the user; the gateway therefore verifies the HMAC receipt it
+  minted itself — the module docstring says this outright instead of pretending to verify a
+  device signature.
+- Temporary payloads and nonces are wiped on confirm/deny/cancel/expiry, and the database gains
+  exactly one settings row (the HMAC key); a whole-database byte scan proves the request body
+  never reaches disk. It is a library, not a menu: `python -m presets list` shows the fourth
+  entry, but `activate` does not offer it.
+
 **Signed alert intake (`POPOPX_ALERT_WEBHOOK_SECRET`, `alert_ops_plugin.py`)**
 - When set, `POST /api/v1/plugins/alerts/webhook` requires, after the shared
   `POPOPX_ALERT_WEBHOOK_TOKEN`, both `X-Popopx-Timestamp: <unix seconds>` and
@@ -509,15 +587,16 @@ path beside the root token. The root token stays unstored and behaves exactly as
 
 ## Typical operations
 
-Every `/api/v1/` call takes a credential: either the root admin token in a header (a `?token=`
-query parameter is also accepted) or a scoped `pxa_…` token minted at
-`POST /api/v1/admin/tokens`. Four spellings are accepted everywhere —
+Every `/api/v1/` call takes a credential: the root admin token in a header (a `?token=`
+query parameter is also accepted), a scoped `pxa_…` token minted at
+`POST /api/v1/admin/tokens`, or a `pxs_…` service token from
+`POST /api/v1/admin/service-tokens`. Four spellings are accepted everywhere —
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and `?token=` — and a scoped
 token without the required scope gets 403 rather than 401 (`admin_auth.py:205`). The one
 deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
 also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
 its own shared token (`alert_ops_plugin.py:1216`). The console sends header and query at once
-(`gateway/app/static/index.html:660`–`:662`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:667`–`:669`) so one token works whichever route it lands on.
 Field names below are the ones the handlers read.
 
 ```bash
@@ -629,7 +708,7 @@ the plugin/node layer.
 
 ## API overview
 
-142 routes. The 72 declared in this file's tree are printed by
+149 routes. The 79 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -639,21 +718,30 @@ the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops`
 declared routes, the three data-lifecycle routes (`GET`/`PUT` policies, `POST` erase), the
 four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup)
 and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
-loopback-admin writes: register, deregister, record a call, export the summary) are the three
-most recent batches.
+loopback-admin writes: register, deregister, record a call, export the summary) were the
+previous batches. This batch adds seven more: the review view
+`GET /api/v1/admin/catalog/services` (root-only, including drafts/rejects/suspensions/
+tombstones), `POST /api/catalog/services/{service_id}/lifecycle` (owner submits for review)
+and `…/review` (root-only verdict), plus the four `/api/v1/admin/service-tokens*` routes
+(list, mint, audit, revoke). The public set is unchanged: the two catalog `GET`s remain the
+only token-free data routes.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
-credential with an insufficient scope is 403. The credential is either the root token
-(`POPOPX_ADMIN_TOKEN`) or a scoped `pxa_…` token minted at `POST /api/v1/admin/tokens`; both
-are accepted as `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
+credential with an insufficient scope is 403. The credential is the root token
+(`POPOPX_ADMIN_TOKEN`), a scoped `pxa_…` token minted at `POST /api/v1/admin/tokens`, or a
+`pxs_…` service token minted at `POST /api/v1/admin/service-tokens` and bound to a single
+`service_id` (it covers catalog read/write, plugin invoke, channel publish, booking
+settlement and metering read; every `/api/v1/admin/*` path answers it with
+`insufficient_scope`); the three share four accepted spellings:
+`x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3688`, `:3820`) instead of each assembling its own header test;
+(`gateway/app/main.py:3728`, `:3906`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
-(`gateway/app/static/index.html:660`–`:662`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:667`–`:669`) so one token works whichever route it lands on.
 Five classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
@@ -711,7 +799,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 35 groups in total, run in one command:
+Every module ships a `self_test()`; 37 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -725,12 +813,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-11-30
 `/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
-measured result was **3029 checks across 32 groups**: `app.crypto_service.crypto_self_test` (needs
+measured result was **3152 checks across 34 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running on the same machine inside a venv that has
-`gateway/requirements.txt` installed measured **3218 checks across 35 groups**, and the
+`gateway/requirements.txt` installed measured **3341 checks across 37 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the official
 channel's 18 wheel-only checks, and the 4+2 real-signature checks in
 `marketplace.manifest`/`marketplace.store`: the runner prints `crypto_self_test 6 checks`,
@@ -739,13 +827,13 @@ group, while `app.vault` reports 29 checks with `cryptography` present and only 
 (16 real seal/open checks are replaced by a named `VaultUnavailable` assertion),
 `presets.official_channel` is 45-versus-27 (18 decrypt/tamper/rotation checks that only run
 with the wheel), and `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
-34-versus-32, so `3029 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3218`. The protocol layer is the same
+52-versus-50, so `3152 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3341`. The protocol layer is the same
 309 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-11-30: the repository `.venv`'s
 3.9.6 (fastapi 0.128.8) and a venv built from `brew`'s Python 3.11.18 (fastapi 0.165.0)
-both measure **3218 checks across 35 groups, exit 0** with the wheels installed, while a
-wheel-less venv from the same 3.11.18 measures **3029 / 32**, group-for-group identical to
+both measure **3341 checks across 37 groups, exit 0** with the wheels installed, while a
+wheel-less venv from the same 3.11.18 measures **3152 / 34**, group-for-group identical to
 `/usr/bin/python3`'s 3.9.6.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
@@ -788,10 +876,19 @@ fallback rather than skipping, so it cannot quietly read true on the configurati
 
 Assertions cover the protocol layer, database, configuration, scoped tokens, encryption at
 rest, billing, cryptography, the node bridge, data lifecycle, compute authorization, the nine
-plugins, the service catalog, cross-implementation cryptography, the three official presets,
+plugins, the service catalog, the high-risk action gate, cross-implementation cryptography, the
+three official presets,
 and the HTTP group
 `app.main.http_self_test` — that last one issues real requests
 against the ASGI app, so it can tell a mounted route from a route that merely exists in source.
+This batch's two groups are `security.scoped_acl` (51, identical on both interpreters) and
+`presets.action_approval` (42, identical on both interpreters): the first pins the closed six
+scopes, "a `pxs_` token stores only the SHA-256 and a 16-character prefix", the cross-service
+and cross-plugin denial matrix, and the audit table's exact 8 columns (no column can hold a
+caller or a body); the second pins the canonical `popopx.agent.task.v1` JSON and the
+`::POPOPX_AGENT::v1::` marker, byte-exact receipt verification, one-shot consumption,
+failure-closed expiry/restart, and a byte-wise database scan proving pending state stays in
+memory (with a control that must be found).
 The three preset groups are `presets.utility_service` (46, identical on both interpreters),
 `presets.official_channel` (45 with `cryptography`, 27 without) and `presets.booking_concierge`
 (62, identical on both interpreters): the first pins the menu (3 top items with 3/2/3
@@ -803,9 +900,12 @@ chain, the signed slot and receipt tokens (tamper/expiry/wrong-kind refused one 
 whole-database byte scan proving no booking token lands on disk.
 
 The three catalog groups are `marketplace.manifest` (34 with `cryptography`, 30 without),
-`marketplace.store` (34-versus-32) and `marketplace.metering` (37, identical on both
+`marketplace.store` (52-versus-50) and `marketplace.metering` (38, identical on both
 interpreters): the first pins the v1 closed vocabulary, the canonical SHA-256 and optional
-Ed25519 verification; the second pins the idempotent register/replace/soft-delete semantics;
+Ed25519 verification; the second pins the idempotent register/replace/soft-delete semantics,
+the five-state review machine's transition table and the mandatory reject reason (including 11
+assertions on the in-place v2→v3 upgrade: `active` reads as `published`, usage counters and
+manifest hashes survive, retired statuses are refused by the CHECK);
 the third pins "the ledger has exactly five columns" — 19 identity-shaped field names are
 refused by name before any write (the suite names five of them), and `PRAGMA table_info` plus
 a byte-wise scan together prove caller identity, queue address and request body never land on
@@ -815,7 +915,7 @@ disk (the scan carries a visible control that must be found).
 `SELF_TEST_MODULES` and calls the same `self_test()`, uses `importorskip` for
 `crypto_self_test`, `opaque_invite_self_test` and `http_self_test` to keep the runner's
 SKIPPED semantics, then calls `assert_routes_are_gated()` once; it does not copy a single
-assertion. Five dedicated files bypass `self_test()` and re-prove the four scenarios at the
+assertion. Eight dedicated files bypass `self_test()` and re-prove the four scenarios at the
 API level: `test_data_lifecycle.py` (9 cases) scans every `*.db*` file byte-wise with an
 ephemeral control that does reach disk, proves a failed delivery still wipes and audits
 `reject`, and proves erasure is idempotent with a fixed audit column set;
@@ -841,13 +941,29 @@ signed receipt card→voucher card, tampered/expired/wrong-kind tokens each retu
 error code, a zero-retention tap writing no cards or outbox rows, and the Webhook adapter's
 request to a fake merchant HMAC-signed with no contact, queue or UID in the body, while an
 unsigned merchant answer is refused.
+This batch adds three more: `test_scoped_acl.py` (7 cases) proves over real HTTP that a
+read-only token gets 403 on a write and lands no row, that service A's token touching service B
+is always `foreign_service`/`operator_only`, that a revoked token's next request is 401, that
+the plugin allowlist is exact to the id (an unmounted prefix is `unknown_plugin`), that an
+expired token is refused, and that the audit table has exactly 8 columns plus a byte-wise scan
+with a visible control (the request-body sentinel is in no file); `test_catalog_lifecycle.py`
+(6 cases) proves the old behaviour is unchanged (stateless registration still lands
+`published`), that draft→pending_review→approved→published is the only public path, that a
+reject needs a reason and can be resubmitted, that a suspension hides browse and detail, that
+an out-of-order transition is `transition_invalid`, that a replace during review is
+`status_locked`, and that public browse lists published rows only;
+`test_action_approval.py` (8 cases) proves empty/forged/tampered/foreign receipts execute zero
+times, that a genuine receipt releases exactly once and a replay is `receipt_not_pending`,
+that deny/cancel/expiry execute nothing, that a restart fails closed, and that only the HMAC
+key row persists while pending payloads stay in memory (another byte-wise scan with a control
+that must be found).
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 35 groups green, no SKIPPED (3218 here)
-../.venv/bin/python -m pytest                                # 83 passed: 35 adapter + 48 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 37 groups green, no SKIPPED (3341 here)
+../.venv/bin/python -m pytest                                # 106 passed: 37 adapter + 69 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8)
 ```
 
 ### Remote CI (GitHub Actions)
@@ -857,11 +973,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 35 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3218 checks passed across 35 groups` with no
-  `group(s) skipped`, and pytest `83 passed`.
+  requires the self-test line `3341 checks passed across 37 groups` with no
+  `group(s) skipped`, and pytest `106 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3029 checks passed across 32 groups` with exactly 3 named SKIPPED groups
+  `3152 checks passed across 34 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
   `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly

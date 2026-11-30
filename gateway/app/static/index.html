@@ -360,6 +360,9 @@ var API = {
   catalogRemove:  ["DELETE", "/api/catalog/services/{service_id}"],
   catalogUsage:   ["GET", "/api/catalog/services/{service_id}/usage"],
   catalogRecord:  ["POST", "/api/catalog/services/{service_id}/usage"],
+  catalogAdminList:["GET", "/api/v1/admin/catalog/services"],
+  catalogSubmit:  ["POST", "/api/catalog/services/{service_id}/lifecycle"],
+  catalogReview:  ["POST", "/api/catalog/services/{service_id}/review"],
 
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],
@@ -373,6 +376,10 @@ var API = {
   adminTokenMint:["POST", "/api/v1/admin/tokens"],
   adminTokenAudit:["GET", "/api/v1/admin/tokens/audit"],
   adminTokenRevoke:["DELETE", "/api/v1/admin/tokens/{token_id}"],
+  serviceTokens:["GET", "/api/v1/admin/service-tokens"],
+  serviceTokenMint:["POST", "/api/v1/admin/service-tokens"],
+  serviceTokenAudit:["GET", "/api/v1/admin/service-tokens/audit"],
+  serviceTokenRevoke:["DELETE", "/api/v1/admin/service-tokens/{token_id}"],
   settings:     ["GET", "/api/v1/settings"],
   settingPut:   ["PUT", "/api/v1/settings/{key}"],
   diagnostics:  ["GET", "/api/v1/diagnostics"],
@@ -4170,9 +4177,11 @@ VIEWS.tokens = function (host) {
 
 VIEWS.catalog = function (host) {
   var browseS = section("服务目录", "公开只读：任何客户端都可浏览；上架、下架与计量写入仅限本机管理员");
+  var reviewS = section("审核与发布", "draft → pending_review → approved → published；驳回带原因、可暂停，公开目录只返回 published");
   var regS = section("本地开发者上架", "manifest 按 popopx.service.manifest.v1 校验；替换已有条目需显式勾选");
   var meterS = section("匿名用量计量", "账本只有 service_id、时间窗、调用次数与状态码；身份与正文类字段会被拒绝");
-  [browseS, regS, meterS].forEach(function (s) { host.appendChild(s.node); });
+  var tokenS = section("服务令牌（pxs_ · 按服务隔离）", "库中只有哈希与前缀，明文仅创建响应出现一次；吊销在下一个请求即生效；审计不含调用者与正文");
+  [browseS, reviewS, regS, meterS, tokenS].forEach(function (s) { host.appendChild(s.node); });
 
   /* —— 浏览 —— */
   var catSel = sel([["", "全部分类"], ["translation", "translation"], ["media", "media"],
@@ -4250,6 +4259,66 @@ VIEWS.catalog = function (host) {
       ])));
   }
 
+  /* —— 审核与发布 —— */
+  var revSel = sel([["pending_review", "pending_review（待审）"], ["draft", "draft"],
+    ["approved", "approved"], ["rejected", "rejected"], ["published", "published"],
+    ["suspended", "suspended"]], { class: "in mini" });
+  var revOut = h("div");
+  reviewS.body.appendChild(h("div", { class: "row", style: "margin:10px 0" }, revSel,
+    btn("刷新队列", function () { return loadReview(); }, { tone: "mini" })));
+  reviewS.body.appendChild(revOut);
+
+  function reviewAct(serviceId, action, promptText) {
+    var reason = promptText ? window.prompt(promptText, "") : "";
+    if (promptText && reason === null) return Promise.resolve(null);
+    return call("catalogReview", { params: { service_id: serviceId },
+      body: { action: action, reason: reason || "" } })
+      .then(function (r) { return loadReview().then(function () { return r; }); });
+  }
+
+  function loadReview() {
+    return call("catalogAdminList", { query: { status: revSel.value, limit: 100 } }).then(function (r) {
+      clear(revOut);
+      revOut.appendChild(tableOf([
+        { label: "service_id", get: function (s) { return h("span", { class: "mono", text: s.service_id }); } },
+        { label: "名称", get: function (s) { return s.name; } },
+        { label: "状态", get: function (s) {
+            return chip(s.status, s.status === "published" ? "g"
+              : (s.status === "rejected" || s.status === "suspended") ? "w" : "");
+          } },
+        { label: "原因", get: function (s) { return s.status_reason || "—"; } },
+        { label: "更新时间", get: function (s) { return ago(s.updated_at_ms); } },
+        { label: "操作", get: function (s) {
+            var acts = [];
+            if (s.status === "draft" || s.status === "rejected") {
+              acts.push(btn("提交审核", function () {
+                return call("catalogSubmit", { params: { service_id: s.service_id }, body: { action: "submit" } })
+                  .then(function (r) { return loadReview().then(function () { return r; }); });
+              }, { tone: "mini", out: function () { return revOut; } }));
+            }
+            if (s.status === "pending_review") {
+              acts.push(btn("通过", function () { return reviewAct(s.service_id, "approve"); },
+                { tone: "mini", out: function () { return revOut; } }));
+              acts.push(btn("驳回", function () {
+                return reviewAct(s.service_id, "reject", "驳回原因（必填，最多 280 字）：");
+              }, { tone: "mini dan", out: function () { return revOut; } }));
+            }
+            if (s.status === "approved") {
+              acts.push(btn("发布", function () { return reviewAct(s.service_id, "publish"); },
+                { tone: "mini pri", out: function () { return revOut; } }));
+            }
+            if (s.status === "published") {
+              acts.push(btn("暂停", function () {
+                return reviewAct(s.service_id, "suspend", "暂停原因（可选）：");
+              }, { tone: "mini dan", out: function () { return revOut; } }));
+            }
+            return h("span", { class: "row" }, acts.length ? acts : h("span", { class: "nil", text: "—" }));
+          } }
+      ], r.services || [], "（该状态下没有条目）"));
+      return r;
+    });
+  }
+
   /* —— 上架 —— */
   var mfIn = area({ rows: 10, class: "in mono", spellcheck: "false",
     placeholder: '{\n  "schema": "popopx.service.manifest.v1",\n  "service_id": "demo.translate",\n  "name": "示例翻译",\n  "category": "translation",\n  "capabilities": ["translate.text"],\n  "pricing": "free",\n  "api_version": "1"\n}' });
@@ -4314,7 +4383,98 @@ VIEWS.catalog = function (host) {
       });
   }
 
+  /* —— 服务令牌 —— */
+  var tkLabel = inp({ placeholder: "标签（必填）", class: "in mini" });
+  var tkService = inp({ placeholder: "service_id，例如 demo.translate", class: "in mono mini" });
+  var tkPlugins = inp({ placeholder: "allowed_plugins（逗号分隔，仅 plugin:invoke 需要）", class: "in mono mini" });
+  var tkDays = inp({ type: "number", min: "1", max: "3650", placeholder: "有效天数（留空长期）", class: "in mini" });
+  var scopeCks = [["catalog:read", "读目录"], ["catalog:write", "写目录"], ["plugin:invoke", "调插件"],
+    ["channel:publish", "发频道"], ["booking:manage", "订单结算"], ["metering:read", "读计量"]]
+    .map(function (pair) { return { scope: pair[0], ck: chk(pair[1] + " · " + pair[0], false) }; });
+  var mintOut = h("div");
+  tokenS.body.appendChild(field("绑定服务", h("div", { class: "row" }, tkLabel, tkService, tkDays),
+    "一个令牌只服务一个 service_id；跨服务访问会被中间件以 insufficient_scope 拒绝"));
+  tokenS.body.appendChild(h("div", { class: "row", style: "margin-top:10px" },
+    scopeCks.map(function (s) { return s.ck.node; })));
+  tokenS.body.appendChild(h("div", { class: "row", style: "margin-top:10px" }, tkPlugins,
+    h("span", { class: "grow" }),
+    btn("创建令牌", function () {
+      var scopes = scopeCks.filter(function (s) { return s.ck.get(); })
+        .map(function (s) { return s.scope; });
+      var plugins = tkPlugins.value.split(",").map(function (p) { return p.trim(); })
+        .filter(function (p) { return !!p; });
+      var body = { label: tkLabel.value.trim(), service_id: tkService.value.trim(), scopes: scopes };
+      if (plugins.length) body.allowed_plugins = plugins;
+      if (tkDays.value) body.expires_in_days = n(tkDays.value);
+      return call("serviceTokenMint", { body: body }).then(function (r) {
+        clear(mintOut);
+        mintOut.appendChild(h("div", { class: "result" },
+          h("div", { class: "rh" }, h("b", { text: "令牌只显示这一次" }), chip(r.service_id, "i")),
+          h("div", { class: "rb" }, kv([
+            ["id", h("span", { class: "mono", text: r.id })],
+            ["token", h("span", { class: "mono", text: r.token })],
+            ["scopes", r.scopes.join(", ")],
+            ["allowed_plugins", (r.allowed_plugins || []).join(", ") || "—"]
+          ]))));
+        loadTokens();
+        return r;
+      });
+    }, { tone: "pri", out: function () { return mintOut; } })));
+  tokenS.body.appendChild(mintOut);
+  var tkListOut = h("div"), tkAuditOut = h("div");
+  tokenS.body.appendChild(h("div", { class: "row", style: "margin:12px 0" },
+    btn("刷新令牌", function () { return loadTokens(); }, { tone: "mini" }),
+    btn("读取审计", function () { return loadTokenAudit(); }, { tone: "mini gho" })));
+  tokenS.body.appendChild(tkListOut);
+  tokenS.body.appendChild(tkAuditOut);
+
+  function loadTokens() {
+    return call("serviceTokens").then(function (r) {
+      clear(tkListOut);
+      tkListOut.appendChild(tableOf([
+        { label: "id", get: function (t) { return h("span", { class: "mono", text: t.id }); } },
+        { label: "服务", get: function (t) { return chip(t.service_id, "i"); } },
+        { label: "标签", get: function (t) { return t.label; } },
+        { label: "前缀", get: function (t) { return h("span", { class: "mono", text: t.token_prefix + "…" }); } },
+        { label: "scopes", get: function (t) { return (t.scopes || []).join(", "); } },
+        { label: "插件", get: function (t) { return (t.allowed_plugins || []).join(", ") || "—"; } },
+        { label: "状态", get: function (t) {
+            if (t.revoked) return chip("已吊销", "w");
+            if (t.expires_at_ms && t.expires_at_ms < Date.now()) return chip("已过期", "w");
+            return chip("有效", "g");
+          } },
+        { label: "最近使用", get: function (t) { return t.last_used_at_ms ? ago(t.last_used_at_ms) : "从未"; } },
+        { label: "操作", get: function (t) {
+            if (t.revoked) return h("span", { class: "nil", text: "—" });
+            return btn("吊销", function () {
+              return call("serviceTokenRevoke", { params: { token_id: t.id } })
+                .then(function (r) { return loadTokens().then(function () { return r; }); });
+            }, { tone: "mini dan", out: function () { return tkListOut; }, confirm: "吊销即时生效，确认？" });
+          } }
+      ], r.tokens || [], "（还没有服务令牌）"));
+      return r;
+    });
+  }
+
+  function loadTokenAudit() {
+    return call("serviceTokenAudit", { query: { limit: 100 } }).then(function (r) {
+      clear(tkAuditOut);
+      tkAuditOut.appendChild(tableOf([
+        { label: "时间", get: function (a) { return ago(a.created_at_ms); } },
+        { label: "令牌", get: function (a) { return h("span", { class: "mono", text: a.token_id }); } },
+        { label: "服务", get: function (a) { return chip(a.service_id, "i"); } },
+        { label: "动作", get: function (a) { return h("span", { class: "mono", text: a.action }); } },
+        { label: "对象", get: function (a) { return a.target || "—"; } },
+        { label: "判定", get: function (a) { return chip(a.outcome, a.outcome === "allow" ? "g" : "w"); } },
+        { label: "原因", get: function (a) { return a.reason || "—"; } }
+      ], r.audit || [], "（暂无审计记录）"));
+      return r;
+    });
+  }
+
   loadList().catch(function (e) { renderError(listOut, e); });
+  loadReview().catch(function () {});
+  loadTokens().catch(function () {});
 };
 
 /* ======================================================================== *

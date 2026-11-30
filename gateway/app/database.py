@@ -49,7 +49,50 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: v2 widened the ``callbacks.status`` CHECK: the router writes `unmatched` (a
 #: payload no handler claimed) and `error` (a handler that raised), and v1
 #: rejected both, so those UPDATEs failed and the row stayed at `received`.
-SCHEMA_VERSION = 2
+#: v3 gave ``catalog_services`` its review lifecycle: the old CHECK only knew
+#: `active`/`removed`, so `draft`, `pending_review`, `approved`, `published`,
+#: `rejected` and `suspended` were unrepresentable. `active` rows are migrated
+#: to `published`, which is the same statement the old status made to a reader.
+SCHEMA_VERSION = 3
+
+
+#: One source of truth for the catalog table: the fresh schema and the v2→v3
+#: rebuild must agree byte for byte, or a migrated file and a new file would
+#: accept different statuses.
+_CATALOG_SERVICES_V3_DDL = """
+-- The open service catalog: one row per service_id, soft-deleted so the usage
+-- ledger never points at a service that vanished from the directory.
+-- `manifest_json` is the canonical manifest the signature (if any) covered.
+-- `status` is the review lifecycle (`draft` → `pending_review` → `approved` →
+-- `published`, plus `rejected`/`suspended`/`removed`); `status_reason` carries
+-- the operator's rejection or suspension note and is cleared when the row is
+-- published again. Both columns are operator metadata, never caller data.
+CREATE TABLE IF NOT EXISTS catalog_services (
+    service_id          TEXT PRIMARY KEY,
+    schema              TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    category            TEXT NOT NULL,
+    capabilities_json   TEXT NOT NULL DEFAULT '[]',
+    pricing             TEXT NOT NULL,
+    price_per_call_cp   INTEGER,
+    api_version         TEXT NOT NULL,
+    endpoint            TEXT NOT NULL DEFAULT '',
+    public_key          TEXT NOT NULL DEFAULT '',
+    key_algorithm       TEXT NOT NULL DEFAULT '',
+    manifest_json       TEXT NOT NULL,
+    manifest_hash       TEXT NOT NULL,
+    signature           TEXT NOT NULL DEFAULT '',
+    quota_calls         INTEGER,
+    quota_window_ms     INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'published'
+                        CHECK (status IN ('draft','pending_review','approved',
+                                          'published','rejected','suspended','removed')),
+    status_reason       TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+"""
 
 
 def now_ms() -> int:
@@ -653,6 +696,43 @@ CREATE TABLE IF NOT EXISTS admin_token_audit (
     created_at_ms       INTEGER NOT NULL
 );
 
+-- ────────────────────────── per-service scoped tokens ─────────────────────
+-- A service credential is minted for one merchant/plugin and carries closed
+-- scope names (`catalog:read`, …) instead of the admin grammar. Only the
+-- SHA-256 of the `pxs_` plaintext is stored; the hash column is UNIQUE so a
+-- replayed plaintext is impossible by construction, not by a code path.
+CREATE TABLE IF NOT EXISTS service_tokens (
+    id                  TEXT PRIMARY KEY,
+    label               TEXT NOT NULL DEFAULT '',
+    service_id          TEXT NOT NULL,
+    token_prefix        TEXT NOT NULL,
+    token_hash          TEXT NOT NULL UNIQUE,
+    scopes              TEXT NOT NULL DEFAULT '[]',
+    allowed_plugins     TEXT NOT NULL DEFAULT '[]',
+    revoked             INTEGER NOT NULL DEFAULT 0,
+    expires_at_ms       INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    last_used_at_ms     INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS service_tokens_by_service
+    ON service_tokens (service_id, created_at_ms DESC);
+
+-- Every ACL decision, anonymous by construction: which token (an id, never the
+-- secret), which service it belongs to, the target service/plugin, the action,
+-- allow/deny and when. There is no column for a path, query string, header or
+-- body — the caller's request cannot be reconstructed from this table.
+CREATE TABLE IF NOT EXISTS service_token_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_id            TEXT,
+    service_id          TEXT NOT NULL DEFAULT '',
+    target              TEXT NOT NULL DEFAULT '',
+    action              TEXT NOT NULL,
+    outcome             TEXT NOT NULL,
+    reason              TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+
 -- ───────────────────────── Slack / Discord bridge ───────────────────────
 -- One row per workspace webhook. `secret` is the per-workspace HMAC signing
 -- secret, sealed by the vault when POPOPX_VAULT_KEY is set. No message text is
@@ -791,33 +871,7 @@ CREATE TABLE IF NOT EXISTS compute_audit (
     created_at_ms       INTEGER NOT NULL
 );
 
--- The open service catalog: one row per service_id, soft-deleted so the usage
--- ledger never points at a service that vanished from the directory.
--- `manifest_json` is the canonical manifest the signature (if any) covered.
-CREATE TABLE IF NOT EXISTS catalog_services (
-    service_id          TEXT PRIMARY KEY,
-    schema              TEXT NOT NULL,
-    name                TEXT NOT NULL,
-    description         TEXT NOT NULL DEFAULT '',
-    category            TEXT NOT NULL,
-    capabilities_json   TEXT NOT NULL DEFAULT '[]',
-    pricing             TEXT NOT NULL,
-    price_per_call_cp   INTEGER,
-    api_version         TEXT NOT NULL,
-    endpoint            TEXT NOT NULL DEFAULT '',
-    public_key          TEXT NOT NULL DEFAULT '',
-    key_algorithm       TEXT NOT NULL DEFAULT '',
-    manifest_json       TEXT NOT NULL,
-    manifest_hash       TEXT NOT NULL,
-    signature           TEXT NOT NULL DEFAULT '',
-    quota_calls         INTEGER,
-    quota_window_ms     INTEGER NOT NULL,
-    status              TEXT NOT NULL DEFAULT 'active'
-                        CHECK (status IN ('active','removed')),
-    created_at_ms       INTEGER NOT NULL,
-    updated_at_ms       INTEGER NOT NULL
-);
-
+""" + _CATALOG_SERVICES_V3_DDL + """
 CREATE INDEX IF NOT EXISTS catalog_services_browse
     ON catalog_services (status, category, pricing);
 
@@ -957,12 +1011,12 @@ class Database:
             self._bootstrapped = True
 
     def _migrate(self, conn: sqlite3.Connection, from_version: int) -> None:
-        """Bring an older file up to `SCHEMA_VERSION`, in one transaction.
+        """Bring an older file up to `SCHEMA_VERSION`, one transaction per step.
 
-        SQLite cannot alter a CHECK constraint, so v1→v2 rebuilds `callbacks`
-        around the widened vocabulary; ids and the unique `dedupe_key` survive,
-        and the index is recreated because renaming the table took the old one
-        with it (index names are global in SQLite).
+        SQLite cannot alter a CHECK constraint, so each step rebuilds the table
+        whose vocabulary widened; ids and the local counters survive, and the
+        index is recreated because renaming the table took the old one with it
+        (index names are global in SQLite).
         """
         if from_version < 2:
             conn.execute("BEGIN IMMEDIATE")
@@ -976,6 +1030,45 @@ class Database:
                 )
                 conn.execute("DROP TABLE callbacks_v1")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_callbacks_kind ON callbacks(kind, ts_ms DESC)")
+                conn.execute("PRAGMA user_version=2")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 3:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # A v1 file is pre-catalog, so `executescript(_DDL)` above already
+                # created the v3 shape and there is nothing to rebuild. A v2 file
+                # has the old CHECK ('active','removed') and no `status_reason`,
+                # and SQLite cannot widen a CHECK in place.
+                row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='catalog_services'"
+                ).fetchone()
+                if row is not None and "status_reason" not in (row[0] or ""):
+                    conn.execute("DROP INDEX IF EXISTS catalog_services_browse")
+                    conn.execute("ALTER TABLE catalog_services RENAME TO catalog_services_v2")
+                    conn.execute(_CATALOG_SERVICES_V3_DDL)
+                    conn.execute(
+                        "INSERT INTO catalog_services (service_id, schema, name, description,"
+                        " category, capabilities_json, pricing, price_per_call_cp, api_version,"
+                        " endpoint, public_key, key_algorithm, manifest_json, manifest_hash,"
+                        " signature, quota_calls, quota_window_ms, status, status_reason,"
+                        " created_at_ms, updated_at_ms)"
+                        " SELECT service_id, schema, name, description, category,"
+                        " capabilities_json, pricing, price_per_call_cp, api_version,"
+                        " endpoint, public_key, key_algorithm, manifest_json, manifest_hash,"
+                        " signature, quota_calls, quota_window_ms,"
+                        " CASE status WHEN 'active' THEN 'published' ELSE status END, '',"
+                        " created_at_ms, updated_at_ms"
+                        " FROM catalog_services_v2"
+                    )
+                    conn.execute("DROP TABLE catalog_services_v2")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS catalog_services_browse"
+                        " ON catalog_services (status, category, pricing)"
+                    )
                 conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 conn.execute("COMMIT")
             except Exception:
@@ -1236,6 +1329,102 @@ def self_test() -> List[str]:
     check("the_kind_index_survives_the_rebuild", up_conn.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_callbacks_kind'").fetchone()[0] == 1)
     upgraded.close()
+
+    # ── 2c. a v2 file is upgraded in place ──────────────────────────────────
+    # v2's catalog CHECK admitted only `active`/`removed`; the review lifecycle
+    # needs seven statuses plus a reason column, and SQLite cannot widen a CHECK
+    # in place. The rebuild must republish live rows (never demote or drop one)
+    # while the anonymous usage counters survive untouched.
+    v2_path = tmp / "v2.sqlite3"
+    old2 = sqlite3.connect(str(v2_path))
+    old2.executescript(
+        """
+        CREATE TABLE catalog_services (
+            service_id          TEXT PRIMARY KEY,
+            schema              TEXT NOT NULL,
+            name                TEXT NOT NULL,
+            description         TEXT NOT NULL DEFAULT '',
+            category            TEXT NOT NULL,
+            capabilities_json   TEXT NOT NULL DEFAULT '[]',
+            pricing             TEXT NOT NULL,
+            price_per_call_cp   INTEGER,
+            api_version         TEXT NOT NULL,
+            endpoint            TEXT NOT NULL DEFAULT '',
+            public_key          TEXT NOT NULL DEFAULT '',
+            key_algorithm       TEXT NOT NULL DEFAULT '',
+            manifest_json       TEXT NOT NULL,
+            manifest_hash       TEXT NOT NULL,
+            signature           TEXT NOT NULL DEFAULT '',
+            quota_calls         INTEGER,
+            quota_window_ms     INTEGER NOT NULL,
+            status              TEXT NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active','removed')),
+            created_at_ms       INTEGER NOT NULL,
+            updated_at_ms       INTEGER NOT NULL
+        );
+        CREATE INDEX catalog_services_browse ON catalog_services (status, category, pricing);
+        CREATE TABLE usage_meter (
+            service_id          TEXT NOT NULL,
+            window_start_ms     INTEGER NOT NULL,
+            status_code         INTEGER NOT NULL,
+            calls               INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms       INTEGER NOT NULL,
+            PRIMARY KEY (service_id, window_start_ms, status_code)
+        );
+        """
+    )
+    for service_id, category, status in (("svc_live", "translation", "active"), ("svc_gone", "media", "removed")):
+        old2.execute(
+            "INSERT INTO catalog_services (service_id, schema, name, category, pricing, price_per_call_cp,"
+            " api_version, manifest_json, manifest_hash, quota_calls, quota_window_ms, status,"
+            " created_at_ms, updated_at_ms)"
+            " VALUES (?, 'popopx.service.manifest.v1', ?, ?, 'paid', 10, '1', '{\"a\":1}', ?, 5, 60000, ?, 1, 1)",
+            (service_id, service_id, category, "hash-" + service_id, status),
+        )
+    old2.execute("INSERT INTO usage_meter (service_id, window_start_ms, status_code, calls, updated_at_ms) VALUES ('svc_live', 0, 200, 3, 5)")
+    old2.execute("PRAGMA user_version=2")
+    old2.commit()
+    old2.close()
+    v2_path.chmod(0o600)
+    migrated = Database(v2_path)
+    mig_conn = migrated.connection()
+    check("the_v2_file_reaches_the_current_version", mig_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION)
+    check("a_live_catalog_row_is_republished", migrated.scalar(
+        "SELECT status FROM catalog_services WHERE service_id='svc_live'") == "published")
+    check("a_removed_catalog_row_stays_removed", migrated.scalar(
+        "SELECT status FROM catalog_services WHERE service_id='svc_gone'") == "removed")
+    check("the_rebuild_clears_no_reason", migrated.scalar(
+        "SELECT COUNT(*) FROM catalog_services WHERE status_reason <> ''") == 0)
+    check("the_rebuild_keeps_the_manifest_identity", migrated.query_one(
+        "SELECT manifest_hash, quota_calls FROM catalog_services WHERE service_id='svc_live'"
+    )[:] == ("hash-svc_live", 5))
+    check("the_rebuild_keeps_the_anonymous_counters", migrated.scalar(
+        "SELECT calls FROM usage_meter WHERE service_id='svc_live'") == 3)
+    check("the_browse_index_survives_the_rebuild", mig_conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='catalog_services_browse'").fetchone()[0] == 1)
+    check(
+        "the_review_lifecycle_fits_after_the_upgrade",
+        migrated.execute("UPDATE catalog_services SET status='draft', status_reason='' WHERE service_id='svc_live'") == 1
+        and migrated.execute("UPDATE catalog_services SET status='pending_review' WHERE service_id='svc_live'") == 1
+        and migrated.execute("UPDATE catalog_services SET status='rejected', status_reason='incomplete' WHERE service_id='svc_live'") == 1,
+    )
+    fails(
+        "a_retired_status_is_refused_after_the_upgrade",
+        sqlite3.IntegrityError,
+        lambda: migrated.execute("UPDATE catalog_services SET status='active' WHERE service_id='svc_live'"),
+    )
+    token_columns = [row[1] for row in mig_conn.execute("PRAGMA table_info(service_tokens)").fetchall()]
+    check(
+        "the_service_token_table_stores_no_plaintext_token",
+        token_columns == ["id", "label", "service_id", "token_prefix", "token_hash", "scopes",
+                          "allowed_plugins", "revoked", "expires_at_ms", "created_at_ms", "last_used_at_ms"],
+    )
+    audit_columns = [row[1] for row in mig_conn.execute("PRAGMA table_info(service_token_audit)").fetchall()]
+    check(
+        "the_service_token_audit_has_no_payload_column",
+        audit_columns == ["id", "token_id", "service_id", "target", "action", "outcome", "reason", "created_at_ms"],
+    )
+    migrated.close()
 
     # ── 3. one connection per thread, and loudly so ─────────────────────────
     main_conn = db.connection()

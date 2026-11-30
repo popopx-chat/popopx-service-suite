@@ -33,7 +33,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="show the shipped presets")
     activate = commands.add_parser("activate", help="write one preset into the configured gateway")
-    activate.add_argument("preset", choices=[spec.preset_id for spec in PRESET_SPECS])
+    activate.add_argument("preset", choices=[spec.preset_id for spec in PRESET_SPECS if spec.activatable])
     activate.add_argument(
         "--relay",
         default="",
