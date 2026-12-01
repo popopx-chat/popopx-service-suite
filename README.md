@@ -4,901 +4,1133 @@
   SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-中文 · English：[`README.en.md`](README.en.md)
+English · [简体中文](./README.cn.md)
 
-POPOPX 服务号的后端套件：网关（FastAPI）、计费（POPX-CP）、频道信封加密、九个业务插件，
-以及一个浏览器管理后台。协议与随包的 POPOPX iOS 客户端逐字节对齐；开源节点只通过
-`ws://127.0.0.1:5225` 连接，本套件不链接、不修改、也不重新分发它的任何代码。
+The backend suite for POPOPX service accounts: a gateway (FastAPI), the POPX-CP credit
+meter, channel envelope encryption with zero-knowledge key rotation, nine business plugins
+and a browser admin console. The wire protocol is aligned byte-for-byte with the shipped
+POPOPX iOS client. The open-source node is reached only over
+`ws://127.0.0.1:5225`; this suite links against, patches and redistributes none of its code.
 
-其中四个连接器面向自建办公栈：`workflow_webhook` 把事件以 HMAC-SHA256 签名推给
-Node-RED / Activepieces，并把入站动作强制转成人工确认卡片；`carddav_connector` 与
-`caldav_connector` 只按关键词/时间窗现场查询，返回前剥离私密联系字段与会议标题；
-`slack_discord` 把一个工作区的入站 webhook 作为独立的出站通道，逐工作区保存密钥并按次计费。
+Four of those plugins face self-hosted office stacks: `workflow_webhook` signs every outbound
+event with HMAC-SHA256 for Node-RED / Activepieces and forces inbound actions into a
+human-confirmation card; `carddav_connector` and `caldav_connector` query on demand and strip
+private contact fields and meeting titles before anything is returned; `slack_discord` treats
+one workspace's incoming webhook as an independent outbound channel, keeps a per-workspace
+signing secret and meters each delivery.
 
-## 协议与商标
+## License and trademarks
 
-代码以 **AGPL-3.0-only** 授权，全文见 [`LICENSE`](LICENSE)，与 `popopx-chat` 主仓库同源同协议；
-每个源文件顶部的 `Copyright` + `SPDX-License-Identifier: AGPL-3.0-only` 两行就是这份许可的入口。
-你可以自由使用、修改、再分发；AGPL-3.0 第 13 条的条件是：改了这个套件又通过网络给别人用，
-修改版源码要一并提供。
+The code is under **AGPL-3.0-only**; the full text is [`LICENSE`](LICENSE), the same licence as
+the `popopx-chat` repository this suite interoperates with. The `Copyright` plus
+`SPDX-License-Identifier: AGPL-3.0-only` pair at the top of every source file is the entry point
+to that licence. You may use, modify and redistribute it freely; section 13 of AGPL-3.0 asks one
+thing: if you run a modified version for other people over a network, ship them the modified
+source too.
 
-**商标不在这份授权里。** `POPOPX` 名称、标识与 `popopx.chat` 域名归 POPOPX 所有——分发修改版请
-改名，不要以 POPOPX 的名义提供部署、服务或背书。`official_tools/` 里的示例密钥、`.env.example`
-里的示例 token 都是占位值，自托管前换成自己的。
+**The trademarks are not part of that grant.** The POPOPX name, the logo and the popopx.chat
+domain belong to POPOPX — rename a modified distribution, and do not offer deployments, services
+or endorsements under the POPOPX name. Sample keys in `official_tools/` and the sample token in
+`.env.example` are placeholders; replace them before self-hosting.
 
-## 目录
+## Layout
 
 ```text
 popopx-service-suite/
 ├── LICENSE
-├── README.md                本文档（中文）
-├── README.en.md             英文版，内容与本文档逐节对应
-├── install_ubuntu22.sh      生产安装（Ubuntu 22.04，默认 docker；--mode native 走 systemd）
-├── install_macos.sh         生产安装（macOS，launchd 原生，没有 docker 模式）
-├── start_macos.sh           开发一键启动（macOS，venv + 本机节点）
-├── docker-compose.yml       网关 + 节点两服务
-├── .env.example             全部配置项与注释；复制为 .env
+├── README.md                this document
+├── README.cn.md             Chinese translation, section by section
+├── install_ubuntu22.sh      production install (Ubuntu 22.04, docker by default; --mode native)
+├── install_macos.sh         production install (macOS, launchd native, no docker mode)
+├── start_macos.sh           one-command dev start (macOS, venv + local node)
+├── docker-compose.yml       gateway + node, two services
+├── .env.example             every configuration key, commented; copy to .env
 ├── official_tools/
-│   ├── gen_voucher.py       POPX-CP 算力码离线铸造与校验
-│   └── swift_crypto_oracle.swift  用 CryptoKit 对照 iOS 端字节（见下）
+│   ├── gen_voucher.py       offline POPX-CP voucher minting and verification
+│   └── swift_crypto_oracle.swift   cross-checks the bytes against iOS via CryptoKit
 └── gateway/
     ├── Dockerfile
     ├── requirements.txt     fastapi / uvicorn / pydantic / cryptography / httpx / qrcode / websockets
-    ├── requirements-dev.txt 同一批运行时依赖 + pytest（生产启动器不读）
-    ├── presets/             官方预设包：utility_service / official_channel / booking_concierge（python -m presets）
-    ├── marketplace/         开放服务目录：manifest / store / metering（popopx.service.manifest.v1）
-    ├── connectors/          商业连接器：payment_adapter / commerce_adapter / docs_adapter
-    ├── tests/               pytest：self_test 适配器 + 生命周期/算力/预设/目录/预约/支付/电商/文档单元测试
+    ├── requirements-dev.txt the same runtime set plus pytest (test adapter only; no launcher reads it)
+    ├── presets/             official presets: utility_service / official_channel / booking_concierge (python -m presets)
+    ├── marketplace/         open service catalog: manifest / store / metering (popopx.service.manifest.v1)
+    ├── connectors/          commercial connectors: payment_adapter / commerce_adapter / docs_adapter
+    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs unit tests
     └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
         ├── plugins/         ai_agent alert_ops privacy_sso polls web3_bridge
         │                    workflow_webhook carddav_connector caldav_connector slack_discord
-        └── static/          index.html 管理后台
+        └── static/          index.html admin console
 ```
 
-## 环境要求
+## Requirements
 
-- 开发：macOS 13+（Apple Silicon 或 Intel）；生产：Ubuntu 22.04 LTS，或 macOS 13+ 的 launchd
-  原生路径（`install_macos.sh`）。
-- 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
-  没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
-  run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3636`）。这种机器能做的是跑 40 组自检里的 37 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3271 条 / 37 组** 就是这么来的，它不是一台正在
-  应答的网关。
-- 需要一个正在运行的 `popopx-agent` / `popopx-chat` 节点，它的 WebSocket 控制口在
-  `127.0.0.1:5225`。没有节点也能起服务，见下面「启动行为与插件开关」。
+- macOS 13+ (Apple Silicon or Intel) for development. Production runs on Ubuntu 22.04 LTS, or on
+  macOS 13+ through the launchd-native path (`install_macos.sh`).
+- Python 3.11 and the wheels in `gateway/requirements.txt` to serve traffic. There is no
+  reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
+  not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
+  the `ImportError`
+  text appended (`gateway/app/main.py:3636`). What a standard-library-only machine *can* do is
+  run 37 of the 40 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3271 checks across 37 groups** figure below is, and it is
+  not a gateway answering requests.
+- A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
+  `127.0.0.1:5225`.
 
-## 快速开始 — macOS（开发、iPhone 调试）
+## Quick start — macOS (development, iPhone debugging)
 
 ```bash
-cp .env.example .env         # 至少改掉 POPOPX_ADMIN_TOKEN
-./start_macos.sh             # 网关 http://127.0.0.1:8080/ ，节点 127.0.0.1:5225
-./start_macos.sh --check     # 只做预检并报告，不启动任何进程
+cp .env.example .env         # change at least POPOPX_ADMIN_TOKEN
+./start_macos.sh             # gateway on http://127.0.0.1:8080/ , node on 127.0.0.1:5225
+./start_macos.sh --check     # preflight only: report, start nothing
 ```
 
-`start_macos.sh` 默认走 venv，`--docker` 才走 compose。venv 路径要求解释器就是
-Python 3.11：找不到会打印 `brew install python@3.11` 并退出 3（装在别处就
-`POPOPX_PYTHON=/path/to/python3.11 ./start_macos.sh`）。虚拟环境建在仓库根的 `.venv`，
-只有它不存在、或 `gateway/requirements.txt` 比 `.venv/.deps-ok` 新时才装依赖——venv 已就绪时
-每次启动省掉约 20 秒的网络往返。`.env` 里缺 `POPOPX_ADMIN_TOKEN` 时现生成一个 64 字符的
-（`openssl rand -hex 32`）写回文件、值不打印。`--docker` 需要 docker 在 PATH 且守护进程在跑，
-脚本还会警告：容器问不到这台 Mac 上的节点。
+`start_macos.sh` uses the venv path by default and the compose path only when you pass
+`--docker`. That path insists the interpreter be Python 3.11: if it cannot find one it prints
+`brew install python@3.11` and exits 3 (point it somewhere else with
+`POPOPX_PYTHON=/path/to/python3.11 ./start_macos.sh`). It creates `.venv` at the repository
+root and installs `gateway/requirements.txt` only when the venv is new or that file is newer
+than `.venv/.deps-ok`, so a warm start skips about 20 seconds of network. It generates a
+64-character `POPOPX_ADMIN_TOKEN` (`openssl rand -hex 32`) when `.env` lacks one, then prints
+the console URL, the H5 origin the phone must be able to reach, and the path of the file
+holding the token. The value itself is never printed; read it on purpose
+with `./start_macos.sh --show-token`. `--docker` needs docker on PATH and the daemon running,
+and the script warns that a containerised gateway cannot reach a node running on macOS.
 
-启动后终端会打印控制台地址、手机侧 H5 来源，以及 token 所在的文件位置——值本身默认不打印，
-要读出来用 `./start_macos.sh --show-token`。默认走 venv 而不是 Docker：节点的 WebSocket API
-只绑 127.0.0.1，而 Docker Desktop 里容器的 "host" 是
-linuxvm 的回环，不是这台 Mac 的回环——`network_mode: host` 是 Linux 才有的内核能力。
-`docker-compose.yml` 是给 Linux 生产机的起点：它和三个 shell 启动脚本被同一条断言审着
-（`every_launcher_probes_a_route_that_exists`，路由不存在就红；另一条
-`every_shell_launcher_runs_the_module_entrypoint` 数的是三个脚本里的 `python -m app.main`，
-compose 起的是容器、它的 CMD 不归脚本文本管，所以那条断言数到 3 而不是 4），但这台开发机上没有 docker，
-**它本身从未被执行过**——`--check-routes` 证的是文件里那条 URL 存在，不是两个容器起得来。
+venv is the default rather than Docker for one concrete reason: the node binds its
+WebSocket API to `127.0.0.1`, and inside Docker Desktop a container's "host" is the linuxvm
+loopback, not this Mac's loopback — `network_mode: host` is a Linux kernel capability.
+`docker-compose.yml` is a starting point for Linux production boxes. It is reviewed by the
+same assertion as the three shell launchers (`every_launcher_probes_a_route_that_exists` turns
+red when a route it names does not exist; the sibling
+`every_shell_launcher_runs_the_module_entrypoint` counts `python -m app.main` in the three
+scripts, and composes a container whose CMD is not that file's text, so it asserts 3 rather
+than 4), but there is no Docker on this development
+machine, so **compose has never been executed here** — `--check-routes` proves the URL in
+the file exists, not that the two containers come up.
 
-## 快速开始 — macOS（生产）
+## Quick start — macOS (production)
 
 ```bash
-sudo ./install_macos.sh                 # launchd 原生；默认只绑 127.0.0.1
-sudo ./install_macos.sh --lan           # 明确改绑 0.0.0.0，暴露面见下面第三条
-sudo ./install_macos.sh --with-node     # 再加一个节点 LaunchDaemon（_popopx-node）
-./install_macos.sh --check              # 只读预检：零写入，不需要 root
-./install_macos.sh --dry-run            # 把 plist 与 env 生成到临时目录并 plutil -lint
-sudo ./install_macos.sh --uninstall     # 服务、账号、代码、配置都删；状态目录默认保留
+sudo ./install_macos.sh                 # launchd native; binds 127.0.0.1 only by default
+sudo ./install_macos.sh --lan           # explicit opt-in to 0.0.0.0 — see divergence 2 below
+sudo ./install_macos.sh --with-node     # adds a second LaunchDaemon for the node (_popopx-node)
+./install_macos.sh --check              # read-only preflight: zero writes, needs no root
+./install_macos.sh --dry-run            # renders both plists and the env file to a temp dir
+sudo ./install_macos.sh --uninstall     # service, account, code and config go; the state dir stays
 ```
 
-`--with-node` 在 macOS 上现在会：探测架构（arm64/x86_64），从 `popopx-chat/popopx-chat` 官方 GitHub Releases
-动态下载对应的 `popopx-chat-macos-{aarch64,x86-64}` 二进制，SHA2-256 校验（digest 来自 release 的 `.digest` 字段
-或 body 里的 `SHA2-256(<name>)= <hex>` 行，两者一致），0755 装到 `/usr/local/bin/popopx-chat`，写 `.provenance`
-记录 release tag/asset/digest/size/source。然后生成安全包装脚本 `/usr/local/bin/popopx-node`（0750 root:wheel，
-`#!/bin/sh` + `set -eu` + `umask 077`，从 `${CONF_DIR}/node.conf` 读配置，条件式传 `--server`/`--xftp-server`/
-`--user-display-name`——仅当对应环境变量非空时才传，否则继承二进制内置的 `smp1..8.popopx.im` 双栈集群预设）。
-`node.conf` 里 `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` 默认留空，注释里记录官方集群地址作为可选覆写钩子。
-启动顺序改成节点先于网关：`install_node_unit` → `wait_for_node_ready`（40 秒上限，超时只 warn 不 die）→
-`install_plist gateway` → `bootstrap_job gateway`，这样网关的第一次 `/healthz` 探测能看到活节点。
+`--with-node` on macOS now: detects the architecture (arm64/x86_64), downloads the matching
+`popopx-chat-macos-{aarch64,x86-64}` binary from the official `popopx-chat/popopx-chat` GitHub Releases,
+verifies its SHA2-256 (digest from the release's `.digest` field or the body's `SHA2-256(<name>)= <hex>`
+line — both agree), installs it 0755 to `/usr/local/bin/popopx-chat`, and writes a `.provenance` file
+recording release tag, asset name, digest, size, and source URL. It then generates a secure wrapper
+`/usr/local/bin/popopx-node` (0750 root:wheel, `#!/bin/sh` + `set -eu` + `umask 077`, sources
+`${CONF_DIR}/node.conf`, conditionally passes `--server`/`--xftp-server`/`--user-display-name` — only
+when the corresponding env var is non-empty, otherwise inherits the binary's built-in `smp1..8.popopx.im`
+dual-stack cluster preset). `node.conf` leaves `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` empty by default,
+with the canonical cluster addresses recorded in a comment as an optional override hook. Startup order
+is now node-before-gateway: `install_node_unit` → `wait_for_node_ready` (40s ceiling, timeout warns but
+does not die) → `install_plist gateway` → `bootstrap_job gateway`, so the gateway's first `/healthz` probe
+sees a live node.
 
-新增的 flag：`--node-version TAG`（钉死 release tag，默认 `latest`）、`--no-node-download`（禁用下载，要求本地
-有二进制或传 `--node-bin`）。`--check` 现在会报告目标架构和 asset 名，无本地二进制时做一次非致命的 egress
-探测（5 秒超时，失败只 warn，离线仍 exit 0）。`--dry-run` 会把 node.conf、包装脚本、节点 plist 都渲染到临时
-目录并 lint（`sh -n` + `plutil -lint`），不实际下载。
+New flags: `--node-version TAG` (pin a release tag, default `latest`), `--no-node-download` (disable the
+download; requires a local binary or `--node-bin`). `--check` now reports the target architecture and
+asset name, and when no local binary exists performs a non-fatal egress probe (5s timeout, failure warns,
+offline still exits 0). `--dry-run` renders node.conf, the wrapper, and the node plist to a temp dir and
+lints them (`sh -n` + `plutil -lint`), without actually downloading.
 
-这条路径与 Ubuntu 的 `--mode native` 对等：专用服务账号、代码/配置/状态/日志全部离开工作副本、
-开机自起、崩溃自拉、可重装可卸载。布局用 macOS 自己的惯例——代码在
-`/usr/local/popopx-service-suite/{src,venv,requirements.lock}`，配置在
-`/usr/local/etc/popopx-service-suite/env`，状态在 `/usr/local/var/popopx-service-suite`，日志在
-`/usr/local/var/log/popopx-service-suite/`。服务账号是 `sysadminctl -roleAccount` 建的 `_popopx`
-（UID/GID 450，shell `/usr/bin/false`）。`-home` 传了但**不生效**：role 账号的 `NFSHomeDirectory`
-被系统固定成 `/var/empty`，实测 `dscl . -read /Users/_popopx NFSHomeDirectory` 就是这个值，所以
-状态目录的 `_popopx:0750` 是脚本自己 chown 出来的，卸载也因此只走 `-keepHome`——记录既然指向系统
-目录，任何会删家目录的 flag 都不能碰。`--with-node` 再加 `_popopx-node`
-（451）。安装顺序按"中途被打断最安全"排：账号 → 代码 → 目录 → venv → env → 配置门 → plist →
-`launchctl bootstrap`，所以一个没 bootstrap 成功的 plist 不会动到你的旧部署，状态目录任何路径都不删。
+This path is the peer of Ubuntu's `--mode native`: a dedicated service account, code,
+configuration, state and logs all outside the working copy, start at boot, restart on crash,
+reinstallable and uninstallable. The layout follows macOS conventions of its own — code in
+`/usr/local/popopx-service-suite/{src,venv,requirements.lock}`, configuration in
+`/usr/local/etc/popopx-service-suite/env`, state in `/usr/local/var/popopx-service-suite`,
+logs in `/usr/local/var/log/popopx-service-suite/`. The service account is `_popopx` (UID/GID 450,
+shell `/usr/bin/false`) created with `sysadminctl -roleAccount`. `-home` is asked for and **not
+granted**: a role account's `NFSHomeDirectory` is pinned to `/var/empty` whatever is passed —
+`dscl . -read /Users/_popopx NFSHomeDirectory` returns exactly that on the installed machine — so
+the state directory's `_popopx` ownership and 0750 mode come from the installer's own `chown`, and
+the uninstall therefore only ever uses `-keepHome`: with the record pointing at a system
+directory, no flag that deletes a home is acceptable. `--with-node` adds `_popopx-node` (451).
+The install order is the
+one that is safest to interrupt: account → code → directories → venv → env → config gate →
+plist → `launchctl bootstrap`, so a plist that never bootstrapped cannot disturb a running
+deployment, and no path ever deletes the state directory.
 
-有三处**刻意不与 Ubuntu 一致**，脚本会把它们打印出来：
+Three choices **deliberately diverge from Ubuntu**, and the script prints all three:
 
-1. 没有 `--mode docker`。理由和 `start_macos.sh:10-15`、`docker-compose.yml:19-20` 是同一条：容器问不到
-   这台 Mac 的 127.0.0.1。写一个已知起不来的模式就是做一个说谎的安装器。
-2. 默认绑 `127.0.0.1`，不是 Ubuntu 那边的 `0.0.0.0`。这台机器上应用防火墙默认关、没有反代，而网关
-   无条件信任 `X-Forwarded-*`（uvicorn 以 `forwarded_allow_ips='*'` 运行），默认 `0.0.0.0` 等于"装完即
-   整局域网可打"。要局域网可达必须显式 `--lan`，脚本同时会打印"要么配反代并只让反代改这些头，要么别用
-   `--lan`"。防火墙任何一条规则都不代你加。
-3. `src` 装成 `root:wheel 0755`，**故意不 chown 给服务账号**（与 `install_ubuntu22.sh:484` 分歧）：
-   守护进程不该能改自己的代码。代价是日志也得自己看——launchd 按 `Umask 077` 建
-   `gateway.err.log`/`gateway.out.log`，属主 `_popopx`、0600，读它要 sudo，和 Ubuntu 上读 journal 同姿态。
+1. There is no `--mode docker`. Same reason as `start_macos.sh:10-15` and
+   `docker-compose.yml:19-20`: a container cannot reach this Mac's 127.0.0.1. Shipping a mode
+   known not to start would make the installer a liar.
+2. It binds `127.0.0.1` by default, not Ubuntu's `0.0.0.0`. The application firewall here is
+   off by default, there is no reverse proxy, and the gateway trusts `X-Forwarded-*`
+   unconditionally (uvicorn runs with `forwarded_allow_ips='*'`), so a default `0.0.0.0` means
+   "reachable from the whole LAN the moment it installs". LAN exposure requires an explicit
+   `--lan`, and the script then prints that you either put a reverse proxy in front and let
+   only it set those headers, or you do not use `--lan`. The script never touches a firewall
+   rule.
+3. `src` is installed as `root:wheel 0755` and **deliberately not chowned to the service
+   account** (diverging from `install_ubuntu22.sh:484`): a daemon should not be able to edit
+   its own code. The price is that the logs are private too — launchd creates
+   `gateway.err.log`/`gateway.out.log` under `Umask 077`, owner `_popopx`, mode 0600, so
+   reading them takes sudo, which is the same posture as reading the journal on Ubuntu.
 
-systemd 到 launchd 是一一对应翻译，不是照抄：`User=`→`UserName`/`GroupName`（只在 system 域生效，所以
-必须 LaunchDaemon）、`WorkingDirectory=`→ 同名键（它是 `-m app.main` 能 import 的唯一机制，不再另设
-`PYTHONPATH`）、`EnvironmentFile=`→ `EnvironmentVariables` 里**只放一个** `POPOPX_ENV_FILE`（进程环境压过
-文件值，端口/host 进 plist 就是第二个真相源）、`Restart=on-failure`→`KeepAlive{SuccessfulExit=false,
-Crashed=true}`、`RestartSec=3`→`ThrottleInterval=3`（那是最短间隔的地板，不是延迟）、`TimeoutStopSec=15`→
-`ExitTimeOut=15`。launchd **没有** `StartLimitBurst` 对等物、永不放弃重试，所以这套件在 `bootstrap` 之前先
-跑一次网关自己的配置门（`load_config()`），把会拒启动的配置挡在崩溃循环之外，并打印 `cfg.warnings`——
-那些 warning 平时只有 `GET /api/v1/diagnostics` 才返回。
+systemd to launchd is a key-by-key translation, not a copy: `User=` → `UserName`/`GroupName`
+(effective only in the system domain, hence a LaunchDaemon and not an agent),
+`WorkingDirectory=` → the same key (it is the only mechanism that makes `-m app.main`
+importable, so no second `PYTHONPATH` is set), `EnvironmentFile=` → **one** entry in
+`EnvironmentVariables`, `POPOPX_ENV_FILE` (process env outranks file values, so putting a port
+or host in the plist would create the second source of truth), `Restart=on-failure` →
+`KeepAlive{SuccessfulExit=false, Crashed=true}`, `RestartSec=3` → `ThrottleInterval=3` (a floor
+on the interval, not a delay), `TimeoutStopSec=15` → `ExitTimeOut=15`. launchd has **no**
+`StartLimitBurst` peer and retries forever, so this suite runs the gateway's own config gate
+(`load_config()`) before `bootstrap`: a config that would refuse to start is caught there
+instead of becoming a crash loop, and `cfg.warnings` get printed — otherwise only
+`GET /api/v1/diagnostics` ever returns them.
 
-本机离线实测到的：`--help`、`--check`、`--dry-run`（含 `--with-node`）全部退出 0，两个 plist
-`plutil -lint` 通过，dry-run 里"已存在的 env 逐字节不变、只多一个 `.bak.<utc>`"这条由 cksum 现场
-证明；`brew` 装的 Python 3.11.18 过了版本门，用它按 `gateway/requirements.txt` 实装依赖建一个 venv，
-`--self-test` 当时实测 **3033 条 / 31 组、exit 0**（计数随套件增长，当前值与逐档明细见「自检」；
-这一跑顺手揪出一个只在新版 starlette 上失明的 HTTP
-量具，见「自检」）。
+Measured offline on this machine: `--help`, `--check` and `--dry-run` (including `--with-node`)
+all exit 0, both plists pass `plutil -lint`, and the dry-run proves with `cksum` that a
+pre-existing env file survives byte-identical with one `.bak.<utc>` added. `brew`'s Python 3.11.18
+passes the interpreter gate, and a venv built from it with `gateway/requirements.txt` actually
+installed measured **3033 checks across 31 groups, exit 0** on `--self-test` at the time (counts
+grow with the suite; the current values and the per-tier breakdown are under **Self-test** below;
+that run also caught
+an HTTP instrument that goes blind only on the newer starlette).
 
-带 sudo 的真装真起 **2026-11-22 在这台 Mac 上跑过了**：`/Library/LaunchDaemons/com.popopx.gateway.plist`
-落盘（root:wheel 0644）、`_popopx` 建出来（UID 450、shell `/usr/bin/false`）、
-`/usr/local/etc/popopx-service-suite/env` 是 `_popopx` 的 0600、状态与日志目录 0750，
-`curl http://127.0.0.1:8080/healthz` 回 `{"ok":true,"node_connected":false,"service_id":"popopx.official"}`
-——没有节点就是降级启动，正是文档承诺的那条路径。这次真装还抓出一个离线跑不出来的崩溃：5225 上如果
-有东西应答但不是 HTTP，`websockets` 抛 `InvalidMessage`，它是 `WebSocketException` 的子类、**不是**
-`OSError`，于是穿过 `AgentBridge.start()` 的 except 把整个网关带下去。修完之后
-同一场景下 `start()` 只记一条 warning、`node_connected` 保持 false、supervisor 后台退避重连；
-`strict=True` 的 fail-fast 仍然抛，这条也现场验过。
+The sudo install that really starts the service **was run on this Mac on 2026-11-22**:
+`/Library/LaunchDaemons/com.popopx.gateway.plist` is on disk (root:wheel 0644), `_popopx` exists
+(UID 450, shell `/usr/bin/false`), `/usr/local/etc/popopx-service-suite/env` is mode 0600 owned by
+`_popopx`, the state and log directories are 0750, and
+`curl http://127.0.0.1:8080/healthz` answers
+`{"ok":true,"node_connected":false,"service_id":"popopx.official"}` — a degraded start with no
+node, which is the path the documentation promises. That install also caught a crash no offline
+run produces: when something on 5225 answers but is not HTTP, `websockets` raises `InvalidMessage`,
+which is a `WebSocketException` and **not** an `OSError`, so it passed straight through the handler
+in `AgentBridge.start()` and took the gateway down with it. After the fix the same situation logs
+one warning, leaves `node_connected` false and retries in the background with capped backoff;
+`strict=True` still raises, and that was verified too.
 
-重装时还会撞到 launchd 自己的时序：`bootout` 是异步的，命令返回那一刻标签未必已经释放，紧跟其后的
-`bootstrap` 于是回 `Bootstrap failed: 5: Input/output error`——读起来像 plist 坏了，盘上那个文件其实没问题。
-`bootstrap_job` 现在在两条命令之间轮询 `launchctl print`，直到任务查不到为止，上限 5 秒；到点还没消失就
-照样 bootstrap 并明说"这是 launchd 还占着标签"，既不静默死等、也不假装成功。自检里
-`the_macos_installer_waits_for_bootout_before_bootstrapping` 钉住这段顺序，量具用三种破坏做过对照（删掉等待行、
-把等待挪到 bootstrap 之后、去掉上限），三种都判失败。
+A reinstall can also hit launchd's own timing: `bootout` is asynchronous, so the label may still be
+held when the command returns, and the `bootstrap` issued right after answers
+`Bootstrap failed: 5: Input/output error` — which reads like a broken plist while the file on disk is
+fine. `bootstrap_job` now polls `launchctl print` between those two commands until the job stops
+being found, with a 5-second ceiling; when the ceiling expires it bootstraps anyway and says so, so
+the wait is neither silent nor unbounded. The self-test pins that ordering as
+`the_macos_installer_waits_for_bootout_before_bootstrapping`, and the instrument was shown to
+discriminate: deleting the wait line, moving it after the bootstrap, and removing the ceiling each
+make it fail.
 
-还没实测到的：`kill -9` 之后 KeepAlive 是否真把进程拉回来、卸载之后 `_popopx` 与 `/usr/local/*`
-是否真没有了。上面那条 bootout 等待也一样——证据是合成 `launchctl`（异步拆解按 3 次轮询建模，加上
-到上限那一路），真机 launchd 的这个窗口不能按需重现，所以"真装时不再报 5"要等你下一次重装才算验过。节点单元同样只到"生成并 lint"——本仓在 Mac 上起过的是 `start_macos.sh` 那个开发节点，
-以 `_popopx-node` 身份、自己的数据库前缀跑起来的节点还没起过。`--with-node` 的真实下载路径（从 GitHub
-Releases 拉二进制、SHA2-256 校验、写 `.provenance`）和本机沙箱没有 SMP 出站访问，所以"下载的二进制真能
-起、起完真连上 `smp1..8.popopx.im` 集群"这条也还没验过——`--check`/`--dry-run` 的 egress 探测是非致命的，
-离线仍 exit 0。
+Not measured yet: whether KeepAlive really pulls a `kill -9`ed process back, and whether `_popopx`
+and `/usr/local/*` are genuinely gone after an uninstall. The bootout wait above carries the same
+caveat — its evidence is a synthetic `launchctl` (teardown modelled as three further polls, plus the
+ceiling path), and the window on real launchd cannot be summoned on demand, so "no more rc=5 on
+reinstall" is only proven the next time you actually reinstall. The node unit likewise stops at
+"generated and linted": what this repository has started on a Mac is the development node in
+`start_macos.sh`; a node running as `_popopx-node` against its own database prefix has never been
+started. The real download path of `--with-node` (fetching the binary from GitHub Releases, SHA2-256
+verification, writing `.provenance`) and the node starting against the `smp1..8.popopx.im` cluster
+are also not verifiable on this sandbox (no SMP egress) — `--check`/`--dry-run` perform a non-fatal
+egress probe, and offline still exits 0.
 
-## 快速开始 — Ubuntu 22.04（生产）
+## Quick start — Ubuntu 22.04 (production)
 
 ```bash
 git clone https://github.com/popopx-chat/popopx-service-suite
 cd popopx-service-suite
-sudo ./install_ubuntu22.sh                # 默认 --mode docker：网关（+节点）跑容器
-sudo ./install_ubuntu22.sh --mode native  # venv + systemd 单元，不用容器
+sudo ./install_ubuntu22.sh                # default --mode docker: gateway (+ node) as containers
+sudo ./install_ubuntu22.sh --mode native  # venv + systemd unit, no containers
 ./install_ubuntu22.sh --help              # --with-node / --port / --skip-apt
 ```
 
-`--with-node` 在 native 模式下现在会：探测架构（x86_64/aarch64），从 `popopx-chat/popopx-chat` 官方 GitHub
-Releases 动态下载对应的 `popopx-chat-ubuntu-22_04-{x86_64,aarch64}` 二进制，SHA2-256 校验（优先用 `sha256sum`，
-fallback 到 `shasum -a 256` 或 `openssl`），0755 装到 `/usr/local/bin/popopx-chat`，写 `.provenance`。然后生成安全
-包装脚本 `/usr/local/bin/popopx-node`（0755 root:root，`#!/bin/sh` + `set -eu` + `umask 077`，从
-`/etc/default/popopx-node` 读配置，条件式传 `--server`/`--xftp-server`/`--user-display-name`）。
-`/etc/default/popopx-node` 里 `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` 默认留空，注释里记录官方 `smp1..8.popopx.im`
-双栈集群地址作为可选覆写钩子。systemd unit 的 `ExecStart` 改成 `/usr/local/bin/popopx-node`（包装脚本），不再内联
-`$NODE_PORT`/`$NODE_DB_PREFIX`。启动顺序改成节点先于网关：`systemctl restart popopx-node` → `wait_for_node_ready`
-（40 秒上限，超时只 warn）→ `systemctl restart popopx-gateway`。
+`--with-node` in native mode now: detects the architecture (x86_64/aarch64), downloads the matching
+`popopx-chat-ubuntu-22_04-{x86_64,aarch64}` binary from the official `popopx-chat/popopx-chat` GitHub
+Releases, verifies its SHA2-256 (preferring `sha256sum`, falling back to `shasum -a 256` or `openssl`),
+installs it 0755 to `/usr/local/bin/popopx-chat`, and writes a `.provenance` file. It then generates a
+secure wrapper `/usr/local/bin/popopx-node` (0755 root:root, `#!/bin/sh` + `set -eu` + `umask 077`,
+sources `/etc/default/popopx-node`, conditionally passes `--server`/`--xftp-server`/`--user-display-name`).
+`/etc/default/popopx-node` leaves `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` empty by default, with the
+canonical `smp1..8.popopx.im` dual-stack cluster addresses recorded in a comment as an optional override
+hook. The systemd unit's `ExecStart` is now `/usr/local/bin/popopx-node` (the wrapper), no longer inlining
+`$NODE_PORT`/`$NODE_DB_PREFIX`. Startup order is node-before-gateway: `systemctl restart popopx-node` →
+`wait_for_node_ready` (40s ceiling, timeout warns) → `systemctl restart popopx-gateway`.
 
-新增的 flag：`--node-port N`（节点 WebSocket 端口，默认 5225）、`--node-bin PATH`（跳过下载）、`--node-version TAG`
-（钉死 release tag）、`--no-node-download`（禁用下载）。docker 模式的 `--with-node` 仍然用容器镜像，不触发下载。
+New flags: `--node-port N` (node WebSocket port, default 5225), `--node-bin PATH` (skip the download),
+`--node-version TAG` (pin a release tag), `--no-node-download` (disable the download). Docker mode's
+`--with-node` still uses the container image and does not trigger a download.
 
-仓库克隆在哪儿都行——`/opt/popopx-service-suite/src` 是安装脚本自己复制出来的，不是你的工作副本：
-docker 模式只复制 compose 文件、`gateway/`、`official_tools/` 和 `LICENSE`，native 模式复制整个
-仓库并去掉 `.git`，上一份留成 `src.prev`。它只要 root、`curl`、`systemctl`、`python3`，
-以及（没加 `--skip-apt` 时）apt。两种模式都会写一份
-每主机独立的 env 文件，里面三个值——`POPOPX_ADMIN_TOKEN`、`POPOPX_ALERT_WEBHOOK_TOKEN`、
-`POPOPX_GATEWAY_PORT`——0600 权限、值不显示。文件已存在时脚本保留它（改前副本存成
-`.env.bak.<utc>`），并且**不让 `--port` 覆盖文件里已有的值**，因为网关只从这份文件读它监听的
-端口。两种模式真正需要在运维上分清的是文件位置：docker 模式在 `src/.env` 交给 compose 读，
-native 模式在 `/etc/popopx-service-suite/env`，也就是 unit 的 `EnvironmentFile=`。
+Clone it wherever you like — `/opt/popopx-service-suite/src` is the installer's own copy, not
+your checkout: docker mode copies the compose file, `gateway/`, `official_tools/` and
+`LICENSE` into it, native mode copies the whole repo minus `.git` and keeps the previous copy
+as `src.prev`. It needs root, `curl`, `systemctl`, `python3` and (unless `--skip-apt`) apt.
+Both modes then write a per-host env file with three values
+— `POPOPX_ADMIN_TOKEN`, `POPOPX_ALERT_WEBHOOK_TOKEN`, `POPOPX_GATEWAY_PORT` — at mode 0600,
+values never displayed. If that file already exists the installer keeps it (the pre-run copy
+goes to `.env.bak.<utc>`) and refuses to let `--port` overwrite what is in it, because the
+gateway reads its socket from that file and nothing else. Where the file lives is the one
+thing the modes differ on operationally: `src/.env` for compose to read in docker mode,
+`/etc/popopx-service-suite/env` in native mode, where it is the unit's `EnvironmentFile=`.
 
-`--mode native` 才是大家熟悉的那套自托管布局：建 nologin 系统用户 `popopx`（家目录
-`/var/lib/popopx-service-suite`，与 `/etc/popopx-service-suite` 一起 0750、属主 `popopx`），
-装 `python3.11` 与 venv 模块，在 `/opt/popopx-service-suite/venv` 建虚拟环境，装
-`src/gateway/requirements.txt` 并把解析出来的版本用 `pip freeze` 钉成
-`/opt/popopx-service-suite/requirements.lock`，最后装 `/etc/systemd/system/popopx-gateway.service`。
-`--with-node` 再加一个 nologin 用户 `popopx-node` 和 `popopx-node.service`（它自己的
-`EnvironmentFile=/etc/default/popopx-node`）。docker 模式不建 `popopx` 用户，而是把
-`/var/lib/popopx-service-suite` chown 给镜像里的 uid 1001——换成谁运行谁拥有的 bind mount，
-容器第一次写账本就会 `SQLITE_CANTOPEN`，看起来像数据库坏了。
+`--mode native` is the layout most people expect from a self-hosted service. It creates the
+nologin system user `popopx` homed in `/var/lib/popopx-service-suite` (0750, owned by
+`popopx`, alongside `/etc/popopx-service-suite`), installs `python3.11` + venv, builds the
+venv at `/opt/popopx-service-suite/venv`, installs `src/gateway/requirements.txt` and pins
+the resolved set to `/opt/popopx-service-suite/requirements.lock` from `pip freeze`, then
+installs `/etc/systemd/system/popopx-gateway.service`. `--with-node` adds a second nologin
+user `popopx-node` and `popopx-node.service`, which reads its own
+`EnvironmentFile=/etc/default/popopx-node`. Docker mode does not create `popopx` — it chowns
+`/var/lib/popopx-service-suite` to the image's uid 1001 instead, because a bind mount owned
+by whoever ran `install` fails on the first ledger write with a `SQLITE_CANTOPEN` that looks
+like a corrupt database.
 
-两种模式的最后一步都打印两条验证命令（`--self-test`、`--check-routes`）和一段刻意不代你做完的
-NEXT STEPS：把 `POPOPX_PUBLIC_BASE_URL` 设成手机真正加载的那个 https origin（`PopopxH5Launcher`
-签的就是它）；只有开了准入模式才需要给网关官方算力码公钥；节点的 WebSocket 口没有鉴权、只绑
-回环，不要把 5225 代理到网络上；只放行网关端口，且要等 TLS 就位；最后备份
-`/var/lib/popopx-service-suite`——`gateway.db` 里除了账本和每个 pairwise 会话密钥，还存着频道
-身份私钥，这是有意的：轮换必须和它投递的那一帧在同一个事务里提交。这个目录丢了，现有全部
-零知识频道就永久哑掉。
+Either way the last step prints the two verification commands (`--self-test` and
+`--check-routes`) and a numbered NEXT STEPS block that is deliberately not done for you: set
+`POPOPX_PUBLIC_BASE_URL` to the exact https origin the phone loads (`PopopxH5Launcher` signs
+that URL); give the gateway the official voucher public key only if you turned admission mode
+on; keep the node's unauthenticated WebSocket port on loopback and never proxy 5225 onto a
+network; open only the gateway port and only after TLS is terminated; and back up
+`/var/lib/popopx-service-suite` — `gateway.db` holds the channel identity private keys
+alongside the ledger and every pairwise session secret, on purpose, because a rotation must
+commit in the same transaction as the frame it delivers. Lose it and every existing
+zero-knowledge channel goes silent for good.
 
-## 启动行为与插件开关
+## Startup behaviour and plugin switches
 
-节点在启动那一刻没起来不是致命错误：网关照常开始服务，`/healthz` 报
-`node_connected: false`，桥接层按封顶的退避一直重试，节点起来后自己接上（`strict=True`
-留给需要 fail-fast 的调用方）。`ai_agent`、`alert_ops`、`privacy_sso`、`polls` 默认开启；
-`web3_bridge` 与四个连接器（`workflow_webhook`、`carddav_connector`、`caldav_connector`、
-`slack_discord`）默认关闭，各自跟着自己的 `POPOPX_PLUGIN_*` 打开。四个连接器还要求先在
-控制台配置好订阅/签名密钥、DAV 端点或 Slack/Discord webhook：未配置时 `/status` 报
-`configured: false`、查询返回 `409 not_configured`，不会静默外联。每个插件在自己的挂载前缀下
-答 `GET <prefix>/status`，控制台九个面板读的就是这一条。
+A node that is not up at launch is not fatal: the gateway serves anyway, `/healthz` reports
+`node_connected: false`, and the bridge retries on a capped backoff, attaching by itself
+once the node answers (`strict=True` is reserved for callers that want fail-fast).
 
-### 官方预设包（实用工具服务号 / 零知识频道 / 预约演示服务号）
+`ai_agent`, `alert_ops`, `privacy_sso` and `polls` are on by default; `web3_bridge` and the four
+connectors (`workflow_webhook`, `carddav_connector`, `caldav_connector`, `slack_discord`) are off
+until their own `POPOPX_PLUGIN_*` flag is set. The connectors also require configuration before
+use: without it `/status` reports `configured: false` and queries answer `409 not_configured`
+rather than silently reaching out. Each plugin answers `GET <its own prefix>/status`, which is
+what the nine console panels read.
 
-`gateway/presets/` 里是三个开箱即用的官方预设，外加一个只做库内调用的高风险动作确认门
-（`action_approval`，见下面「静态加密、作用域令牌与签名告警」的最后一小节；它没有可激活的
-数据库写入，所以 `python -m presets activate` 不提供它）。四个模块都不新增 HTTP 路由，也不改
-任何既有接口：
+### Official presets (Utility Service Account / Zero-Knowledge Channel / Booking Concierge)
 
-- `utility_service`（`popopx_utility_service`）：两级底部菜单（3 个一级项、子项 3/2/3，共 8 个
-  叶子项；隐私工具 / 安全体检 / 生态导航），点任意一项返回 `standard` / `receipt` / `security` 之一；URL 追踪参数剥离与
-  SHA-256 摘要全部本地计算，入站参数在写 `callbacks` 行之前就被抹掉，投递走
-  `zero_retention` 并在投递后清空内存缓冲，数据库文件里没有原文。
-- `official_channel`（`popopx_official_channel`）：基于 `popopx.channel.enc.v1` 的只读广播
-  频道，预置 3 条欢迎广播；订阅只发送频道卡片与密文信封，没有订阅者名单或成员表，订阅动作
-  本身不写任何订阅记录（网关的通用入站回调日志与任何文本消息相同）。密钥轮换用 `ku` 帧，
-  新订阅者从 epoch 1 的密钥封包接力。
-- `booking_concierge`（`popopx_booking_concierge`，卡片标题「智能会议室与日程预约演示服务号」）：
-  3×8 两级菜单，走 `availability_query → slot_options 卡片 → booking_confirm → booking_receipt
-  凭证` 全链路。每个时段按钮携带一枚 15 分钟有效的 HMAC 签名 offer token，点选后返回
-  `receipt` 样式的签名回执卡（会议室、时段、商家确认编号、回执指纹、有效期），回执上的按钮
-  再把凭证交给 `security` 卡片校验；查询日期、token 与回执指纹都不落盘，投递同样走
-  `zero_retention`。默认内置确定性的演示商家（工作日 09/11/14/16 四个会议室时段、10/15 两个
-  行程时段）；配置 `POPOPX_BOOKING_WEBHOOK_URL` + `POPOPX_BOOKING_WEBHOOK_SECRET` 后改为
-  标准 Webhook Adapter——请求带 `X-Popopx-Timestamp` 与 `X-Popopx-Signature`
-  （HMAC-SHA256(secret, timestamp + "." + body)），响应也必须签名，未签名的商家答复按
-  `adapter_signature_invalid` 拒绝，手机客户端零改动。
+`gateway/presets/` ships three out-of-the-box official presets, plus a fourth module that is
+only called from service-account code: the high-risk action gate `action_approval` (see the
+last subsection of "Secrets at rest, scoped tokens and signed alert intake"). It has nothing
+to write into a database, so `python -m presets activate` does not offer it. None of the four
+adds an HTTP route or changes an existing interface:
 
-管理与激活走 `python -m presets`（在 `gateway/` 目录下，读同一份 `.env` / `POPOPX_ENV_FILE`）：
+- `utility_service` (`popopx_utility_service`): a two-level bottom menu (3 top items with 3/2/3
+  children — 8 leaves; Privacy tools / Security checkup / Ecosystem guides); any tap answers
+  with a `standard`, `receipt` or
+  `security` card. URL tracking-parameter stripping and SHA-256 digests are computed locally,
+  the inbound argument is redacted before the `callbacks` row is written, and delivery runs
+  under `zero_retention`, wiping the in-memory buffer afterwards — no plaintext lands in any
+  database file.
+- `official_channel` (`popopx_official_channel`): a read-only broadcast channel on
+  `popopx.channel.enc.v1`, preloaded with 3 welcome broadcasts. A subscription sends only the
+  channel card and sealed envelopes; there is no subscriber roster or membership table, and
+  the subscription itself writes no subscription record (the gateway's generic inbound
+  callback log is the same as for any text message). Key rotation uses `ku` frames, and a new
+  subscriber picks up the handover sealed under the epoch-1 key.
+- `booking_concierge` (`popopx_booking_concierge`, card title 「智能会议室与日程预约演示服务号」):
+  a two-level menu (3 top items, 3/3/2 children — 8 leaves) driving the full
+  `availability_query → slot_options card → booking_confirm → booking_receipt` flow. Every slot
+  button carries a 15-minute HMAC-signed offer token; picking one returns a `receipt`-style
+  signed receipt card (room, slot, merchant confirmation id, receipt fingerprint, validity),
+  and the button on it hands the voucher to a `security` card for verification. The queried
+  date, tokens and receipt fingerprints never touch disk, and delivery runs under
+  `zero_retention`. A deterministic demo merchant is built in (weekday slots 09/11/14/16 at
+  two rooms, plus 10/15 for a schedule coordinator); setting
+  `POPOPX_BOOKING_WEBHOOK_URL` + `POPOPX_BOOKING_WEBHOOK_SECRET` switches to the standard
+  Webhook Adapter — requests carry `X-Popopx-Timestamp` and `X-Popopx-Signature`
+  (HMAC-SHA256(secret, timestamp + "." + body)), answers must be signed too, and an unsigned
+  merchant answer is refused as `adapter_signature_invalid`. The phone client needs no change.
+
+Manage and activate with `python -m presets` (from `gateway/`, reading the same `.env` /
+`POPOPX_ENV_FILE`):
 
 ```bash
 cd gateway
-python -m presets list                                               # 四个条目（含不可激活的动作确认门）与依赖状态
-python -m presets activate utility_service                           # 只写菜单，不推给联系人
-python -m presets activate utility_service --push                    # 可选：推给所有有会话的关注者（按 menu_push 计费）
-python -m presets activate official_channel --relay smp1.example.com # 建频道并记录中继
-python -m presets activate booking_concierge                         # 会议室预约演示菜单
+python -m presets list                                                # four entries (one not activatable) and their dependency status
+python -m presets activate utility_service                            # store the menu only, push to nobody
+python -m presets activate utility_service --push                     # optional: push to every follower with a session (billed per menu_push)
+python -m presets activate official_channel --relay smp1.example.com  # create the channel and record a relay
+python -m presets activate booking_concierge                          # the meeting-room booking demo menu
 ```
 
-激活是纯数据库写入：不启动节点连接、不注册 worker、不占端口，服务运行中执行也安全。
-缺少 `cryptography` 的解释器会让 `official_channel` 按具名 `CryptoUnavailable` 拒绝激活，
-不会降级成明文广播。
+Activation is a database write and nothing else: it starts no node link, registers no worker
+and binds no port, so running it while the service is up is safe. On an interpreter without
+`cryptography`, `official_channel` refuses to activate with a named `CryptoUnavailable` rather
+than degrading to plaintext broadcasts.
 
-## 开放服务目录与匿名用量计量
+## Open service catalog and anonymous usage metering
 
-`gateway/marketplace/` 是第三方服务与网关之间的目录层，不新增插件、不碰手机协议：
+`gateway/marketplace/` is the catalog layer between third-party services and the gateway. It
+adds no plugin and touches no phone protocol:
 
-- **服务描述符** `popopx.service.manifest.v1` 是封闭词汇表（`service_id`、名称、`category` ∈
-  translation/media/booking/ai_tool/utility/other、能力标签、`pricing` ∈ free/per_call/
-  subscription、`api_version`、可选 `endpoint` 与 Ed25519 公钥）。多一个键就按 `field_unknown`
-  拒绝——调用者身份、webhook 正文之类的东西因此没有地方可塞。目录身份是该 manifest 的规范
-  JSON SHA-256（`manifest_hash`）；可选签名用 manifest 自带公钥验签，只能证明持钥，且缺
-  `cryptography` 时按 `crypto_unavailable` 具名拒绝，不会假装验过。
-- **浏览是公开的、且只列已发布**：`GET /api/catalog/services`（`category`/`pricing`/`query`/`limit`
-  过滤）与 `GET /api/catalog/services/{service_id}`（含 manifest）不需要令牌，但只返回
-  `published` 行；草稿、待审、驳回、暂停与软删除的条目对匿名者一律 404/不列出。
-- **审核生命周期**：`draft → pending_review → approved → published`，驳回必须带原因、可重提，
-  已发布可暂停；上架方调 `POST …/{service_id}/lifecycle`（`action=submit`），运营商用
-  root 令牌调 `…/review`（`approve`/`reject`/`publish`/`suspend`），`GET /api/v1/admin/catalog/services?status=`
-  是审核队列。详见下面「静态加密、作用域令牌与签名告警」里的生命周期小节。
-- **写入默认只收本机**：`POST /api/catalog/services`（上架/替换）、`DELETE …/{service_id}`
-  （下架，软删除）、`POST …/{service_id}/usage`（记一次调用）、`GET …/{service_id}/usage`
-  （汇总导出）四条既要管理凭据（根令牌、`pxa_`，或绑定同一 `service_id` 的 `pxs_`），又要
-  求 `request.client.host` 是回环地址，否则
-  `403 local_writes_only`；`POPOPX_CATALOG_LOCAL_WRITES=0` 是文档化的放宽开关（反向代理后面
-  的部署才需要）。下架后的服务离开公开浏览，但历史用量汇总仍可读。
-- **匿名计量**：`usage_meter` 只有五列——`service_id`、时间窗起点、状态码、调用次数、
-  最后更新时间。请求体是四个键的封闭表（`service_id`/`status_code`/`cost`/`enforce_quota`）；
-  身份形状的字段（`contact_id`、`queue_address`、`pairwise_uid`、`prompt` 等 19 个名字）在写库
-  之前按名拒绝为 `identity_field_refused`，而不是悄悄丢掉——"以为被匿名化"比"被拒绝"更危险。
-  每次调用先在同一事务里求和当前窗口，超配额返回 `allowed:false` 且不记；`cost` 支持一次记多
-  次调用，汇总按窗口与状态码导出；服务被下架后汇总仍可读。
-- 控制台「服务目录与计量」面板（上架、浏览、详情、记一次调用、汇总）之外，本批新增
-  「审核与发布」面板（按状态拉审核队列，提交/通过/驳回/发布/暂停）与「服务令牌」面板
-  （铸造、列表、吊销、审计），其 API 表与目录/令牌路由逐条对齐，路由漂移检查两个方向都
-  仍然全绿。
+- **Service descriptor**: `popopx.service.manifest.v1` is a closed vocabulary (`service_id`,
+  name, `category` ∈ translation/media/booking/ai_tool/utility/other, capability tags,
+  `pricing` ∈ free/per_call/subscription, `api_version`, optional `endpoint` and Ed25519
+  public key). One extra key is refused as `field_unknown`, so a caller identity or a webhook
+  body has nowhere to go. The catalog identity is the canonical-JSON SHA-256 of that manifest
+  (`manifest_hash`); the optional signature verifies against the manifest's own key, which
+  proves key possession only, and refuses by name as `crypto_unavailable` when `cryptography`
+  is missing instead of pretending it verified.
+- **Browsing is public and published-only**: `GET /api/catalog/services` (filtered by
+  `category` / `pricing` / `query` / `limit`) and `GET /api/catalog/services/{service_id}`
+  (manifest included) need no token, but return `published` rows only; drafts, pending
+  reviews, rejects, suspensions and tombstones are 404/absent for an anonymous caller.
+- **Review lifecycle**: `draft → pending_review → approved → published`, with `rejected`
+  (reason required, resubmittable) and `suspended` off a published row. The owner calls
+  `POST …/{service_id}/lifecycle` (`action=submit`); the operator calls `…/review` with the
+  root token (`approve`/`reject`/`publish`/`suspend`), and `GET /api/v1/admin/catalog/services?status=`
+  is the review queue. The lifecycle subsection under "Secrets at rest…" has the details.
+- **Writes are loopback-only by default**: `POST /api/catalog/services` (register/replace),
+  `DELETE …/{service_id}` (deregister, soft delete), `POST …/{service_id}/usage` (record one
+  call) and `GET …/{service_id}/usage` (export the summary) each require a management
+  credential (root, a `pxa_` token, or a `pxs_` token bound to the same `service_id`) *and*
+  a loopback `request.client.host`, otherwise `403 local_writes_only`;
+  `POPOPX_CATALOG_LOCAL_WRITES=0` is the documented relaxation for deployments behind a
+  reverse proxy. A deregistered service leaves the public browse, but its historical usage
+  summary stays readable.
+- **Anonymous metering**: the `usage_meter` ledger has exactly five columns — `service_id`,
+  window start, status code, call count, last update. The request body is a closed four-key
+  table (`service_id` / `status_code` / `cost` / `enforce_quota`); identity-shaped fields
+  (`contact_id`, `queue_address`, `pairwise_uid`, `prompt` and 15 more names — 19 in all) are
+  refused by name as `identity_field_refused` before any write, instead of being silently
+  dropped — "believed anonymised" is more dangerous than "refused". Each call sums the current
+  window inside the same transaction; over quota answers `allowed:false` and records nothing;
+  `cost` records several calls at once; the summary exports by window and status code, and
+  stays readable after the service is deregistered.
+- Beside the "service catalog & metering" panel (register, browse, detail, record a call,
+  summary), this batch adds a "review & publish" panel (pull the queue by status, submit /
+  approve / reject / publish / suspend) and a "service tokens" panel (mint, list, revoke,
+  audit); their API table lines up with the catalog and token routes, and the route-drift
+  checks stay green in both directions.
 
-## 开放工作流与 DAV 连接器
+## Open workflow and DAV connectors
 
-三个连接器都默认关闭，且都要求先配置再使用；控制台的「工作流与 DAV」面板是它们的管理入口。
+All four connectors ship disabled and need configuration first; the console's
+"Workflows & DAV" panel is their management surface.
 
-**`workflow_webhook`（Node-RED / Activepieces）**
-- 出站：控制台创建订阅时生成独立签名密钥（只显示一次）；每次投递带
-  `X-PPX-Timestamp` 与 `X-PPX-Signature: sha256=<hex>`，签名串是
-  `timestamp + "." + body`；只发送订阅勾选的事件 scope。公网目标必须 HTTPS，
-  元数据地址（`169.254.169.254` 等）永远拒绝，私网/回环要显式 `allow_private`；
-  连续失败按指数退避并在 8 次后熔断 15 分钟。
-- 入站：`POST /api/v1/workflows/trigger`，请求头 `X-PPX-Workflow-Token`；令牌有有效期、
-  可一键撤销、按 `message.send` / `approval.request` 分 scope。请求里只要带 `action`
-  （或 `approval.action`），无论 `kind` 写什么都会强制变成人工确认卡片，审批通过后
-  才把动作作为 `approval.decided` 事件发回订阅方。
-- 独立网关语义：节点未连接（`node_connected:false`）时，入站触发不会 502。它仍会完成
-  令牌鉴权、scope 校验、插件与计费策略评估，再把文本写入本地 `outbox`（审批则写
-  `workflow_approvals` 与卡片帧），返回 HTTP 202、`status:"queued_local"`（文本）或
-  `status:"pending_approval"`（审批）、`delivery_mode:"standalone_gateway"`、`queued:true`。
-  节点在线且已投递时返回 HTTP 200、`delivery_mode:"popopx_node"` 与 `status:"delivered"` /
-  `"pending_approval"`；只有既没发送也没排队时才回 502 并退款。独立部署与离线联调因此有
-  明确状态，不会把“已排队”误报成“投递失败”。
-- 脱敏审计：进出站、订阅/令牌操作都写 `connector_audit`，只有时间、方向、动作、
-  来源、scope、状态码、结果与耗时，不存 URL、正文或密钥。
+**`workflow_webhook` (Node-RED / Activepieces)**
+- Outbound: each subscription gets its own signing key (shown once). Every delivery carries
+  `X-PPX-Timestamp` and `X-PPX-Signature: sha256=<hex>` over `timestamp + "." + body`, and only
+  the event scopes ticked on the subscription are sent. Public targets must be HTTPS, metadata
+  addresses (`169.254.169.254` and friends) are always refused, private/loopback needs explicit
+  `allow_private`, and repeated failures back off exponentially and open a 15-minute circuit
+  after 8 failures.
+- Inbound: `POST /api/v1/workflows/trigger` with `X-PPX-Workflow-Token`; tokens expire, can be
+  revoked, and are scoped to `message.send` / `approval.request`. Any request carrying an
+  `action` (or `approval.action`) is forced into a human-confirmation card regardless of
+  `kind`; the action is only emitted back to subscribers as an `approval.decided` event after
+  a person approves.
+- Standalone semantics: with no node connected (`node_connected:false`) an inbound trigger no
+  longer answers 502. It still authenticates the token, checks the scope, evaluates the
+  plugin/billing gate, writes the text to the local `outbox` (or the approval card frame plus
+  the `workflow_approvals` row), and answers HTTP 202 with `status:"queued_local"` (text) or
+  `status:"pending_approval"` (approval), `delivery_mode:"standalone_gateway"` and
+  `queued:true`. A connected node that accepted the frame yields HTTP 200,
+  `delivery_mode:"popopx_node"` and `status:"delivered"` / `"pending_approval"`; only when
+  neither sent nor queued does the gateway answer 502 and refund. Offline integration and
+  standalone deployments therefore get an explicit state instead of a queue success reported
+  as a delivery failure.
+- Redacted audit: inbound/outbound calls and subscription/token operations write
+  `connector_audit` rows containing time, direction, action, source, scope, status code,
+  outcome and latency — never the URL, body or key.
 
-**`carddav_connector`（通讯录）**
-- `POST /api/v1/plugins/carddav/query` 只接受关键词，单次最多 5 条；不做整本缓存。
-  返回字段受白名单限制（默认 `FN,ORG,TITLE,TEL,EMAIL,CATEGORIES`），`NOTE`、`ADR`、
-  `BDAY`、`PHOTO` 等私密字段在解析时剥离，家庭电话/邮箱不因白名单而泄漏。
-- `PUT /api/v1/plugins/carddav/config` 保存端点与白名单；`POST .../probe` 做一次
-  CardDAV `PROPFIND`。
+**`carddav_connector` (address book)**
+- `POST /api/v1/plugins/carddav/query` requires a keyword and returns at most 5 records; the
+  address book is never cached. Fields are limited by an allowlist (default
+  `FN,ORG,TITLE,TEL,EMAIL,CATEGORIES`); `NOTE`, `ADR`, `BDAY`, `PHOTO` and other private
+  properties are stripped at parse time, and home phone/email are not exposed just because a
+  property name was allowlisted.
+- `PUT /api/v1/plugins/carddav/config` stores the endpoint and allowlist;
+  `POST .../probe` performs one CardDAV `PROPFIND`.
 
-**`caldav_connector`（日历）**
-- `POST /api/v1/plugins/caldav/freebusy` 取时间窗内的忙闲；`SUMMARY`、`DESCRIPTION`、
-  `LOCATION`、`ATTENDEE`、`ORGANIZER` 在解析时即丢弃，返回体只有 `busy`/`free` 区间
-  与 `可预约` 标签；窗口最多 31 天、slot 15–240 分钟。
+**`caldav_connector` (calendar)**
+- `POST /api/v1/plugins/caldav/freebusy` returns the busy/free intervals in a time window.
+  `SUMMARY`, `DESCRIPTION`, `LOCATION`, `ATTENDEE` and `ORGANIZER` are dropped at parse time;
+  the response only carries `busy`/`free` intervals and the `可预约` label. Windows are capped
+  at 31 days and slots at 15–240 minutes.
 
-**`slack_discord`（Slack / Discord 出站）**
-- 七个管理路由：`GET /status`、`GET|POST /workspaces`、
-  `PATCH|DELETE /workspaces/{id}`、`POST /send`、`GET /audit`。网关不保存任何消息历史，
-  也不学习 Slack/Discord 身份；正文只存在于请求体和那一次出站 POST 里，落盘的只有动作、
-  结果和 HTTP 状态码。
-- webhook URL 本身就是 bearer 凭据（路径即秘密），所以控制台只看得到主机名；
-  设置了 `POPOPX_VAULT_KEY` 时 URL 与逐工作区签名密钥都以 `vault1:` 密文落库。每个
-  工作区在创建/轮换时拿到一次独立的 HMAC-SHA256 密钥，投递带
-  `X-Popopx-Timestamp` 与 `X-Popopx-Signature: v1=<hex>`，签名串与告警入口同形。
-- 出站走 `connectors.request_pinned`：不跟随重定向、不走代理、DNS 解析结果先校验再连接。
-  公网目标必须是 HTTPS 且主机属于 Slack/Discord 的 webhook 域；`allow_private` 只给运维
-  自己起的回环接收器，局域网地址一律拒绝——否则 webhook bearer token 会明文出网。
-- 按 `slack_discord_event` 计费，投递失败自动退款并写审计；离线测试用本地 HTTP 接收器
-  验过签名、计费/退款、工作区更新和审计，但**没有连过真实的 Slack 或 Discord**。
+**`slack_discord` (Slack / Discord outbound)**
+- Seven admin routes: `GET /status`, `GET|POST /workspaces`, `PATCH|DELETE /workspaces/{id}`,
+  `POST /send`, `GET /audit`. The gateway stores no message history and learns no Slack or
+  Discord identity; the text exists only in the request body and the one outbound POST, and
+  the durable trace is the action, outcome and HTTP status code.
+- The webhook URL is itself a bearer credential (the path is the secret), so the console only
+  ever sees the host. With `POPOPX_VAULT_KEY` set, both the URL and the per-workspace signing
+  secret are stored as `vault1:` ciphertext. Each workspace receives its own HMAC-SHA256
+  secret once at create/rotate time; every delivery carries `X-Popopx-Timestamp` and
+  `X-Popopx-Signature: v1=<hex>`, the same shape as the alert intake.
+- Delivery goes through `connectors.request_pinned`: no redirects, no proxy, DNS checked
+  before connecting. Public targets must be HTTPS on a Slack/Discord webhook host;
+  `allow_private` is only for an operator-run loopback receiver, and LAN addresses are refused
+  because the webhook bearer token would leave in clear text.
+- Metered as `slack_discord_event`; a failed delivery is refunded and audited. The offline test
+  covers signing, charging/refund, workspace updates and audit against a local HTTP receiver,
+  but **no real Slack or Discord workspace has been contacted**.
 
-## 商业连接器：支付、电商订单与文档/表格同步
+## Commercial connectors: payments, commerce orders, docs/sheets sync
 
-`gateway/connectors/` 下三个适配器都不新增插件、不改手机协议；控制台「商业连接器」面板是它们
-的管理入口。三个模块都只做数据库写入与本地签名，唯一的外呼路径（文档推送）走
-`app.connectors.request_pinned`（不跟随重定向、不走代理、先解析并校验 DNS 再连接）。
-两条入站 webhook 是**公开**路由——支付商与商城不持有运营商的令牌，鉴权就是请求签名本身。
+The three adapters under `gateway/connectors/` add no plugin and change no phone protocol; the
+console's "Commercial connectors" panel is their management surface. All three only write to
+the database and sign locally; the one outbound path (docs push) goes through
+`app.connectors.request_pinned` (no redirects, no proxy, DNS checked before connecting). The
+two inbound webhooks are **public** routes — a payment provider or a shop does not hold the
+operator's token, so the request signature *is* the authentication.
 
-**支付（`payment_adapter`）**
-- `POST /api/v1/connectors/payment/checkout` 生成一张「支付确认」卡：应付金额与币种、POPX-CP
-  数量或订阅套餐、有效期，以及打开商家托管收银台的按钮。结算会话只有金额、币种、CP 数、套餐、
-  链接、过期时间与可选的内部 `contact_id`——数据库没有姓名、卡号、有效期、CVV 或账单地址的列，
-  卡片正文也直接写明「本服务不保存银行卡号、有效期或 CVV」。CP 数量与套餐至少给一个，否则
-  `settlement_required`。
-- `POST /api/v1/connectors/payment/webhook` 收支付商的结算事件：`Stripe-Signature`
-  （`t=<秒>,v1=<hex>`）或 `X-Popopx-Signature`（`t=<毫秒>,v1=<hex>`），HMAC-SHA256 盖
-  `timestamp + "." + 原始字节`；时间戳在签名串里，超出 5 分钟窗口按 `signature_stale` 拒绝。
-  `event_id` 是 `payment_events` 的主键，POPX-CP 入账又以**会话** id 为幂等键，所以换了事件 id
-  的重投也只会得到 `credits_granted: 0`。成功事件按会话发放 POPX-CP 或激活订阅；失败事件只把
-  会话记为 `failed`；金额或币种与结算会话不符按 `payment_mismatch` 拒绝。
-- `POST /api/v1/admin/connectors/payment/refund` 需要**两把钥匙**：root 管理令牌 + 用
-  `POPOPX_PAYMENT_WEBHOOK_SECRET` 对原始字节的 HMAC（`X-Popopx-Signature`）。全额/部分退款都
-  返回「退款回执」卡；POPX-CP 通过 `BillingService.clawback` 回收——按余额封顶的消费，不是
-  负数发放，回执同时记录按比例申请的数额与余额实际退回的数额。会话列表/详情与退款列表三条
-  只读路由给控制台。
+**Payments (`payment_adapter`)**
+- `POST /api/v1/connectors/payment/checkout` builds a "支付确认" card: amount and currency,
+  POPX-CP credits or a subscription plan, an expiry, and a button that opens the merchant's
+  hosted checkout. A session holds only those facts plus an optional internal `contact_id` —
+  there is no column for a name, PAN, expiry date, CVV or billing address, and the card body
+  says so ("this service does not store card numbers, expiry dates or CVVs"). At least one of
+  credits/plan is required (`settlement_required`).
+- `POST /api/v1/connectors/payment/webhook` takes the provider's settlement event:
+  `Stripe-Signature` (`t=<seconds>,v1=<hex>`) or `X-Popopx-Signature` (`t=<ms>,v1=<hex>`),
+  HMAC-SHA256 over `timestamp + "." + exact bytes`. The timestamp is inside the signed bytes,
+  so a delivery outside the five-minute window is `signature_stale`. The event id is the
+  primary key of `payment_events`, and the POPX-CP grant is keyed by the **session** id, so a
+  provider retrying with a fresh event id still gets `credits_granted: 0`. Success events grant
+  credits or activate the plan; failure events only mark the session `failed`; an amount or
+  currency mismatch is `payment_mismatch`.
+- `POST /api/v1/admin/connectors/payment/refund` needs **two credentials**: the root admin
+  token and an HMAC of the exact body under `POPOPX_PAYMENT_WEBHOOK_SECRET`
+  (`X-Popopx-Signature`). Full and partial refunds return a "退款回执" card; POPX-CP comes back
+  through `BillingService.clawback` — a consume clamped at the balance, not a negative grant —
+  and the receipt records both the proportional ask and what the balance could actually
+  return. Three read routes (session list/detail, refund list) feed the console.
 
-**电商订单（`commerce_adapter`）**
-- SKU 注册/同步（ID、名称、价格、库存状态；重复注册即替换）与标准商品卡；列表默认只列在售，
-  `include_inactive=1` 才带上已下架。下单返回 `pending_payment` 订单、商品卡与一张
-  `ActionApprovalGate` 铸出的 `pxaa1.` 回执；回执绑定这张订单的 task id。
-- `POST .../orders/{order_id}/confirm` 必须带这张回执：缺失、伪造或串单在弹栈与执行之前就被拒
-  （HTTP 错误码 `approval_refused`，detail 里是门自己的 `receipt_mismatch` 等代号），真回执恰好
-  消费一次。付款对账来自两条路：支付适配器
-  的结算回调（按 `order_id` 关联），或 Shopify/WooCommerce 的签名 webhook；对账后订单才从
-  `pending_payment` 变 `paid`。之后 `fulfill`/`refund` 走单向状态机：
-  `paid → fulfilled → refunded`，`pending_payment → cancelled`；乱序转移是 `order_status_transition`。
-- `POST /api/v1/connectors/commerce/webhook`：Shopify 带 `X-Shopify-Hmac-Sha256`、WooCommerce
-  带 `X-WC-Webhook-Signature`，都是对原始字节的 base64 HMAC-SHA256。两者不带时间戳，所以按
-  投递 id 在 `commerce_events` 去重，加上单向状态机，重放的正文动不了第二次。解析器只读订单
-  引用与 topic/status，请求体里的姓名、地址、电话没有进入解析路径，也没有落库的列。
+**Commerce orders (`commerce_adapter`)**
+- SKU registration/sync (id, name, price, stock status; re-registering replaces) and a standard
+  product card; the list hides inactive SKUs unless `include_inactive=1`. Creating an order
+  returns a `pending_payment` order, the product card and a `pxaa1.` receipt minted by
+  `ActionApprovalGate`; the receipt is bound to this order's task id.
+- `POST .../orders/{order_id}/confirm` must present that receipt: missing, forged or
+  cross-order receipts are refused before anything is popped or executed
+  (`approval_refused` over HTTP, with the gate's own `receipt_mismatch` in the detail), and a
+  genuine one is consumed exactly once.
+  Settlement arrives from two paths: the payment adapter's reconciliation hook (matched by
+  `order_id`) or a signed Shopify/WooCommerce webhook; only then does the order move from
+  `pending_payment` to `paid`. `fulfill`/`refund` follow the one-way machine
+  `paid → fulfilled → refunded`, `pending_payment → cancelled`; an out-of-order move is
+  `order_status_transition`.
+- `POST /api/v1/connectors/commerce/webhook`: Shopify signs with `X-Shopify-Hmac-Sha256`,
+  WooCommerce with `X-WC-Webhook-Signature`, both base64 HMAC-SHA256 over the exact body.
+  Neither carries a timestamp, so deliveries are deduplicated by delivery id in
+  `commerce_events`, and one-way transitions mean a replayed body cannot move an order twice.
+  The parser reads only the order reference and the topic/status; names, addresses and phone
+  numbers in the body never enter the parse path and have no column to land in.
 
-**文档/表格同步（`docs_adapter`）**
-- 接收方（`google_sheets` / `notion` / `generic`）注册时只收 `kind`、URL 与签名密钥；URL 与
-  密钥在设置 `POPOPX_VAULT_KEY` 时以 `vault1:` 密文落库，列表路由永不回显密钥。主机必须**精确**
-  出现在 `POPOPX_CONNECTOR_ALLOWED_DOMAINS`（裸域名、通配符、带协议/凭据/端口的写法在加载配置
-  时就拒绝），每次 push/pull 还会对库里那行 URL 再查一次白名单。
-- `POST .../receivers/{receiver_id}/push` 对预约回执、表单汇总或计量摘要做**无条件** PII 剥离：
-  键名命中 `email`/`phone`/`card_number`/`address`/`cvc` 等整键丢弃，值再按形状擦掉邮箱、电话、
-  13–19 位卡号与 18 位证件号，之后才序列化、签名（`X-Popopx-Timestamp` +
-  `X-Popopx-Signature`，盖 `timestamp + "." + body`）并出站；非 2xx 记 `docs_push_rejected`。
-- `POST .../receivers/{receiver_id}/pull` 拉一份结构化文档（`{"menus":[{title, entries:[…]}]}`
-  或扁平 `{"entries":[…]}`），逐项再过同一套 PII 过滤，构造成客户端认的两级动态菜单（最多
-  3 个一级项、每项 5 个子项、标题 80 字符）；超出形状按 `docs_menu_invalid` 拒绝，条目 URL 也
-  走同一白名单，然后经 `menu_sink` 更新服务号的动态菜单。
-- `docs_sync_log` 只有接收方 id、时间、方向、条目数、状态词，绝不存正文、条目或 URL。
+**Docs/sheets sync (`docs_adapter`)**
+- A receiver (`google_sheets` / `notion` / `generic`) is just a kind, a URL and a signing
+  secret; with `POPOPX_VAULT_KEY` set both URL and secret are stored as `vault1:` ciphertext,
+  and the list route never returns the secret. The host must appear **exactly** in
+  `POPOPX_CONNECTOR_ALLOWED_DOMAINS` (bare hosts only — schemes, wildcards and credentials are
+  refused when the config loads), and every push/pull re-checks the stored URL against the
+  list.
+- `POST .../receivers/{receiver_id}/push` strips PII **unconditionally** from booking receipts,
+  form tallies and metering summaries: keys named `email`/`phone`/`card_number`/`address`/`cvc`
+  are dropped whole, and values are scrubbed by shape (e-mail, phone, 13–19-digit card runs,
+  18-character id numbers) before the payload is serialised, signed
+  (`X-Popopx-Timestamp` + `X-Popopx-Signature` over `timestamp + "." + body`) and sent; a
+  non-2xx answer is recorded as `docs_push_rejected`.
+- `POST .../receivers/{receiver_id}/pull` reads a structured document
+  (`{"menus":[{title, entries:[…]}]}` or a flat `{"entries":[…]}`), runs the same PII filter,
+  and builds the two-level dynamic menu the client accepts (at most 3 top items, 5 sub-items
+  each, 80-character titles); a larger shape is `docs_menu_invalid`, entry URLs face the same
+  allowlist, and the menu is handed to `menu_sink`.
+- `docs_sync_log` stores the receiver id, time, direction, entry count and a status word —
+  never the entries, the body or the URL.
 
-相关配置只有三个键：`POPOPX_PAYMENT_WEBHOOK_SECRET`、`POPOPX_COMMERCE_WEBHOOK_SECRET`
-（未配置时对应 webhook 一律 `webhook_not_configured`）与 `POPOPX_CONNECTOR_ALLOWED_DOMAINS`。
-本批 19 条路由里，除两条 webhook 外都走统一管理凭据，退款那条额外要求 root。
+Only three keys are involved: `POPOPX_PAYMENT_WEBHOOK_SECRET`,
+`POPOPX_COMMERCE_WEBHOOK_SECRET` (the matching webhook answers `webhook_not_configured` when
+unset) and `POPOPX_CONNECTOR_ALLOWED_DOMAINS`. Of this batch's 19 routes, every one except the
+two webhooks uses the unified admin credential, and the refund route additionally requires root.
 
-## 静态加密、作用域令牌与签名告警
+## Secrets at rest, scoped tokens and signed alert intake
 
-这一节的三项控制都默认不改变既有部署：vault 与告警签名只在设置对应环境变量时启用，
-作用域令牌是在根令牌之外新增的第二条凭据路径；根令牌本身不落库、行为不变。
+All three controls leave an existing deployment unchanged: the vault and the alert signature
+switch on only when their environment key is set, and scoped tokens are a second credential
+path beside the root token. The root token stays unstored and behaves exactly as before.
 
-**静态加密（`POPOPX_VAULT_KEY`，`gateway/app/vault.py`）**
-- 64 hex 字符或 44 base64 字符的 32 字节操作者密钥（`openssl rand -hex 32`）。设置后，
-  `eco_sessions.secret_hex`、`channels.identity_sec_b64url`、`channel_epochs.key_b64url`、
-  `workflow_subscriptions.secret`、`dav_endpoints.password` 与
-  `slack_discord_workspaces.{webhook_url,secret}` 在写入 SQLite 前用 HKDF-SHA256 派生密钥 +
-  ChaCha20-Poly1305 封装，AAD 绑定 `表|列|主体`，行被搬到另一行会解密失败。密文带
-  `vault1:` 前缀；不带前缀的值按明文读，所以开启密钥可以不停机。
-- `python3 -m app.main --migrate-secrets` 把已有明文逐行封装，幂等、可重复跑；报告按
-  `sealed/skipped/errors` 三列打印，有错误就退出 1。**这把密钥是运维自己的**：丢了，
-  所有已封装的频道、会话和连接器凭据都不可恢复；它不从 `POPOPX_ADMIN_TOKEN` 派生，
-  也不要和数据目录放在同一份备份里。没装 `cryptography` 时启用密钥会在写入/读取处抛
-  `VaultUnavailable`，而不是退回明文。
+**Secrets at rest (`POPOPX_VAULT_KEY`, `gateway/app/vault.py`)**
+- A 32-byte operator key (64 hex or 44 base64 characters, `openssl rand -hex 32`). When set,
+  `eco_sessions.secret_hex`, `channels.identity_sec_b64url`, `channel_epochs.key_b64url`,
+  `workflow_subscriptions.secret`, `dav_endpoints.password` and
+  `slack_discord_workspaces.{webhook_url,secret}` are sealed with HKDF-SHA256 and
+  ChaCha20-Poly1305 before they reach SQLite. The AAD binds `table|column|subject`, so moving
+  a ciphertext to another row fails to decrypt. Sealed values carry a `vault1:` prefix;
+  unprefixed values are read as plaintext, so enabling the key needs no downtime.
+- `python3 -m app.main --migrate-secrets` seals existing plaintext idempotently and prints a
+  `sealed/skipped/errors` report per table/column, exiting 1 on any error. **The key belongs
+  to the operator**: losing it makes every sealed channel, session and connector credential
+  unreadable; it is not derived from `POPOPX_ADMIN_TOKEN`, and it must not live in the same
+  backup as the database directory. Without the `cryptography` wheel, an enabled key raises
+  `VaultUnavailable` at the write/read boundary instead of falling back to plaintext.
 
-**作用域管理令牌（`gateway/app/admin_auth.py`，四条 `/api/v1/admin/tokens*` 路由）**
-- 根令牌仍由 `POPOPX_ADMIN_TOKEN` 提供，不存数据库。新增的 `pxa_…` 令牌只存 SHA-256
-  与 16 字符前缀，明文只在 `POST /api/v1/admin/tokens` 的响应里出现一次。
-  scope 语法只有三种：`*`、`core:<resource>:ro|rw`、`plugin:<id>:ro|rw`；`core:admin`
-  不是可授予的 scope，所以泄露的 scoped 令牌不能再造出更宽的令牌。`ro` 只允许
-  `GET`/`HEAD`，其余方法要 `rw`；`expires_in_days` 可选，范围 1–3650。
-- `GET /api/v1/admin/tokens` 列元数据（含前缀、scope、创建/最后使用/过期、是否撤销），
-  `DELETE /api/v1/admin/tokens/{token_id}` 撤销，`GET /api/v1/admin/tokens/audit?limit=`
-  读审计。四条都是 root-only：scoped 令牌访问它们得到 403。
-- 插件路径由中间件按 `PLUGIN_SPEC.url_prefix` 映射为 `plugin:<id>`，未知插件前缀只认根
-  令牌；核心路由按第一段路径映射为 `core:<resource>`，`/api/v1/admin/*` 只认根令牌。
-  缺失/未知/已撤销/已过期一律 401，scope 不够 403；根令牌的请求不写审计，scoped 请求
-  写 `used`/`scope_denied`/`revoked` 与状态码，最多保留 5000 行。控制台的「API 令牌」
-  面板就是这四条路由的管理界面。
+**Scoped admin tokens (`gateway/app/admin_auth.py`, four `/api/v1/admin/tokens*` routes)**
+- The root token still comes from `POPOPX_ADMIN_TOKEN` and is never stored. A minted `pxa_…`
+  token stores only its SHA-256 and a 16-character prefix; the plaintext appears once in the
+  `POST /api/v1/admin/tokens` response. The scope grammar has exactly three forms: `*`,
+  `core:<resource>:ro|rw`, `plugin:<id>:ro|rw`. `core:admin` is not grantable, so a leaked
+  scoped token cannot mint a wider one. `ro` allows only `GET`/`HEAD`; every other method
+  needs `rw`. `expires_in_days` is optional and bounded to 1–3650.
+- `GET /api/v1/admin/tokens` lists metadata (prefix, scopes, created/last-used/expiry, revoked),
+  `DELETE /api/v1/admin/tokens/{token_id}` revokes, and
+  `GET /api/v1/admin/tokens/audit?limit=` reads the audit. All four are root-only: a scoped
+  token gets 403.
+- Middleware maps plugin paths through `PLUGIN_SPEC.url_prefix` to `plugin:<id>`; an unknown
+  plugin prefix is root-only. Core paths map from their first segment; `/api/v1/admin/*` is
+  always root-only. Missing/unknown/revoked/expired credentials are 401, an insufficient scope
+  is 403. Root-token requests are not audited; scoped requests record `used`/
+  `scope_denied`/`revoked` with the status code, keeping the latest 5000 rows. The console's
+  "API tokens" panel is the management surface for these four routes.
 
-**服务作用域令牌（`gateway/security/scoped_acl.py`，`pxs_…`，四条 `/api/v1/admin/service-tokens*` 路由）**
-- 这是与 `pxa_` 并列的第二层细粒度凭据：每条令牌**只服务一个 `service_id`**，scope 是
-  封闭的六元组 `catalog:read` / `catalog:write` / `plugin:invoke` / `channel:publish` /
-  `booking:manage` / `metering:read`，读写完全分离（`catalog:read` 不蕴含写，反之亦然）。
-  `plugin:invoke` 必须同时给出非空的 `allowed_plugins` 白名单，白名单也只能随它出现；
-  `service_id` 复用目录的 id 规则（小写、2–64 字符、地址形状直接拒绝）。作用域管理令牌的
-  `*` 与 `core:*` 在这里都不存在。
-- 库中只有 SHA-256 与 16 字符前缀，明文只在 `POST /api/v1/admin/service-tokens` 响应里
-  出现一次；`GET` 列表、`GET …/audit?limit=`、`DELETE …/{token_id}` 三条都 root-only。
-  吊销即时生效：下一个请求就是 401，不需要重启。
-- 中间件在路由之前执行判定：插件路径按 `allowed_plugins` 白名单（未挂载的前缀是
-  `unknown_plugin`，不是通配）；`/api/catalog/*` 按方法映射到读写 scope，路径里的
-  service_id 必须等于令牌自己的（`foreign_service`）；`POST /api/catalog/services` 的
-  body 也由 handler 再查一次归属，被拒的判定同样落审计；频道创建/改 URI/轮换要
-  `channel:publish`，卡片结算要 `booking:manage`（审计里结算对象留空，因为卡 id 可能
-  内嵌联系人线索），`/review` 对任何服务令牌都是 `operator_only`。scope 不够统一
-  `403 insufficient_scope`。目录的两条公开 `GET` 保持向后兼容：无令牌匿名仍 200，
-  只有"已失效的凭据"才有 401。
-- 审计表 `service_token_audit` 恰好 8 列（`token_id`、`service_id`、`target`、`action`、
-  `outcome`、`reason`、`created_at_ms` 与自增 `id`），只写 allow/deny 判定，目标字符串
-  按形状消毒（地址形状丢弃），最多保留 5000 行——表里没有调用者、请求正文或原始路径的
-  位置。控制台的「服务令牌」面板就是这四条路由的界面。
+**Service-scoped tokens (`gateway/security/scoped_acl.py`, `pxs_…`, four `/api/v1/admin/service-tokens*` routes)**
+- A second fine-grained credential beside `pxa_…`: each token serves **exactly one `service_id`**,
+  and its scope is the closed six-tuple `catalog:read` / `catalog:write` / `plugin:invoke` /
+  `channel:publish` / `booking:manage` / `metering:read`, with read and write fully separate
+  (`catalog:read` never implies write and vice versa). `plugin:invoke` requires a non-empty
+  `allowed_plugins` allowlist, which may only appear with it; `service_id` follows the catalog
+  id rule (lowercase, 2–64 characters, address shapes refused). The admin-token `*` and
+  `core:*` scopes do not exist here.
+- The database holds only the SHA-256 and a 16-character prefix; the plaintext appears once in
+  the `POST /api/v1/admin/service-tokens` response. `GET` (list), `GET …/audit?limit=` and
+  `DELETE …/{token_id}` are root-only, and revocation is instant: the next request is 401,
+  with no restart.
+- The middleware decides before the route runs: plugin paths go through `allowed_plugins`
+  (an unmounted prefix is `unknown_plugin`, never a wildcard); `/api/catalog/*` maps by method
+  to the read or write scope, and a `service_id` in the path must equal the token's own
+  (`foreign_service`); `POST /api/catalog/services` is re-checked in the handler, and a denial
+  there is audited too; channel create / URI change / rotation need `channel:publish`; card
+  settlement needs `booking:manage` (the settlement target is left empty in the audit because
+  a card id can embed contact hints); `/review` is `operator_only` for every service token.
+  An insufficient scope is uniformly `403 insufficient_scope`. The two public catalog `GET`s
+  stay backward compatible: anonymous callers still get 200, and only a dead credential earns
+  a 401.
+- The `service_token_audit` table has exactly eight columns (`token_id`, `service_id`,
+  `target`, `action`, `outcome`, `reason`, `created_at_ms` and an autoincrement `id`), records
+  only allow/deny verdicts, sanitises targets by shape (address-shaped ones are dropped) and
+  keeps the latest 5000 rows — no column can hold a caller, a request body or a raw path. The
+  console's "service tokens" panel is the management surface for these four routes.
 
-**目录审核生命周期（`marketplace/store.transition()`，`/lifecycle` 与 `/review` 两条目录路由）**
-- 状态机是封闭的：`draft → pending_review → approved → published`，外加 `rejected`
-  （必须带原因，≤280 字，写进 `status_reason`，可重新提交）与 `suspended`（从 published
-  暂停，公开浏览与详情立刻不再返回）。不在转移表里的动作是 `409 transition_invalid`，
-  未知动作是 `400 action_invalid`，重复提交也按转移表拒绝。
-- 公开 `GET /api/catalog/services` 默认只返回 `published`（行为变化就是这一条：以前没有
-  状态概念，所有行都可浏览），详情路由对草稿/驳回/暂停/墓碑一律 404——匿名者分不出
-  "不存在"与"未上架"。root 令牌经 `GET /api/v1/admin/catalog/services?status=` 看审核
-  队列（不给 `status` 时看全部非删除行），服务令牌只能看自己的行。
-- 本机 + 管理令牌的注册规则不变（无 `initial_status` 时仍直接 `published`）；带
-  `initial_status=draft` 可以建草稿。服务令牌注册的条目**一律落为 `draft`**，配额字段是
-  运营商配置（`quota_operator_only`），待审期间任何一方替换 manifest 都是
-  `409 status_locked`。`catalog_services` 的 v2→v3 升级是就地重建：`active` 读成
-  `published`、用量计数与 manifest 哈希原样保留（自检 11 条钉住这条迁移）。
+**Catalog review lifecycle (`marketplace/store.transition()`, the `/lifecycle` and `/review` catalog routes)**
+- The state machine is closed: `draft → pending_review → approved → published`, plus
+  `rejected` (a reason is mandatory, ≤280 characters, stored in `status_reason`, resubmittable)
+  and `suspended` (from published; public browse and detail stop returning it at once). An
+  action outside the transition table is `409 transition_invalid`, an unknown action is
+  `400 action_invalid`, and a duplicate submit is refused by the same table.
+- The public `GET /api/catalog/services` returns `published` only (that is the one visible
+  behaviour change: before, there was no status concept and every row was browsable), and the
+  detail route answers drafts/rejects/suspensions/tombstones with 404 — an anonymous caller
+  cannot tell "never existed" from "not listed". The root token reads the review queue through
+  `GET /api/v1/admin/catalog/services?status=` (without `status`: every non-removed row); a
+  service token sees only its own row.
+- Loopback + management-token registration is unchanged (no `initial_status` still means
+  `published`); `initial_status=draft` creates a draft. Rows registered by a service token are
+  **always `draft`**, quota fields are operator configuration (`quota_operator_only`), and
+  while a row is pending review a replace from either side is `409 status_locked`. The
+  `catalog_services` v2→v3 upgrade rebuilds in place: `active` reads as `published`, usage
+  counters and manifest hashes survive (11 self-test checks pin that migration).
 
-**高风险动作确认（`gateway/presets/action_approval.py`，无 HTTP 路由）**
-- 服务号在执行订单确认、订阅变更、敏感外呼这类动作之前，调 `ActionApprovalGate.request()`
-  生成一张 `popopx.agent.task.v1` 确认卡（`::POPOPX_AGENT::v1::` + 规范 JSON），并铸一枚
-  `pxaa1.` 回执：b64url(规范 claims) + "." + b64url(HMAC-SHA256)。claims 绑定任务、
-  服务、动作、一次性 nonce 与 5 分钟过期；回执只交给发起方，待确认状态只存进程内存。
-- 只有本模块自己验过的回执才能放行：先弹出待确认项、再执行、最后清零，所以同一个回执
-  恰好执行一次；重放、过期、重启后的旧回执全是 `receipt_not_pending` / `receipt_expired`，
-  动作一次都不会跑。客户端回执是设备 Ed25519 签名、公钥就在回执里，服务端无法据此认证
-  用户，所以网关校验的是自己铸的 HMAC 回执——这一点写在模块文档里，没有假装验过设备签名。
-- 临时正文与 nonce 在确认/拒绝/取消/过期时全部清零，数据库里只多一行 settings 记录
-  （HMAC 密钥）；整库字节扫描证明请求正文没有落盘。它是库，不是菜单：`python -m presets
-  list` 能看到第四个条目，但 `activate` 不会提供它。
+**High-risk action approval (`gateway/presets/action_approval.py`, no HTTP route)**
+- Before an order confirmation, subscription change or sensitive outbound call, service-account
+  code calls `ActionApprovalGate.request()` to build a `popopx.agent.task.v1` confirmation card
+  (`::POPOPX_AGENT::v1::` + canonical JSON) and mint a `pxaa1.` receipt:
+  b64url(canonical claims) + "." + b64url(HMAC-SHA256). The claims bind the task, the service,
+  the action, a one-shot nonce and a 5-minute expiry; the receipt goes only to the requester,
+  and pending state lives in process memory only.
+- Only a receipt verified by this module releases the action: pop the pending entry, execute,
+  then wipe, so one receipt releases exactly once. Replayed, expired and post-restart receipts
+  are `receipt_not_pending` / `receipt_expired` and the action never runs. The client-side
+  receipt is an Ed25519 device signature whose public key travels inside it, so the server
+  cannot use it to authenticate the user; the gateway therefore verifies the HMAC receipt it
+  minted itself — the module docstring says this outright instead of pretending to verify a
+  device signature.
+- Temporary payloads and nonces are wiped on confirm/deny/cancel/expiry, and the database gains
+  exactly one settings row (the HMAC key); a whole-database byte scan proves the request body
+  never reaches disk. It is a library, not a menu: `python -m presets list` shows the fourth
+  entry, but `activate` does not offer it.
 
-**告警入口签名（`POPOPX_ALERT_WEBHOOK_SECRET`，`alert_ops_plugin.py`）**
-- 设置后，`POST /api/v1/plugins/alerts/webhook` 在共享 `POPOPX_ALERT_WEBHOOK_TOKEN`
-  之后还要求 `X-Popopx-Timestamp: <unix 秒>` 与
-  `X-Popopx-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>`。
-  时间戳偏离 ±300 秒拒绝；同一 (timestamp, signature) 在进程内重放缓存里出现过也拒绝。
-  HMAC 先验、缓存后写，伪造请求不能靠刷缓存把真签名挤出去；签名比较是常数时间。
-- 重放缓存是**进程内**的 2048 条 OrderedDict；多进程/多实例部署要各自接受一次窗口内的
-  重放，或在外层反代上做去重。签名是强制项：配置了密钥而请求没签名就是 401，不会静默
-  退回“只验共享令牌”。
+**Signed alert intake (`POPOPX_ALERT_WEBHOOK_SECRET`, `alert_ops_plugin.py`)**
+- When set, `POST /api/v1/plugins/alerts/webhook` requires, after the shared
+  `POPOPX_ALERT_WEBHOOK_TOKEN`, both `X-Popopx-Timestamp: <unix seconds>` and
+  `X-Popopx-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>`. A timestamp
+  outside ±300 seconds is refused, and so is a (timestamp, signature) pair already seen in the
+  process-local replay cache. The HMAC is checked before the cache is written, so forged
+  requests cannot evict a genuine signature; the comparison is constant-time.
+- The cache is a 2048-entry OrderedDict **inside one process**; a multi-process or multi-instance
+  deployment accepts a replay per process unless a shared deduplicator sits in front. The
+  signature is mandatory: with the secret configured, an unsigned request is 401 and never
+  falls back to "shared token only".
 
-## 使用示例
+## Typical operations
 
-下面的字段名就是 handler 实际读的字段（`/api/v1/` 全部要带令牌）：
+Every `/api/v1/` call takes a credential: the root admin token in a header (a `?token=`
+query parameter is also accepted), a scoped `pxa_…` token minted at
+`POST /api/v1/admin/tokens`, or a `pxs_…` service token from
+`POST /api/v1/admin/service-tokens`. Four spellings are accepted everywhere —
+`x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and `?token=` — and a scoped
+token without the required scope gets 403 rather than 401 (`admin_auth.py:205`). The one
+deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
+also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
+its own shared token (`alert_ops_plugin.py:1216`). The console sends header and query at once
+(`gateway/app/static/index.html:691`–`:693`) so one token works whichever route it lands on.
+Field names below are the ones the handlers read.
 
 ```bash
 TOKEN=$(grep '^POPOPX_ADMIN_TOKEN=' .env | cut -d= -f2-)
 API=http://127.0.0.1:8080
-CHANNEL_ID=ch_1a2b3c4d                                # 换成 `GET /api/v1/channels` 里的真实 id
+CHANNEL_ID=ch_1a2b3c4d                                # replace with a real id from `GET /api/v1/channels`
 
-curl -s $API/healthz | python3 -m json.tool     # 公开：ok、node_connected、service_id
+curl -s $API/healthz | python3 -m json.tool     # public: ok, node_connected, service_id
 
-# 1. 兑算力码：入账后 account 会随响应一起回来
+# 1. Redeem a POPX-CP voucher code into the account balance
 curl -s -X POST $API/api/v1/vouchers/redeem -H "X-Admin-Token: $TOKEN" \
      -H 'content-type: application/json' \
      -d '{"code":"POPX-CP-...","redeemed_by":"operator-a"}'
 
-# 2. 下发底部菜单：空 body 推全部粉丝，带 contact_ids 推指定粉丝
+# 2. Push the configured bottom menu to every follower, or to a subset
 curl -s -X POST $API/api/v1/menu/push -H "X-Admin-Token: $TOKEN" \
      -H 'content-type: application/json' -d '{}'
 curl -s -X POST $API/api/v1/menu/push -H "X-Admin-Token: $TOKEN" \
      -H 'content-type: application/json' -d '{"contact_ids":[3,7]}'
 
-# 3. 给单个粉丝发一条不计费的纯文本（插件熔断了、但仍要告知真人时的后门）
+# 3. Send a plain, uncharged text to one follower (the escape hatch when a plugin is fused)
 curl -s -X POST $API/api/v1/send/text -H "X-Admin-Token: $TOKEN" \
-     -H 'content-type: application/json' -d '{"contact_id":3,"text":"02:00 UTC 维护"}'
+     -H 'content-type: application/json' -d '{"contact_id":3,"text":"maintenance at 02:00 UTC"}'
 
-# 4. 轮换付费频道密钥：epoch 自增，信封用频道 Ed25519 私钥签名
+# 4. Rotate a paid channel's key material (epoch increments; Ed25519-signed envelope)
 curl -s -X POST "$API/api/v1/channels/$CHANNEL_ID/rotate" -H "X-Admin-Token: $TOKEN"
 
-# 5. 插件状态（控制台九个面板读的就是这一条）
+# 5. Plugin state
 curl -s $API/api/v1/plugins -H "X-Admin-Token: $TOKEN"
 curl -s $API/api/v1/plugins/alert_ops/status -H "X-Admin-Token: $TOKEN"
 
-# 6. opaque 邀请链接：服务号名片 / 零知识频道，默认连同 SVG 二维码一起返回
+# 6. Opaque invite links: service-account card or zero-knowledge channel, QR by default
 curl -s -X POST $API/api/v1/invite-links -H "X-Admin-Token: $TOKEN" \
      -H 'content-type: application/json' -d '{}'
 curl -s -X POST $API/api/v1/invite-links -H "X-Admin-Token: $TOKEN" \
      -H 'content-type: application/json' \
      -d '{"kind":"channel","channel_id":"'"$CHANNEL_ID"'"}'
 curl -s "$API/api/v1/invite-links/audit?limit=20" -H "X-Admin-Token: $TOKEN"
-
-# 7. 只读作用域令牌：明文只在响应里出现一次；之后 GET 可用、POST 403
-curl -s -X POST $API/api/v1/admin/tokens -H "X-Admin-Token: $TOKEN" \
-     -H 'content-type: application/json' \
-     -d '{"label":"read-only-status","scopes":["core:status:ro"],"expires_in_days":30}'
-curl -s $API/api/v1/status -H "X-Admin-Token: pxa_..."
-curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 ```
 
-对外分享的字段是 `contact_link`（服务号）与 `invite_link`（频道），形如
-`https://popopx.chat/i/v1/<Base64URL>`：原始连接 URI 被封进 ChaCha20-Poly1305 信封，链接与 `qr_svg`
-都不含 `smpN.popopx.im` 中继域名。`contact_address` / `public_uri` 原样保留，只有控制台的
-「高级诊断：查看原始协议地址」才展示。格式密钥是**公开常量**（HKDF-SHA256 从公布的 IKM 派生），
-所以这层保护的是链接预览、截图和随手转发，不是对读到源码者的机密性。`POST /api/v1/invite-links`
-只封装网关自己持有的 URI——它忽略 body 里的 `uri`，否则就成了一个用 `popopx.chat` 域名替别人签字的
-钓鱼工具；响应带 `link`、`masked`、`created_at_ms`、`cached` 与 `qr_svg`。`GET /api/v1/invite-links/audit`
-只列生成时间、类型、对象 id 和 10 字符前缀：审计表里没有能装下完整密文或原始 URI 的列。
+The fields to share are `contact_link` (service account) and `invite_link` (channel), shaped like
+`https://popopx.chat/i/v1/<Base64URL>`: the raw connection URI is sealed in a
+ChaCha20-Poly1305 envelope, and neither the link nor `qr_svg` contains the `smpN.popopx.im` relay
+host. `contact_address` / `public_uri` are kept verbatim and shown only under the console's
+"高级诊断：查看原始协议地址" fold. The format key is a **published constant** (HKDF-SHA256 over
+the published IKM), so what this protects is link previews, screenshots and casual forwarding, not
+confidentiality against someone who reads the source. `POST /api/v1/invite-links` seals only URIs
+the gateway owns — it ignores a `uri` in the body, which would otherwise make it a phishing
+oracle signing somebody else's string under the `popopx.chat` domain; the response carries
+`link`, `masked`, `created_at_ms`, `cached` and `qr_svg`. `GET /api/v1/invite-links/audit` lists
+only generation time, kind, subject id and a 10-character prefix: the audit table has no column
+able to hold a full ciphertext or a raw URI.
 
-空 body 一律按 `{}` 处理（`json_body`），所以轮换那条可以不发 body；它的开关是
-`expires_at_ms`、`revoke_previous`（默认 true）、`notify_members`（默认 true），
-按**每位成员**计 `key_rotation`——先在小组上排练，别拿 4000 人的频道试手。发送类调用只有在节点
-接受命令之后才报 `queued`；节点拒了是 502 `node_refused` 并在 `node_error` 里带节点自己给的原因；
-粉丝不存在是 400 `unknown_contact`，本地先查完，根本不会去问节点。
+`POST /api/v1/channels/{channel_id}/rotate` takes `expires_at_ms`, `revoke_previous` (default
+true) and `notify_members` (default true), and it is charged `key_rotation` **per member** —
+rehearse on a small channel, not on 4 000 members. A send reports `queued` only when the node
+accepted the command. A refusal is a 502 `node_refused` carrying the node's own reason under
+`node_error`; a missing follower is a 400 `unknown_contact`, checked locally before the node is
+asked at all.
 
-## 隐私运行时：数据生命周期与算力授权
+## Privacy runtime: data lifecycle and compute authorization
 
-`gateway/app/data_lifecycle/` 把「数据能留多久」变成三档可审计策略，`gateway/app/compute/` 把
-「哪台机器可以算」变成默认拒绝的授权链。两者都不改零知识频道协议，也不改既有服务号路由。
+`gateway/app/data_lifecycle/` turns "how long may a byte live" into three auditable policies;
+`gateway/app/compute/` turns "which machine may compute" into a default-deny authorization chain.
+Neither changes the zero-knowledge channel protocol or any existing service-account route.
 
-保留策略（`GET /api/v1/data-lifecycle/policies`；内置策略是虚拟常量，读取不写库）：
+Retention policies (`GET /api/v1/data-lifecycle/policies`; the built-ins are virtual constants,
+so a read writes nothing):
 
-| policy_id | 行为 | 落库内容 |
+| policy_id | behaviour | what reaches the database |
 | --- | --- | --- |
-| `zero_retention` | 正文只存在于网关进程内存；`ZeroRetentionBroker` 在调用交付 sink 前先 pop，finally 覆写缓冲区 | 只有审计行：任务 id、授权主体、工具名、模式、动作、状态码、时间 |
-| `ephemeral` | 任务行 + 状态行，按 `temporary_ttl_seconds`（60–2592000，默认 3600）过期；`sweep_expired` 连同临时附件一起删 | 任务元数据、状态 JSON、附件指针，到期即删 |
-| `user_owned` | 内容留在用户设备；即使调用时带了 payload 也直接丢弃 | 只有 `device_only` 元数据行 |
+| `zero_retention` | the body lives only in the gateway process; `ZeroRetentionBroker` pops the entry before calling the delivery sink and overwrites the buffer in `finally` | audit rows only: task id, principal, tool, mode, action, status code, timestamp |
+| `ephemeral` | a task row plus a state row expiring after `temporary_ttl_seconds` (60–2592000, default 3600); `sweep_expired` deletes the state and its temporary attachment | task metadata, state JSON, attachment pointer, gone at expiry |
+| `user_owned` | the content stays on the user's device; a payload handed to the call is dropped | a `device_only` metadata row |
 
-`PUT /api/v1/data-lifecycle/policies/{policy_id}` 可以调整 TTL 等参数，但**模式不可变**：
-`zero_retention` 不能被改成会落库的档位。自定义策略 id 允许小写字母、数字、`_` 与 `-`。
-`POST /api/v1/data-lifecycle/erase` 接受 `task_id`、`workspace_id` 或 `scope: "expired"`，
-擦除是幂等的；零留存任务没有任务行，擦除命中的是内存缓冲。临时附件只经 `TempArea` 删除：
-0700 目录、0600 文件、路径必须解析在根目录内，数据库里的历史路径不能指挥删除 `/etc`。
+`PUT /api/v1/data-lifecycle/policies/{policy_id}` can adjust TTLs but the **mode is immutable**:
+`zero_retention` cannot be turned into a storing tier. Custom ids accept lowercase letters,
+digits, `_` and `-`. `POST /api/v1/data-lifecycle/erase` takes `task_id`, `workspace_id` or
+`scope: "expired"`, and erasure is idempotent; a zero-retention task has no row, so the erase
+hits the in-memory buffer. Temporary attachments are removed only through `TempArea`: a 0700
+directory, 0600 files, and a path that must resolve inside the root — a stored path cannot
+direct a delete at `/etc`.
 
-审计（`app/data_lifecycle/audit.py`）只接受固定字段，`payload=` / `detail=` 这类关键字直接
-`TypeError`；表结构里没有能装正文、文件内容或密钥的列。pytest 会把每个 `*.db*` 文件按字节扫一遍，
-并用一条**故意会落库**的 ephemeral 状态做对照，证明扫描能找到该找到的文本。
+`app/data_lifecycle/audit.py` accepts a fixed field set: `payload=` or `detail=` is a
+`TypeError`, and the table has no column that could hold a body, file content or key. pytest
+scans every `*.db*` file byte-wise and plants an ephemeral state that *does* reach disk, proving
+the scan finds what it should.
 
-算力注册表（`GET /api/v1/compute/nodes`）区分 `personal_node` 与 `dedicated_worker`：
-能力画像只接受 `cpu_cores`、`memory_mb`、`gpu`、`labels`、`max_concurrent_tasks`，未知键是
-校验错误而不是被悄悄丢掉。健康度由 `last_heartbeat_ms` 推导：≤90 秒 `healthy`，≤300 秒
-`degraded`，再久 `offline`，从未心跳 `unknown`；注册是运营动作，`POST
-/api/v1/compute/nodes/{node_id}/heartbeat` **永远不会**顺手注册一个新节点。
+The compute registry (`GET /api/v1/compute/nodes`) distinguishes `personal_node` from
+`dedicated_worker`: the capability profile accepts only `cpu_cores`, `memory_mb`, `gpu`,
+`labels` and `max_concurrent_tasks`, and an unknown key is a validation error rather than being
+silently dropped. Health is derived from `last_heartbeat_ms`: ≤90 s `healthy`, ≤300 s
+`degraded`, then `offline`, and `unknown` before the first beat; registration is an operator
+action, and `POST /api/v1/compute/nodes/{node_id}/heartbeat` **never** registers a new node.
 
-`POST /api/v1/compute/allocate` 的顺序是固定的：未知策略 400 → 未注册节点 404 → 非健康节点
-409 → 未声明能力 403 → 缺用户批准 403 → 并发已满 409；全部通过才写一行 `active` 的
-`compute_allocations`。批准必须是 `{"approved": true, "approval_id": "…"}`——`"yes"` 和 `1`
-都不算，字符串真值不能代替人点过按钮。每次拒绝都进 `compute_audit`，带具名原因与授权主体，
-不复制请求正文。`POST /api/v1/compute/workspaces/{workspace_id}/cleanup` 按工作区释放分配。
+`POST /api/v1/compute/allocate` has a fixed order: unknown policy 400 → unregistered node 404 →
+unhealthy node 409 → undeclared capability 403 → user approval missing 403 → at capacity 409;
+only then is an `active` row written to `compute_allocations`. Approval must be
+`{"approved": true, "approval_id": "…"}` — `"yes"` and `1` do not count; a truthy string is not
+a human pressing a button. Every refusal lands in `compute_audit` with a named reason and the
+principal, without copying the request body. `POST
+/api/v1/compute/workspaces/{workspace_id}/cleanup` releases allocations by workspace.
 
-范围令牌现在能写 `core:data-lifecycle:ro|rw` 与 `core:compute:ro|rw`：资源名允许连字符，
-与 URL 段一致。还没有 HTTP 注册端点——注册目前是运维侧调用 `registry.register_node`；
-`allocate` 记录的是控制面决定，不负责把任务投递到节点，实际执行通道仍是插件/节点层。
+Scoped tokens can now say `core:data-lifecycle:ro|rw` and `core:compute:ro|rw`: resource names
+allow hyphens, matching the URL segment. There is no HTTP registration endpoint yet —
+registration is the operator-side `registry.register_node` call; `allocate` records the
+control-plane decision and does not dispatch a task to the node, whose execution path remains
+the plugin/node layer.
 
-## 接口一览
+## API overview
 
-168 条路由。本文件声明的 98 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
-"每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
-`web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
-`caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
-所以自检里有 `every_plugin_*` 与逐插件的 `plugin_<id>_answers_status_at_its_own_prefix` 补上另一半。
-声明路由里，数据生命周期三条（`GET`/`PUT` 策略、`POST` 擦除）、算力四条
-（`POST` 分配、`GET` 节点、`POST` 心跳、`POST` 工作区清理）与开放服务目录六条
-（两条公开只读 `GET /api/catalog/services*`，四条本机管理员写路由：上架、下架、记一次调用、
-汇总导出）是前几批新增；上一批加七条：目录审核视图 `GET /api/v1/admin/catalog/services`
-（root-only，含草稿/驳回/暂停/墓碑）、`POST /api/catalog/services/{service_id}/lifecycle`
-（上架方提交审核）与 `…/review`（root-only 裁决），以及四条 `/api/v1/admin/service-tokens*`
-（服务令牌的列出/铸造/审计/吊销）。本批再添十九条：支付六条（结算会话创建/列表/详情、退款列表、
-公开签名 webhook、root 双凭据退款）、电商八条（SKU 上/查、订单建/查/回执确认/履约/退款、公开
-商城 webhook）与文档同步五条（接收方注册/列表/启停、推送、拉取）。公开路由共 9 条：两条目录
-`GET` 仍是唯一免令牌的数据读路由，本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
-其余五条是页面、健康检查、设备签名与工作流令牌入口。
+168 routes. The 98 declared in this file's tree are printed by
+`python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
+the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
+`web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
+`caldav_connector` 6, `slack_discord` 7); they arrive through `include_router`, invisible to
+`--print-routes`, so `every_plugin_*` plus a per-plugin
+`plugin_<id>_answers_status_at_its_own_prefix` cover the second half in the self-test. Of the
+declared routes, the three data-lifecycle routes (`GET`/`PUT` policies, `POST` erase), the
+four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup)
+and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
+loopback-admin writes: register, deregister, record a call, export the summary) were the
+previous batches. The previous batch added seven: the review view
+`GET /api/v1/admin/catalog/services` (root-only, including drafts/rejects/suspensions/
+tombstones), `POST /api/catalog/services/{service_id}/lifecycle` (owner submits for review)
+and `…/review` (root-only verdict), plus the four `/api/v1/admin/service-tokens*` routes
+(list, mint, audit, revoke). This batch adds nineteen: six payment (session create/list/detail,
+refund list, the public signed webhook, the root-only two-credential refund), eight commerce
+(SKU upsert/list, order create/list/confirm/fulfill/refund, the public shop webhook) and five
+docs (receiver register/list/toggle, push, pull). Nine routes are public: the two catalog
+`GET`s remain the only token-free data reads, this batch's two webhooks authenticate with the
+provider's HMAC (no admin token), and the other five are pages, health, and the device-signed
+and workflow-token entries.
 
-鉴权只有一条规则：`/api/v1/*` 要管理凭据，也收 `?token=`；缺失或不对一律
-`401 {"ok":false,"error":"unauthorized"}`，凭据有效但 scope 不够是 403。凭据可以是根令牌
-（`POPOPX_ADMIN_TOKEN`），也可以是 `POST /api/v1/admin/tokens` 铸出的 `pxa_…` scoped 令牌，
-或 `POST /api/v1/admin/service-tokens` 铸出的、只服务一个 `service_id` 的 `pxs_…` 服务令牌
-（后者只覆盖目录读写、插件调用、频道发布、订单结算与计量读取，`/api/v1/admin/*` 对它
-一律按 `insufficient_scope` 拒绝）；
-三种凭据都接受 `x-admin-token`、`X-Popopx-Admin-Token`、`Authorization: Bearer` 与 `?token=`
-这四种写法（`admin_auth.presented_credential`，`gateway/app/admin_auth.py:205`）。核心
-`admin_required` 与插件中间件 `admin_gate` 都走同一个解析器
-（`gateway/app/main.py:3760`、`:3946`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
-路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
-控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
-一起发（`gateway/app/static/index.html:691`–`:693`），一个令牌不用按路由切换。六类例外：
-`/`、`/healthz`、`/h5/{article_id}` 公开；
-`POST /api/v1/verifyH5Auth` 靠手机侧的 HMAC 签名证明调用者；`POST /api/v1/workflows/trigger`
-只认 `X-PPX-Workflow-Token`（带过期、可撤销、按 scope 拒绝），管理令牌对它是无意义的；插件路径以 `/webhook`、`/verify`、
-`/callback` 结尾的不问 token（它们各自有 per-source token 或背靠背调用方）；
-`GET /api/v1/plugins/sso/sessions/{id}` 也免 token——扫码页要能在拿到登录态之前轮询它；
-两条 `/api/v1/connectors/**/webhook` 的调用方是支付商或商城，只持有各自的 webhook 签名密钥，
-验签失败按 `signature_missing`/`signature_invalid` 拒绝。
+Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
+missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
+credential with an insufficient scope is 403. The credential is the root token
+(`POPOPX_ADMIN_TOKEN`), a scoped `pxa_…` token minted at `POST /api/v1/admin/tokens`, or a
+`pxs_…` service token minted at `POST /api/v1/admin/service-tokens` and bound to a single
+`service_id` (it covers catalog read/write, plugin invoke, channel publish, booking
+settlement and metering read; every `/api/v1/admin/*` path answers it with
+`insufficient_scope`); the three share four accepted spellings:
+`x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
+`?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
+`admin_required` and the plugin middleware `admin_gate` share that resolver
+(`gateway/app/main.py:3760`, `:3946`) instead of each assembling its own header test;
+`privacy_sso`'s device-facing route still reads only `Authorization`
+(`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
+`X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
+(`gateway/app/static/index.html:691`–`:693`) so one token works whichever route it lands on.
+Six classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
+`POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
+`POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
+scope-checked), for which the admin token is meaningless; plugin paths ending in `/webhook`,
+`/verify` or `/callback` skip the token (they carry a per-source token or a back-to-back
+caller); `GET /api/v1/plugins/sso/sessions/{id}` is exempt because the scan page has to
+poll it before any login state exists; and the two `/api/v1/connectors/**/webhook` routes serve
+the payment provider or the shop, which hold only their own webhook signing secret — a failed
+verification is `signature_missing`/`signature_invalid`.
 
-出错一律 `{"ok": false, "error": "<code>", "detail": "…"}`，HTTP 码按运营动作分：
+Errors are always `{"ok": false, "error": "<code>", "detail": "…"}`, and the HTTP code is
+chosen by the operational action it implies:
 
-| 情况 | 码 | 例子 |
+| Situation | Code | Examples |
 | --- | --- | --- |
-| 参数不对、对象不存在 | 400 / 404 | `unknown_contact`、`contact_ids_required` / `card_not_found` |
-| token 缺失或不对 | 401 | `unauthorized` |
-| 状态不对，重试也没用 | 409 | `voucher_used`、`account_draft`、`no_session` |
-| 余额不足或账户已熔断 | 402 | `insufficient_credits`、`account_suspended` |
-| 节点还活着、但拒了这条命令 | 502 | `node_refused`，另带 `node_error`＝节点自己给的原因名 |
-| 节点链路本身断了 | 503 | `node_unreachable` |
+| Bad argument / object does not exist | 400 / 404 | `unknown_contact`, `contact_ids_required` / `card_not_found` |
+| Token missing or wrong | 401 | `unauthorized` |
+| Wrong state — retrying cannot help | 409 | `voucher_used`, `account_draft`, `no_session` |
+| Balance exhausted or account fused | 402 | `insufficient_credits`, `account_suspended` |
+| Node is alive but refused this command | 502 | `node_refused`, plus `node_error` = the node's own reason name |
+| The node link itself is down | 503 | `node_unreachable` |
 
-最后两行是给运维的分别是：`node_refused` 说明链路是通的、这条命令被拒（拼错、`userExists`、
-broker 超时……`node_error` 里就是原因），只有 `node_unreachable` 才该去查进程和网络。
-`POST /api/v1/node/accept` 是唯一的例外——它同时被入站处理器当内部函数调用，所以失败仍回 200，
-靠 body 里的 `error` 区分。
+The last two rows are the operator's split: `node_refused` means the link is fine and this
+command was rejected (a typo, `userExists`, a broker timeout — `node_error` says which), while
+only `node_unreachable` should send you to the process and the network.
+`POST /api/v1/node/accept` is the single exception — the inbound handler also calls it as an
+internal function, so a failure still answers 200 and the body's `error` is the difference.
 
-## 配置
+## Configuration
 
-全部配置项在根目录的 [`.env.example`](.env.example)（64 个键，每个都有注释；用
-`grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
-`cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
-仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。
+Every key lives in the root [`.env.example`](.env.example) (64 keys, each commented — count
+them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
+`cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
+`.env` at the repository root, and process environment overrides keys from the file (the
+orchestrator wins).
 
-两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
-`/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
-macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `EnvironmentFile=` 这个键，
-所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:422` 认它），
-端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:431-433`），进了就是第二份会悄悄赢的真相源。
-两边都是 0600、属主为服务账号，这不是文档口径而是代码里的判定：`_warn_if_world_readable()`
-（`gateway/app/config.py:118-137`）把 owner 之外**任何**一位都算一件事，`0640` 组可读和 `0644`
-世界可读收到同一句警告，因为能读这个文件的组就能读里面的 bearer token——`config.py:1006` 的
-`a_group_readable_env_file_warns_too` 就是钉住这一条的断言。
+Both production paths keep that file outside the working copy and **readable only by its
+owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
+line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
+has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
+pointing at it (`config.py:422` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:431-433`), so a second copy in the plist would be a
+source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
+code-level rule rather than documentation style: `_warn_if_world_readable()`
+(`gateway/app/config.py:118-137`) counts **any** bit outside the owner, so a group-readable
+`0640` earns the same warning as a world-readable `0644`, because any group that can read the
+file can read the bearer token inside it — `config.py:1006`
+(`a_group_readable_env_file_warns_too`) is the assertion that pins that.
 
-`load_config()` 拒绝启动的条件都会打成一句人话而不是 traceback：`POPOPX_ADMIN_TOKEN` 缺失、
-短于 24 字符或还是示例值（`openssl rand -hex 32`）；`POPOPX_PUBLIC_BASE_URL` 缺失——客户端
-`PopopxH5Launcher` 签的就是这个 URL，留空等于签一个手机验不过的签名；
-`POPOPX_OFFICIAL_ED25519_PUBLIC_KEY` 解不出 32 字节（base64 44 字符或 hex 64 字符）；
-以及任何 `KEY=value` 写坏的行、越界的数值、非布尔的开关。未识别的 `POPOPX_*` 键被忽略、不报错。
+`load_config()` refuses to start with a sentence rather than a traceback when
+`POPOPX_ADMIN_TOKEN` is missing, shorter than 24 characters or still the example value
+(generate with `openssl rand -hex 32`); when `POPOPX_PUBLIC_BASE_URL` is missing — the client
+`PopopxH5Launcher` signs exactly that URL, so leaving it empty signs something the phone will
+reject; when `POPOPX_OFFICIAL_ED25519_PUBLIC_KEY` does not parse to 32 bytes (44 base64
+characters or 64 hex); and for any malformed `KEY=value` line, out-of-range number or
+non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
-## 自检
+## Self-test
 
-每个模块都自带 `self_test()`，共 40 组，用下面这条命令一次性跑完：
+Every module ships a `self_test()`; 40 groups in total, run in one command:
 
 ```bash
-# 两个代码块都从仓库根目录起跑
+# both code blocks start from the repository root
 cd gateway && python3 -m app.main --self-test
 ```
 
-启动路径上不跑这套件——`create_app()` 只跑路由门禁 `assert_routes_are_gated()`（一个没被
-token 盖住的_admin 路由就不该开始监听），完整套件是开发/发布前的入口，三条命令分别由
-`start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
+The startup path does not run the suite — `create_app()` only runs the route gate
+`assert_routes_are_gated()` (a route the token does not cover should never start listening).
+The full suite is the pre-release entry point, and the three commands it needs are printed for
+copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-权威计数是这条命令自己打出来的最后一行。本机 2026-11-30 用 `/usr/bin/python3` 跑只有标准库那一档
-（`cryptography` 和 `fastapi` 都没装），实测是 **3271 条 / 37 组**：`app.crypto_service.crypto_self_test`（缺 `cryptography`）、
-`app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
-三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-同一台机器上换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3460 条 / 40 组**，多出来的
-正是那三组、vault 的真实密码学分支、官方频道组里依赖 `cryptography` 的 18 条，以及
-`marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条：运行器逐组打印
-`crypto_self_test 6 checks`、`http_self_test 93 checks` 与
-`opaque_invite_codec.opaque_invite_self_test 50 checks`，而 `app.vault` 在有 `cryptography` 时是 29 条、
-没有时只有 13 条（16 条真实封装/解封检查被换成一个具名的 `VaultUnavailable` 断言），
-`presets.official_channel` 是 45 对 27（18 条加解密/篡改/轮换检查只在有 wheel 时跑），
-`marketplace.manifest` 是 34 对 30、`marketplace.store` 是 52 对 50，
-所以 3271 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3460。协议层在两种解释器下
-都是同样的 309 条；缺少 `cryptography` 时新增的 invite 断言改为验证
-`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-11-30 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）与 brew 的 3.11.18 建的 venv（fastapi 0.165.0）装了 wheel 时
-同为 **3460 条 / 40 组、exit 0**；同一台 3.11.18 建的无 wheel venv 是 **3271 条 / 37 组**，
-与 `/usr/bin/python3` 的 3.9.6 逐组一致。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
-（57）、`carddav_connector`（43）、`caldav_connector`（48）与 `slack_discord_plugin`（27）；它们把
-HMAC/SSRF、令牌过期与撤销、vCard 敏感字段剥离、CalDAV 标题零泄漏、逐工作区签名与失败退款
-都放进了可执行断言。作用域令牌那组是 `app.admin_auth`（53，新增 2 条证明
-`core:data-lifecycle:ro|rw` 这种带连字符的资源名可以通过解析、且 `ro` 只覆盖 GET），静态加密是 `app.vault`（29）。
-数据生命周期五组是 `app.data_lifecycle.policy`（26）、`retention`（13）、`audit`（14）、
-`policy_engine`（20）与 `cleanup`（14）；算力授权两组是 `app.compute.registry`（29）与
-`app.compute.authorizer`（23）。七组合计 139 条，直接覆盖「内存直通不落库」「按策略擦除」
-「审计无正文」与「节点权限默认拒绝」四个场景；HTTP 组新增的 15 条把七个新路由从 401/403
-一路打到真实返回体，包括带连字符作用域令牌的读/写分离；目录路由这次再补 11 条：匿名可浏览、
-无令牌写 401、注册→筛选→详情、配额 2 次后第 3 次被拒、身份字段具名拒绝
-（`identity_field_refused`）、汇总按状态码计数且不含任何可指认调用者的字段、下架后离开公开浏览。
-后一次不是重复劳动：`requirements.txt` 钉的是区间，新 venv 因此拿到 fastapi 0.165.0 + starlette 1.10.0，
-而 starlette 1.x 的 `include_router` 不再把插件路由摊平进 `app.routes`（改成挂一个嵌套的
-`_IncludedRouter`），HTTP 组按 `isinstance(r, APIRoute)` 读一遍就少了 30 条插件路由、报出
-39 个 verb+path「声明了却没装上」。实际 `GET /api/v1/plugins/ai/status` 仍然返回 200，
-OpenAPI 里也在——是量具瞎了，不是网关坏了。所以那条检查现在递归下钻嵌套路由再比，
-两个 fastapi 版本给同一个答案；把它证伪的控制实验也还在：把 `include_router` 换成空操作，
-两个版本都立刻报 `every_declared_route_is_actually_mounted`。
+The authoritative count is the last line that command prints. On this machine on 2026-11-30
+`/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
+measured result was **3271 checks across 37 groups**: `app.crypto_service.crypto_self_test` (needs
+`cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
+`app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
+"those paths are NOT verified here" — those three groups ran zero checks here, which is not the
+same as having run and not been counted. Re-running on the same machine inside a venv that has
+`gateway/requirements.txt` installed measured **3460 checks across 40 groups**, and the
+difference is exactly those three groups, the vault's real-cryptography branch, the official
+channel's 18 wheel-only checks, and the 4+2 real-signature checks in
+`marketplace.manifest`/`marketplace.store`: the runner prints `crypto_self_test 6 checks`,
+`http_self_test 93 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
+group, while `app.vault` reports 29 checks with `cryptography` present and only 13 without it
+(16 real seal/open checks are replaced by a named `VaultUnavailable` assertion),
+`presets.official_channel` is 45-versus-27 (18 decrypt/tamper/rotation checks that only run
+with the wheel), and `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
+52-versus-50, so `3271 + 6 + 50 + 93 + 16 + 18 + 4 + 2 = 3460`. The protocol layer is the same
+309 checks on both interpreters: without `cryptography`
+the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
+being skipped. Every figure above was re-measured on 2026-11-30: the repository `.venv`'s
+3.9.6 (fastapi 0.128.8) and a venv built from `brew`'s Python 3.11.18 (fastapi 0.165.0)
+both measure **3460 checks across 40 groups, exit 0** with the wheels installed, while a
+wheel-less venv from the same 3.11.18 measures **3271 / 37**, group-for-group identical to
+`/usr/bin/python3`'s 3.9.6.
+The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
+`carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
+refusal, token expiry and revocation, vCard stripping, zero CalDAV title leakage, per-workspace
+signing and failed-delivery refunds are executable assertions. The scoped-token group is
+`app.admin_auth` (53; two new checks prove a hyphenated `core:data-lifecycle:ro|rw` resource
+parses and that `ro` covers GET only); encryption at rest is `app.vault` (29).
+The five data-lifecycle groups are `app.data_lifecycle.policy` (26), `retention` (13), `audit`
+(14), `policy_engine` (20) and `cleanup` (14); the two compute groups are
+`app.compute.registry` (29) and `app.compute.authorizer` (23). Those seven groups hold 139
+checks and cover the four required scenarios directly: in-memory pass-through never reaching
+the database, policy-driven erasure, content-free auditing, and default-deny node permissions;
+the HTTP group added 15 checks that drive the seven new routes from 401/403 to real bodies,
+including read/write separation for a hyphenated scoped token; the catalog routes add 11 more:
+anonymous browse, a token-less write at 401, register→filter→detail, quota 2 then refused on
+the 3rd, identity fields refused by name (`identity_field_refused`), a summary that counts by
+status code and carries no field that could name a caller, and deregistration removing the
+service from the public browse.
+The second run was not a formality: `requirements.txt` pins ranges, so the new venv resolved
+fastapi 0.165.0 with starlette 1.10.0, and starlette 1.x no longer flattens an
+`include_router()` into `app.routes` — it keeps one nested `_IncludedRouter` in their place.
+Reading the flat list through `isinstance(r, APIRoute)` therefore lost 30 plugin routes and
+reported 39 verb+path pairs as "declared but never mounted", while
+`GET /api/v1/plugins/ai/status` still answered 200 and still appeared in the OpenAPI document.
+The gateway was fine; the instrument was blind, and the routes it could not see were silently
+dropping out of the GET sweep rather than failing it. That check now walks nested routers before
+comparing, and both fastapi versions give the same answer. The falsification control is still
+there: replace `include_router` with a no-op and both versions immediately report
+`every_declared_route_is_actually_mounted`.
 
-节点桥那组（`app.agent_bridge`，现 145 条）在同一版加了 3 条，起因是实机安装撞到的类别盲区：5225 上
-如果有东西应答但不是 HTTP，`websockets` 抛 `InvalidMessage`——`WebSocketException` 的子类、**不是**
-`OSError`——穿过 `AgentBridge.start()` 的 except 把网关整个带下去。此前那组的 fake 一律抛
-`ConnectionRefusedError`（那正是 `OSError`），所以这个洞在满绿的自检里活了下来。现在这 3 条开一个真
-监听口、回非 HTTP 字节，让库自己决定异常类；最后一条直接断言 `start()` 兜底的类清单和装没装
-`websockets` 一致——缺 wheel 那档断言的是三元回退表，不是"跳过"，所以它不会在测不到的配置里悄悄为真。
+The node group (`app.agent_bridge`, now 145 checks) gained 3 in the same version, because the live
+install hit a class the degraded boot did not cover: when something on 5225 answers with bytes that
+are not HTTP, `websockets` raises `InvalidMessage` — a `WebSocketException`, **not** an `OSError` —
+which passed straight through the handler in `AgentBridge.start()` and took the gateway down. Every
+fake in that group raised `ConnectionRefusedError`, which *is* an `OSError`, so the hole survived a
+fully green suite. Those 3 now open a real listener that replies with non-HTTP bytes and let the
+library pick the exception class; the last one asserts that the classes `start()` catches match
+whether or not `websockets` is installed — on a wheel-less machine it asserts the three-class
+fallback rather than skipping, so it cannot quietly read true on the configuration it cannot test.
 
-断言分布在：协议层、数据库、配置、作用域令牌、服务作用域 ACL、静态加密、计费、密码学、节点桥、
-数据生命周期、算力授权、九个插件、服务目录、高风险动作确认、三个商业连接器、跨实现密码学、
-三个官方预设、以及 HTTP 组 `app.main.http_self_test`
-——最后一组真的向 ASGI 应用发请求，所以它能证明一个路由是被装上了还是只是写在源码里。
-上一批两组是 `security.scoped_acl`（51，两种解释器相同）与 `presets.action_approval`（44，两种
-解释器相同）：前者钉住封闭的六个 scope、`pxs_` 令牌只存 SHA-256 与 16 字符前缀、跨服务与
-跨插件拒绝矩阵、审计表恰好的 8 列（没有任何列能装下调用者或正文）；后者钉住
-`popopx.agent.task.v1` 的规范 JSON 与 `::POPOPX_AGENT::v1::` 前置、回执必须逐字节验签、
-一次性消费、回执与 task 的绑定校验（拿另一张订单的回执来确认本单会在弹栈前按
-`receipt_mismatch` 拒绝）、过期/重启即失败关闭，以及待确认内容只存内存的逐字节数据库扫描
-（带必中对照）。
-官方预设三组是 `presets.utility_service`（46，两种解释器相同）、`presets.official_channel`
-（有 `cryptography` 45、无则 27）与 `presets.booking_concierge`（62，两种解释器相同）：
-第一组钉住 3 个一级菜单（子项 3/2/3、共 8 个叶子项）、URL 追踪参数剥离、三种卡片样式和
-逐字节数据库扫描（扫描带一个必须命中的持久化对照），第二组钉住三条欢迎广播解密、篡改拒绝、
-轮换信封与"订阅不写任何表"，第三组钉住 `availability_query → booking_confirm →
-booking_receipt` 全链路、可签名的槽位与回执令牌（篡改/过期/错类型逐项拒绝）以及
-预约令牌不落库的整库字节扫描。
+Assertions cover the protocol layer, database, configuration, scoped tokens, encryption at
+rest, billing, cryptography, the node bridge, data lifecycle, compute authorization, the nine
+plugins, the service catalog, the high-risk action gate, the three commercial connectors,
+cross-implementation cryptography, the three official presets, and the HTTP group
+`app.main.http_self_test` — that last one issues real requests
+against the ASGI app, so it can tell a mounted route from a route that merely exists in source.
+The previous batch's two groups are `security.scoped_acl` (51, identical on both interpreters)
+and `presets.action_approval` (44, identical on both interpreters): the first pins the closed
+six scopes, "a `pxs_` token stores only the SHA-256 and a 16-character prefix", the
+cross-service and cross-plugin denial matrix, and the audit table's exact 8 columns (no column
+can hold a caller or a body); the second pins the canonical `popopx.agent.task.v1` JSON and the
+`::POPOPX_AGENT::v1::` marker, byte-exact receipt verification, one-shot consumption, the
+receipt-to-task binding (a receipt for another order is refused as `receipt_mismatch` before
+anything is popped), failure-closed expiry/restart, and a byte-wise database scan proving
+pending state stays in memory (with a control that must be found).
+The three preset groups are `presets.utility_service` (46, identical on both interpreters),
+`presets.official_channel` (45 with `cryptography`, 27 without) and `presets.booking_concierge`
+(62, identical on both interpreters): the first pins the menu (3 top items with 3/2/3
+children — 8 leaves), URL tracking-parameter stripping, all three card styles and a byte-wise
+database scan with a control that must be found; the second pins decryption of the three
+welcome broadcasts, tamper refusal, the rotation envelope and "a subscription writes no
+table"; the third pins the full `availability_query → booking_confirm → booking_receipt`
+chain, the signed slot and receipt tokens (tamper/expiry/wrong-kind refused one by one) and a
+whole-database byte scan proving no booking token lands on disk.
 
-目录底座三组是 `marketplace.manifest`（有 `cryptography` 34、无则 30）、`marketplace.store`
-（52 对 50）与 `marketplace.metering`（38，两种解释器相同）：第一组钉住 v1 封闭词表、规范
-SHA-256 与可选 Ed25519 验签，第二组钉住注册/替换/软删除的幂等语义、五态审核机的转移表与
-驳回原因必填（含 v2→v3 就地升级的 11 条断言：`active` 读成 `published`、用量计数与 manifest
-哈希原样保留、退役状态被 CHECK 拒绝），第三组钉住"计量账本只有
-五列"——19 个身份形状的字段名在写入前按名拒绝（自检逐一点名其中 5 个），
-`PRAGMA table_info` 的列清单与逐字节扫描共同证明
-调用者身份、队列地址和请求正文都没有落库（扫描带一个必须命中的可见对照）。
+The three catalog groups are `marketplace.manifest` (34 with `cryptography`, 30 without),
+`marketplace.store` (52-versus-50) and `marketplace.metering` (38, identical on both
+interpreters): the first pins the v1 closed vocabulary, the canonical SHA-256 and optional
+Ed25519 verification; the second pins the idempotent register/replace/soft-delete semantics,
+the five-state review machine's transition table and the mandatory reject reason (including 11
+assertions on the in-place v2→v3 upgrade: `active` reads as `published`, usage counters and
+manifest hashes survive, retired statuses are refused by the CHECK);
+the third pins "the ledger has exactly five columns" — 19 identity-shaped field names are
+refused by name before any write (the suite names five of them), and `PRAGMA table_info` plus
+a byte-wise scan together prove caller identity, queue address and request body never land on
+disk (the scan carries a visible control that must be found).
 
-本批三组是 `connectors.payment_adapter`（35）、`connectors.commerce_adapter`（31）与
-`connectors.docs_adapter`（32），两种解释器下相同：第一组钉住两种签名头、
-5 分钟重放窗、`event_id` 主键幂等与按会话发放的 CP 幂等、金额/币种不符拒绝、退款回收按余额
-封顶，以及「数据库里没有卡号列」的整库字节扫描（带必中对照）；第二组钉住 `pending_payment`
-订单只能被绑定本单的 `pxaa1.` 回执确认、单向状态机拒绝乱序、Shopify/WooCommerce 两种
-base64 签名与投递 id 去重，以及订单正文里的姓名/地址/电话不进入解析路径也不落库；第三组
-钉住 PII 键名整键丢弃与形状擦除（邮箱/电话/卡号/证件号）、精确域名白名单在配置加载与每次
-请求两处生效、出站签名逐字节可验、拉取菜单的形状上限与条目 URL 复检，以及同步日志只有计数
-没有正文。
+This batch's three groups are `connectors.payment_adapter` (35), `connectors.commerce_adapter`
+(31) and `connectors.docs_adapter` (32), identical on both interpreters: the first pins both
+signature headers, the five-minute replay window, the `event_id` primary-key and per-session
+credit idempotency, amount/currency mismatch refusal, refund claw-back clamped at the balance,
+and a whole-database byte scan proving there is no card column (with a control that must be
+found); the second pins that a `pending_payment` order can only be confirmed by a `pxaa1.`
+receipt bound to that order, the one-way machine refusing out-of-order moves, both base64
+signatures and delivery-id dedupe, and that names/addresses/phone numbers in an order body
+never enter the parse path and never land in a column; the third pins PII key dropping and
+shape scrubbing (e-mail, phone, card, id number), the exact allowlist enforced both at config
+load and on every request, byte-verifiable outbound signatures, the menu shape limits and
+entry-URL re-check, and a sync log with counts but no body.
 
-`--self-test` 仍是唯一的真值门。`gateway/tests/` 的适配器参数化
-`SELF_TEST_MODULES` 并调用同一个 `self_test()`，对 `crypto_self_test`、
-`opaque_invite_self_test`、`http_self_test` 用 `importorskip` 保持与运行器相同的
-SKIPPED 语义，再调一次 `assert_routes_are_gated()`；它没有复制任何一条断言。
-另外十一个专用文件不经过 `self_test()`，从 API 语义层重证那四个场景：
-`test_data_lifecycle.py`（9 条）把每个 `*.db*` 文件按字节扫一遍、并用一条会落库的
-ephemeral 状态做对照证明扫描非空转，还证明失败投递仍擦除并记 `reject`、擦除幂等且审计列固定；
-`test_compute.py`（13 条）逐一拒绝未注册/未心跳/未声明能力/未批准/超并发，断言一次成功分配
-只写一行，且拒绝不把请求正文复制进 `compute_audit`；
-`test_presets.py`（13 条）从 API 层重证两个预设：菜单点与文本命令的追踪参数清理、三种卡片
-（`standard`/`receipt`/`security`）、带对照哨兵的整库字节扫描、回调行在落库前已被抹掉、
-三条广播在真实密钥下的解密与篡改/AAD 拒绝，以及订阅前后数据库哈希不变——外层 fake 的
-`__getattr__` 只放行投递与频道材料两个入口，多碰一个方法就红。
-`test_marketplace.py`（7 条）重证目录与匿名计量：注册→筛选→详情→软删除往返、同样的
-manifest 重复注册不新增行、配额 2 次后第 3 次被拒而强制记录仍可写、`by_status` 精确计数、
-四个身份形状字段（`contact_id`/`queue_address`/`pairwise_uid`/`prompt`）逐一被具名拒绝
-外加未知字段，最后用 `PRAGMA` 列清单（恰好五列）与带可见
-对照的整库字节扫描证明调用者哨兵串不在任何 `*.db*` 文件里；
-`test_booking.py`（6 条）从 API 层走完预约闭环：菜单→槽位卡片→按钮→签名回执卡→凭证卡，
-令牌篡改/过期/错类型分别返回具名错误码，零留存点击不写卡片与发件箱，Webhook 适配器发给
-假商户的请求带 HMAC 签名且请求体不含联系人、队列或 UID，未签名的商户答复被拒。
-上一批新增三个专用文件：`test_scoped_acl.py`（7 条）用真实 HTTP 证明只读令牌写 403 且不落行、
-A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后的下一个请求即 401、
-插件白名单精确到 id（未挂载前缀是 `unknown_plugin`）、过期令牌被拒，以及审计表恰好 8 列
-加带可见对照的整库字节扫描（请求体里的哨兵串不在任何文件里）；`test_catalog_lifecycle.py`
-（6 条）证明旧行为不变（无状态上架仍直接 published）、draft→pending_review→approved→published
-是唯一的公开路径、驳回必须带原因且可重提、暂停后公开浏览与详情都不再返回、乱序转移是
-`transition_invalid`、待审期间替换 manifest 是 `status_locked`、公开浏览只列 published；
-`test_action_approval.py`（8 条）证明空/伪造/篡改/串卡回执执行次数始终为零、真回执恰好放行
-一次且重放是 `receipt_not_pending`、拒绝/取消/过期都不执行、重启后旧回执失败关闭，
-以及只有 HMAC 密钥一行落库、待确认正文只存内存（同样带必中对照的逐字节扫描）。
-本批新增三个专用文件：`test_payment_adapter.py`（6 条）走真实 HTTP 验两种签名头、伪造/过期/
-缺失签名的三种具名拒绝、重放与按会话幂等只入账一次、root+HMAC 双凭据退款与按余额回补；
-`test_commerce_adapter.py`（4 条）走完下单→回执确认→支付对账→履约→退款，并证明伪造回执与
-重放 webhook 都不改状态；`test_docs_adapter.py`（6 条）证明 PII 在出站前被剥离且不落库、
-白名单外的 URL 在推送时被再次拒绝、拉取菜单超形状被拒，以及同步日志不含正文/URL。
+`--self-test` stays the only truth gate. The `gateway/tests/` adapter parametrises
+`SELF_TEST_MODULES` and calls the same `self_test()`, uses `importorskip` for
+`crypto_self_test`, `opaque_invite_self_test` and `http_self_test` to keep the runner's
+SKIPPED semantics, then calls `assert_routes_are_gated()` once; it does not copy a single
+assertion. Eleven dedicated files bypass `self_test()` and re-prove the four scenarios at the
+API level: `test_data_lifecycle.py` (9 cases) scans every `*.db*` file byte-wise with an
+ephemeral control that does reach disk, proves a failed delivery still wipes and audits
+`reject`, and proves erasure is idempotent with a fixed audit column set;
+`test_compute.py` (13 cases) refuses unregistered / never-beaten / undeclared-capability /
+unapproved / over-capacity requests one by one, asserts a successful allocation writes exactly
+one row, and asserts a denial never copies the request body into `compute_audit`;
+`test_presets.py` (13 cases) re-proves both presets at the API level: tracking-parameter
+stripping from a menu tap and from a typed command, all three card styles
+(`standard`/`receipt`/`security`), a whole-database byte scan with a control sentinel, the
+`callbacks` row already redacted before it is written, the three broadcasts decrypted with
+real keys plus tamper/AAD refusal, and an unchanged database hash across a subscription — the
+outer fake's `__getattr__` admits only the delivery and channel-material entry points, so
+touching any other method turns it red.
+`test_marketplace.py` (7 cases) re-proves the catalog and anonymous metering: a
+register→filter→detail→soft-delete round trip, an identical manifest registered twice adding
+no row, quota 2 then refused on the 3rd while a forced record still writes, exact `by_status`
+counts, four identity-shaped fields (`contact_id`/`queue_address`/`pairwise_uid`/`prompt`)
+refused by name plus an unknown field, and finally a `PRAGMA` column census (exactly five
+columns) with a byte-wise scan carrying a visible control proving the caller sentinel is
+absent from every `*.db*` file;
+`test_booking.py` (6 cases) walks the booking loop at the API level: menu→slot card→button→
+signed receipt card→voucher card, tampered/expired/wrong-kind tokens each returning a named
+error code, a zero-retention tap writing no cards or outbox rows, and the Webhook adapter's
+request to a fake merchant HMAC-signed with no contact, queue or UID in the body, while an
+unsigned merchant answer is refused.
+The previous batch adds three more: `test_scoped_acl.py` (7 cases) proves over real HTTP that a
+read-only token gets 403 on a write and lands no row, that service A's token touching service B
+is always `foreign_service`/`operator_only`, that a revoked token's next request is 401, that
+the plugin allowlist is exact to the id (an unmounted prefix is `unknown_plugin`), that an
+expired token is refused, and that the audit table has exactly 8 columns plus a byte-wise scan
+with a visible control (the request-body sentinel is in no file); `test_catalog_lifecycle.py`
+(6 cases) proves the old behaviour is unchanged (stateless registration still lands
+`published`), that draft→pending_review→approved→published is the only public path, that a
+reject needs a reason and can be resubmitted, that a suspension hides browse and detail, that
+an out-of-order transition is `transition_invalid`, that a replace during review is
+`status_locked`, and that public browse lists published rows only;
+`test_action_approval.py` (8 cases) proves empty/forged/tampered/foreign receipts execute zero
+times, that a genuine receipt releases exactly once and a replay is `receipt_not_pending`,
+that deny/cancel/expiry execute nothing, that a restart fails closed, and that only the HMAC
+key row persists while pending payloads stay in memory (another byte-wise scan with a control
+that must be found).
+This batch adds three more: `test_payment_adapter.py` (6 cases) drives real HTTP through both
+signature headers, the three named refusals for forged/stale/missing signatures, replay and
+per-session idempotency granting exactly once, and the root+HMAC refund with a balance-clamped
+claw-back; `test_commerce_adapter.py` (4 cases) walks order→receipt confirm→settlement→
+fulfilment→refund and proves a forged receipt and a replayed webhook change no state;
+`test_docs_adapter.py` (6 cases) proves PII is stripped before egress and never stored, an
+off-list URL is refused again at push time, an oversized menu is refused, and the sync log
+carries no body or URL.
 
 ```bash
-# 同样从仓库根目录（跑过上一块就先 cd ..）
-python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
+# Still from the repository root (cd .. if the block above left you in gateway/)
+python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 组全绿、无 SKIPPED（本机实测 3460 条）
-../.venv/bin/python -m pytest                                # 125 passed：40 条适配器 + 85 条专用断言（生命周期 9、算力 13、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6）
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 groups green, no SKIPPED (3460 here)
+../.venv/bin/python -m pytest                                # 125 passed: 40 adapter + 85 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6)
 ```
 
-### 远端 CI（GitHub Actions）
+### Remote CI (GitHub Actions)
 
-`.github/workflows/ci.yml` 把上面这套门禁搬到云端，触发条件是 push / PR 到 `main` 以及手动
-`workflow_dispatch`；同一 ref 的新推送会取消旧运行。三个 job：
+`.github/workflows/ci.yml` moves the gates above into the cloud. It runs on push / PR to
+`main` and on `workflow_dispatch`; a newer push to the same ref cancels the older run. Three
+jobs:
 
-- `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `3460 checks passed across 40 groups` 且没有任何 `group(s) skipped`，pytest 要求 `125 passed`。
-- `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `3271 checks passed across 37 groups`
-  且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
-- **`CI Gate`**：固定名称的聚合 job，`needs: [self-test, wheel-less]` 且 `if: always()`，
-  解析 `toJSON(needs)` 要求每个必选 job 的结果恰好是 `success`，再下载每条腿上传的结果
-  artifact 复核计数——矩阵腿被跳过、artifact 缺失或计数漂移都会让它变红，而不是被跳过误绿。
+- `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
+  requires the self-test line `3460 checks passed across 40 groups` with no
+  `group(s) skipped`, and pytest `125 passed`.
+- `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
+  asserts that `fastapi` and `cryptography` both fail to import, then requires
+  `3271 checks passed across 37 groups` with exactly 3 named SKIPPED groups
+  (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
+- **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
+  `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly
+  `success`, then downloads each leg's result artifact and re-checks the counts. A skipped
+  matrix leg, a missing artifact or a drifted count turns it red instead of false-green.
 
-所有 job 固定 `runs-on: ubuntu-24.04`，不用 `ubuntu-latest`：2026-11-28 实测 `ubuntu-latest`
-解析到 Ubuntu 26.04，而 `actions/python-versions` 没有 26.04 的 CPython 3.9 x64 预编译包，
-3.9 腿会在 setup-python 阶段直接失败（第一次运行 `46149466859` 就是这样；3.11 与 wheel-less
-通过，`CI Gate` 正确变红）。`ubuntu-24.04` 的 manifest 同时提供 3.9.25 与 3.11.18，修复后的
-运行 `46149623216` 四个 job 全绿。
+Every job pins `runs-on: ubuntu-24.04` rather than `ubuntu-latest`: measured on 2026-11-28,
+`ubuntu-latest` resolved to Ubuntu 26.04, and `actions/python-versions` has no CPython 3.9 x64
+build for 26.04, so the 3.9 leg dies in setup-python (that is what the first run `46149466859`
+did; 3.11 and wheel-less passed and `CI Gate` correctly went red). The `ubuntu-24.04` manifest
+provides both 3.9.25 and 3.11.18; after the fix, run `46149623216` has all four jobs green.
 
-这三个计数是**门禁**，不是描述：套件新增或删除断言时，必须在同一个提交里更新 ci.yml 的
-期望字符串；不要为了把红跑改绿而放宽它们。CI 不替代本机测量，它只是把同一组数字放到干净
-机器上再验一遍。
+Those three counts are **gates**, not descriptions: when the suite gains or loses assertions,
+update the expected strings in ci.yml in the same commit — never loosen them to turn a red run
+green. CI does not replace the local measurement; it re-runs the same numbers on a clean
+machine.
 
-## 跨实现密码学校验
+## Cross-implementation crypto check
 
-`crypto_self_test()` 是同语言往返，它能证明本模块自洽，证不了手机读得懂这些字节。
-另一半在 `official_tools/swift_crypto_oracle.swift`：它用 CryptoKit——客户端
-`ChannelKeyRotationManager.swift` 用的同一套系统框架——按对端的 fixture 收信并回信。
-不需要 SPM、不需要联网：
+`crypto_self_test()` is a same-language round trip: it proves the module is self-consistent,
+not that a phone can read these bytes. The other half is
+`official_tools/swift_crypto_oracle.swift`, which uses CryptoKit — the same system framework
+the client's `ChannelKeyRotationManager.swift` uses — to open and seal the counterpart
+fixtures. No SPM, no network:
 
 ```bash
 swiftc -O -o /tmp/oracle official_tools/swift_crypto_oracle.swift
 /tmp/oracle selfcheck
 cd gateway && python3 -m app.crypto_service emit /tmp/py.json && cd ..
-/tmp/oracle verify /tmp/py.json                        # Python 封装，CryptoKit 打开
+/tmp/oracle verify /tmp/py.json                        # Python seals, CryptoKit opens
 /tmp/oracle seal --out /tmp/sw.json
-(cd gateway && python3 -m app.crypto_service open /tmp/sw.json)   # 反方向
-/tmp/oracle verify /tmp/py.json --tamper aad                      # 三种伪造都必须被拒
+(cd gateway && python3 -m app.crypto_service open /tmp/sw.json)   # and the other direction
+/tmp/oracle verify /tmp/py.json --tamper aad                      # all three forgeries must be refused
 ```
 
-`--tamper aad` 是唯一签名有效的那条伪造，只有它会检验 AAD 是否真的在干活。fixture 里的
-密钥每次现生成，信封私钥不落盘。
+`--tamper aad` is the only forgery whose signature is still valid, so it is the only one that
+tests whether the AAD is actually doing work. Fixture keys are generated per run; no envelope
+private key touches disk.
 
-opaque invite 也有一条同样的对端校验。`official_tools/swift_opaque_invite_oracle.swift` 读取
-`gateway/app/opaque_invite_vectors.json` 公布的 HKDF 参数与两条向量（服务号、频道），用 CryptoKit
-重算密钥与 ChaCha20-Poly1305 密文并逐字节比对，再验证解码、无明文残留和翻转 tag 被拒；Python 侧
-`opaque_invite_self_test` 的 50 条断言与它共用同一份 JSON。向量文件放在 `gateway/app/` 里，
-因为 Dockerfile 只复制这个目录：
+Opaque invite links have the same kind of counterpart check.
+`official_tools/swift_opaque_invite_oracle.swift` reads the HKDF parameters and the two published
+vectors (service account, channel) from `gateway/app/opaque_invite_vectors.json`, recomputes the
+key and the ChaCha20-Poly1305 ciphertext with CryptoKit, compares them byte for byte, then checks
+decoding, absence of plaintext and rejection of a flipped tag; the 50 assertions in Python's
+`opaque_invite_self_test` share that same JSON. The vector file lives under `gateway/app/` because
+the Dockerfile copies only that directory:
 
 ```bash
 swiftc -O -o /tmp/opaque_invite_oracle official_tools/swift_opaque_invite_oracle.swift
@@ -906,54 +1138,70 @@ swiftc -O -o /tmp/opaque_invite_oracle official_tools/swift_opaque_invite_oracle
 # PASS opaque invite v1: 2 vectors, 2 URI kinds, CryptoKit agrees
 ```
 
-## 算力码
+## Compute vouchers (POPX-CP)
 
 ```bash
 cd gateway && python3 ../official_tools/gen_voucher.py --help
 ```
 
-默认 `POPOPX_BILLING_REQUIRE_VOUCHER=0`：账户一建行就是 `ONLINE`，四个默认开启的插件开箱可用
-（`web3_bridge` 与三个连接器默认关闭，见上文），不需要向任何一方兑换激活码；计量照记、流水照平、控制台照看，所以配额数据是真的。
-把它设成 `1` 才回到准入模式：账户起始 `DRAFT`，未兑换的计量动作一律 409 `account_draft`，
-此时 `POPOPX_OFFICIAL_ED25519_PUBLIC_KEY` 变成启动必需项。私钥只在铸造机上，
-网关只用公钥离线验签，因此它无法造码。余额耗尽时插件会被熔断（`GateDecision`），
-这条判定与控制台里读到的结果是同一份代码。
+Lifecycle is `DRAFT → ONLINE → SUSPENDED`, and the default is `ONLINE`:
+`POPOPX_BILLING_REQUIRE_VOUCHER=0` creates the account already usable, meters every action and
+records every ledger row without anybody redeeming a code. Set it to `1` for admission mode —
+the account then starts `DRAFT`, metered calls answer 409 `account_draft` until a signed voucher
+is redeemed, and `POPOPX_OFFICIAL_ED25519_PUBLIC_KEY` becomes a boot requirement.
+The Ed25519 private key only ever lives on the
+minting box; the gateway verifies offline with the public key, which is why it cannot create
+codes. When a balance runs out, plugins are fused (`GateDecision`), and that decision is the
+same code path the console reads back.
 
-## 边界
+## Boundaries
 
-- 静默拦截前缀 `::CB::`、`::popopx_sys::`、`::REF::`、`::SSO_SCAN::` 与 ECO 信封
-  `::POPOPX_ECO::<compact JSON>` 的拼写以客户端源码为准，改动这些字节等于改协议。
-- `POST /api/v1/verifyH5Auth` 是 HMAC-SHA256、±300 秒时间窗。
-- 已经真跑过的：`uvicorn` 起进程、真实 `websockets` 握手与断线重连、离线铸码 → HTTP 兑换 →
-  `DRAFT→ONLINE`、余额耗尽时的 402 熔断、节点缺席时 `node_unreachable` 503、扫码登录的免 token
-  轮询与写操作仍需 token。节点这一侧不是替身：命令是对本机起的一个真实 `popopx-chat` 节点
-  （7.1.2.0）发的，`/users`、`/_create user`、`/_contacts`、`/_profile`、`/_accept`、`/_send`、
-  `/_address` 全部被它接受并执行，`/healthz` 报 `node_connected: true`。其中 `/_address` 一路走到
-  SMP broker 才失败，`detail` 里带的是节点原话 `errorAgent / BROKER / NETWORK / timeoutError`——
-  这台沙箱机没有 SMP 出网，语法与接线不是嫌疑。
-- launchd 这一侧**做不到**的（`install_macos.sh` 不假装它们存在，plist 里一个相关键都没有）：
-  `KillSignal=SIGINT` 没有对等键，launchd 停机只发 SIGTERM——好在 uvicorn 的 `HANDLED_SIGNALS`
-  同时含 SIGINT 与 SIGTERM（`.venv/.../uvicorn/server.py:32-35`），优雅排空仍在，真要 SIGINT 得自己
-  `sudo launchctl kill SIGINT system/com.popopx.gateway`；`ProtectSystem=strict`、`ReadWritePaths=`、
-  `ProtectHome`、`PrivateTmp`、`NoNewPrivileges`、`RestrictSUIDSGID` 全无对等物，可用的替代只有
-  专用账号 + `src` 保持 `root:wheel 0755`（服务账号写不动自己的代码）+ `Umask 077` + 把 `TMPDIR`
-  指进状态树里那个 0700 目录；`MemoryMax=768M` 没有对等物，`SoftResourceLimits.ResidentSetSize` 这个
-  键虽然存在但 Darwin 不执行 RLIMIT_RSS，而 `NumberOfFiles` **不要设**——`launchd.plist(5)` 明写它写的是
-  全局 `kern.maxfiles`；`StartLimitBurst`/`StartLimitIntervalSec` 没有对等物，launchd 永不放弃重试，
-  `ThrottleInterval` 只是"两次尝试之间的最短间隔"这块地板，不是 systemd 的 `RestartSec` 那种延迟，
-  这就是配置门必须排在 `bootstrap` 之前的全部理由；`KeepAlive.NetworkState` 也别用，man 明写
-  "no longer implemented"。日志没有 journal 对等物，只有 `StandardOutPath`/`StandardErrorPath` 两个
-  文件，而且**这套件不做轮转**：newsyslog 要移动 launchd 已经握着的 fd，安全做法是 `mv` 之后立刻
-  `sudo launchctl kickstart -k system/com.popopx.gateway` 让服务重新开文件，安装器的 NEXT STEPS 里
-  写的就是这条，不是一个假装能自动滚动的配置。
-- 零留存的边界是「不写数据库」而不是「防内存转储」：投递后缓冲区被原地覆写，但 Python 可能早已
-  复制过字节，swap、核心转储与有权限读进程内存的对手不在防护内。`TempArea` 的删除也只在调用方
-  把同一个 area 传给擦除/清扫时才会发生——库里残留的历史路径自己不会删任何东西。
-- 算力注册没有 HTTP 端点，注册目前是运维侧调用 `registry.register_node`；`POST
-  /api/v1/compute/allocate` 记录的是控制面分配决定，不负责把任务投递到节点。真实 Personal Node /
-  Dedicated Worker、GPU 与公网心跳的行为**未验证**，本机只验证了注册表/授权器的单元语义与 HTTP
-  语义。审计行可被有库读写权限的人删除或改写，它不是 WORM 存储。
-- 还没做的：拿真实 iOS 客户端跑端到端收发（要一个能连上的 broker），以及
-  `userContactLinkCreated` 成功帧的形状——手上只有失败帧，所以 `show_contact_address()` 只按
-  `userContactLinkNotFound` 这一条判"还没有地址"，其他拒绝照原样抛出。上面所有绿色都是本机可复现
-  的断言，不包含对运营服务器的任何假设。
+- The spelling of the silent intercept prefixes `::CB::`, `::popopx_sys::`, `::REF::`,
+  `::SSO_SCAN::` and of the ECO envelope `::POPOPX_ECO::<compact JSON>` is dictated by the
+  client source. Changing those bytes changes the protocol.
+- `POST /api/v1/verifyH5Auth` is HMAC-SHA256 with a ±300 second window.
+- Actually executed here: `uvicorn` starting the process, a real `websockets` handshake and
+  reconnect, offline mint → HTTP redeem → `DRAFT→ONLINE`, the 402 fuse when the balance is
+  gone, `node_unreachable` 503 when the node is absent, and the token-free SSO polling while
+  writes still require the token. The node side was not a stub: commands went to a real
+  `popopx-chat` node (7.1.2.0) started on this machine, which accepted and executed `/users`,
+  `/_create user`, `/_contacts`, `/_profile`, `/_accept`, `/_send` and `/_address`, and
+  `/healthz` reported `node_connected: true`. `/_address` got as far as the SMP broker before
+  failing, and `detail` carried the node's own words, `errorAgent / BROKER / NETWORK /
+  timeoutError` — this sandbox has no SMP egress, so grammar and wiring are not the suspects.
+- What the launchd side **cannot** do (`install_macos.sh` does not pretend otherwise, and its
+  plists carry no key for any of it): there is no peer for `KillSignal=SIGINT` — launchd sends
+  SIGTERM on stop. Uvicorn's `HANDLED_SIGNALS` covers SIGINT and SIGTERM alike
+  (`.venv/.../uvicorn/server.py:32-35`), so the graceful drain still happens; if you really want
+  SIGINT, `sudo launchctl kill SIGINT system/com.popopx.gateway`. There is no peer for
+  `ProtectSystem=strict`, `ReadWritePaths=`, `ProtectHome`, `PrivateTmp`, `NoNewPrivileges` or
+  `RestrictSUIDSGID`; the only substitutes are the dedicated account, `src` staying
+  `root:wheel 0755` (so the service account cannot edit its own code), `Umask 077`, and `TMPDIR`
+  pointed at a 0700 directory inside the state tree. There is no peer for `MemoryMax=768M`:
+  `SoftResourceLimits.ResidentSetSize` exists as a key but Darwin does not enforce RLIMIT_RSS,
+  and `NumberOfFiles` must **not** be set — `launchd.plist(5)` says it writes the global
+  `kern.maxfiles`. There is no peer for `StartLimitBurst`/`StartLimitIntervalSec`: launchd never
+  gives up retrying, and `ThrottleInterval` is only the floor on the gap between attempts, not a
+  `RestartSec` delay — which is the entire reason the config gate runs before `bootstrap`. Do not
+  use `KeepAlive.NetworkState` either; the man page states it is "no longer implemented". There is
+  no journal, only the two `StandardOutPath`/`StandardErrorPath` files, and **this suite does not
+  rotate them**: newsyslog would have to move a file descriptor launchd already holds, so the
+  safe procedure is `mv` followed immediately by
+  `sudo launchctl kickstart -k system/com.popopx.gateway` to make the service reopen its files —
+  that is what the installer's NEXT STEPS prints, not a config that pretends to roll on its own.
+- The zero-retention boundary is "no database write", not "no memory dump": the buffer is
+  overwritten after delivery, but Python may already have copied the bytes, and swap, core dumps
+  and an opponent allowed to read process memory are outside the guarantee. `TempArea` deletes
+  only when the caller passes the same area to an erase or sweep — a path left in the database
+  never deletes anything by itself.
+- Compute registration has no HTTP endpoint; it is the operator-side `registry.register_node`
+  call. `POST /api/v1/compute/allocate` records the control-plane decision and does not dispatch
+  a task to the node. Live Personal Node / Dedicated Worker, GPU and public-network heartbeat
+  behaviour is **unverified**; this machine only exercised the registry/authorizer unit
+  semantics and the HTTP semantics. Audit rows can be deleted or rewritten by anyone with read
+  and write access to the database — they are not WORM storage.
+- Not done here: an end-to-end send/receive with a real iOS client (needs a reachable broker),
+  and the shape of the successful `userContactLinkCreated` frame — only failure frames were
+  available, so `show_contact_address()` treats exactly one case, `userContactLinkNotFound`, as
+  "no address yet" and re-raises every other refusal verbatim. Everything green above is
+  reproducible on this machine and assumes nothing about an operations server.

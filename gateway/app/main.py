@@ -5858,7 +5858,7 @@ ORACLE_CENSUS_FILES: Tuple[str, ...] = (
     "official_tools/gen_voucher.py",
     "gateway/presets/official_channel/__init__.py",
     "README.md",
-    "README.en.md",
+    "README.cn.md",
     "start_macos.sh",
     "install_ubuntu22.sh",
     "install_macos.sh",
