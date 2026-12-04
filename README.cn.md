@@ -112,7 +112,7 @@ sudo ./install_macos.sh --uninstall     # 服务、账号、代码、配置都�
 或 body 里的 `SHA2-256(<name>)= <hex>` 行，两者一致），0755 装到 `/usr/local/bin/popopx-chat`，写 `.provenance`
 记录 release tag/asset/digest/size/source。然后生成安全包装脚本 `/usr/local/bin/popopx-node`（0750 root:wheel，
 `#!/bin/sh` + `set -eu` + `umask 077`，从 `${CONF_DIR}/node.conf` 读配置，条件式传 `--server`/`--xftp-server`/
-`--user-display-name`——仅当对应环境变量非空时才传，否则继承二进制内置的 `smp1..8.popopx.im` 双栈集群预设）。
+`--user-display-name`——仅当对应环境变量非空时才传，否则继承二进制内置的 `smp1..8.popopx.chat` 双栈集群预设）。
 `node.conf` 里 `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` 默认留空，注释里记录官方集群地址作为可选覆写钩子。
 启动顺序改成节点先于网关：`install_node_unit` → `wait_for_node_ready`（40 秒上限，超时只 warn 不 die）→
 `install_plist gateway` → `bootstrap_job gateway`，这样网关的第一次 `/healthz` 探测能看到活节点。
@@ -184,7 +184,7 @@ Crashed=true}`、`RestartSec=3`→`ThrottleInterval=3`（那是最短间隔的�
 到上限那一路），真机 launchd 的这个窗口不能按需重现，所以"真装时不再报 5"要等你下一次重装才算验过。节点单元同样只到"生成并 lint"——本仓在 Mac 上起过的是 `start_macos.sh` 那个开发节点，
 以 `_popopx-node` 身份、自己的数据库前缀跑起来的节点还没起过。`--with-node` 的真实下载路径（从 GitHub
 Releases 拉二进制、SHA2-256 校验、写 `.provenance`）和本机沙箱没有 SMP 出站访问，所以"下载的二进制真能
-起、起完真连上 `smp1..8.popopx.im` 集群"这条也还没验过——`--check`/`--dry-run` 的 egress 探测是非致命的，
+起、起完真连上 `smp1..8.popopx.chat` 集群"这条也还没验过——`--check`/`--dry-run` 的 egress 探测是非致命的，
 离线仍 exit 0。
 
 ## 快速开始 — Ubuntu 22.04（生产）
@@ -202,7 +202,7 @@ Releases 动态下载对应的 `popopx-chat-ubuntu-22_04-{x86_64,aarch64}` 二�
 fallback 到 `shasum -a 256` 或 `openssl`），0755 装到 `/usr/local/bin/popopx-chat`，写 `.provenance`。然后生成安全
 包装脚本 `/usr/local/bin/popopx-node`（0755 root:root，`#!/bin/sh` + `set -eu` + `umask 077`，从
 `/etc/default/popopx-node` 读配置，条件式传 `--server`/`--xftp-server`/`--user-display-name`）。
-`/etc/default/popopx-node` 里 `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` 默认留空，注释里记录官方 `smp1..8.popopx.im`
+`/etc/default/popopx-node` 里 `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` 默认留空，注释里记录官方 `smp1..8.popopx.chat`
 双栈集群地址作为可选覆写钩子。systemd unit 的 `ExecStart` 改成 `/usr/local/bin/popopx-node`（包装脚本），不再内联
 `$NODE_PORT`/`$NODE_DB_PREFIX`。启动顺序改成节点先于网关：`systemctl restart popopx-node` → `wait_for_node_ready`
 （40 秒上限，超时只 warn）→ `systemctl restart popopx-gateway`。
@@ -579,7 +579,7 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 
 对外分享的字段是 `contact_link`（服务号）与 `invite_link`（频道），形如
 `https://popopx.chat/i/v1/<Base64URL>`：原始连接 URI 被封进 ChaCha20-Poly1305 信封，链接与 `qr_svg`
-都不含 `smpN.popopx.im` 中继域名。`contact_address` / `public_uri` 原样保留，只有控制台的
+都不含 `smpN.popopx.chat` 中继域名。`contact_address` / `public_uri` 原样保留，只有控制台的
 「高级诊断：查看原始协议地址」才展示。格式密钥是**公开常量**（HKDF-SHA256 从公布的 IKM 派生），
 所以这层保护的是链接预览、截图和随手转发，不是对读到源码者的机密性。`POST /api/v1/invite-links`
 只封装网关自己持有的 URI——它忽略 body 里的 `uri`，否则就成了一个用 `popopx.chat` 域名替别人签字的
@@ -662,7 +662,7 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 （`gateway/app/main.py:3760`、`:3946`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
 路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
 控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
-一起发（`gateway/app/static/index.html:691`–`:693`），一个令牌不用按路由切换。六类例外：
+一起发（`gateway/app/static/index.html:18618`–`:18620`），一个令牌不用按路由切换。六类例外：
 `/`、`/healthz`、`/h5/{article_id}` 公开；
 `POST /api/v1/verifyH5Auth` 靠手机侧的 HMAC 签名证明调用者；`POST /api/v1/workflows/trigger`
 只认 `X-PPX-Workflow-Token`（带过期、可撤销、按 scope 拒绝），管理令牌对它是无意义的；插件路径以 `/webhook`、`/verify`、

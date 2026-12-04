@@ -1,0 +1,26 @@
+{
+  "name": "popopx-console",
+  "private": true,
+  "version": "1.0.0",
+  "description": "POPOPX service console — React + Glisse (Liquid Glass) UI, built into gateway/app/static/index.html",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "check:tables": "node scripts/check-tables.mjs"
+  },
+  "dependencies": {
+    "glisse": "1.0.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1"
+  }
+}

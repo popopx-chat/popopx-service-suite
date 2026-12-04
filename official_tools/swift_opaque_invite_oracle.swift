@@ -131,7 +131,7 @@ func run(path: String) throws -> Int {
             throw fail("\(name): link differs")
         }
         guard expectedLink.lowercased().contains("smp") == false,
-              expectedLink.lowercased().contains(".popopx.im") == false else {
+              expectedLink.lowercased().contains(".example.invalid") == false else {
             throw fail("\(name): link leaks a relay label")
         }
         guard !expectedLink.contains(expectedPlaintext) else {

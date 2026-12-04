@@ -412,7 +412,7 @@ download_node_bin() { # stdout: installed binary path; only on the real --with-n
 }
 
 wait_for_node_ready() { # $1 = ceiling in seconds (default 40); 0 = port is listening
-  # Bounded, never fatal: a production node dials the popopx.im cluster over the internet,
+  # Bounded, never fatal: a production node dials the popopx.chat cluster over the internet,
   # and on a host that cannot reach it the port never opens. The gateway is documented to
   # start degraded without a node, so a timeout here is a warning the caller prints, not an
   # abort — an unbounded wait would hang a reinstall the same way an unbounded bootout would.
@@ -717,7 +717,7 @@ NODE_DB_PREFIX=${NODE_DB_PREFIX}
 NODE_PORT=${NODE_PORT}
 # SMP / XFTP cluster override — OPTIONAL; empty inherits the binary's own preset, and empty
 # is the intended default. The popopx-chat binary POPOPX ships already presets its dual-stack
-# production cluster smp1..8.popopx.im (public host + .onion), so leaving these blank reaches
+# production cluster smp1..8.popopx.chat (public host + .onion), so leaving these blank reaches
 # that cluster. Fill them ONLY to point the node somewhere else, and then copy the FULL
 # "smp://<key>@<host>,<onion>.onion" address: a bare hostname loses the server key and the
 # .onion, so it is not dual-stack and will not verify against a preset cluster. Space-separated;

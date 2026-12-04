@@ -1,0 +1,253 @@
+<!--
+  Copyright (c) 2026 POPOPX (popopx.chat)
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+<!doctype html>
+<html lang="zh-Hans" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>POPOPX 服务号管理后台</title>
+</head>
+<body>
+<canvas id="aurora" data-glisse-backdrop aria-hidden="true"></canvas>
+<div id="root"></div>
+<noscript><p style="font:16px system-ui;padding:2rem">管理后台需要启用 JavaScript。</p></noscript>
+<script>
+"use strict";
+/* ======================================================================== *
+ * 协议词汇表与路由表 —— 与 app/crypto_service.py、app/main.py 同源。
+ * 本文件是 Python 自检读取的「控制台源码」：var API / var LINKS 的每一行都
+ * 会被 main.py::console_drift_checks 拿来与服务端注册路由逐条比对，改动必须
+ * 与网关同步。React 前端从 window.POPOPX_TABLES 读取这三张表。
+ * ======================================================================== */
+
+var LIMITS = {
+  frame_chars: 8192, card_id: 64, card_title: 120, card_body: 2000,
+  field_label: 80, field_value: 240, payload: 512, url: 2048,
+  max_fields: 8, max_actions: 4, max_menu_items: 3, max_menu_subitems: 5,
+  max_menu_title_chars: 80, progress_min: 0, progress_max: 100,
+  credits_min: 1, credits_max: 100000, secret_hex_chars: 64,
+  pairwise_uid: 128, service_id: 128, max_epoch: 1000000
+};
+
+var API = {
+  /* —— 探针 —— */
+  healthz:      ["GET", "/healthz"],
+
+  /* —— 总览与节点 —— */
+  status:       ["GET", "/api/v1/status"],
+  nodeAddress:  ["POST", "/api/v1/node/address"],
+  nodeAccept:   ["POST", "/api/v1/node/accept"],
+  nodeContacts: ["GET", "/api/v1/node/contacts"],
+  nodeProfile:  ["PUT", "/api/v1/node/profile"],
+  sendText:     ["POST", "/api/v1/send/text"],
+
+  /* —— 联系人 —— */
+  contacts:     ["GET", "/api/v1/contacts"],
+  contactsSync: ["POST", "/api/v1/contacts/sync"],
+  handshake:    ["POST", "/api/v1/contacts/{contact_id}/handshake"],
+  revokeSession:["DELETE", "/api/v1/contacts/{contact_id}/session"],
+
+  /* —— 菜单 —— */
+  menuGet:      ["GET", "/api/v1/menu"],
+  menuSet:      ["POST", "/api/v1/menu"],
+  menuPush:     ["POST", "/api/v1/menu/push"],
+
+  /* —— 卡片 —— */
+  cards:        ["GET", "/api/v1/cards"],
+  cardSend:     ["POST", "/api/v1/cards"],
+  cardGet:      ["GET", "/api/v1/cards/{card_id}"],
+  cardUpdate:   ["POST", "/api/v1/cards/{card_id}/update"],
+  cardSettle:   ["POST", "/api/v1/cards/{card_id}/settle"],
+
+  /* —— 频道 —— */
+  channels:     ["GET", "/api/v1/channels"],
+  inviteLink:   ["POST", "/api/v1/invite-links"],
+  inviteAudit:  ["GET", "/api/v1/invite-links/audit"],
+  channelCreate:["POST", "/api/v1/channels"],
+  channelGet:   ["GET", "/api/v1/channels/{channel_id}"],
+  channelUri:   ["PUT", "/api/v1/channels/{channel_id}/uri"],
+  channelRotate:["POST", "/api/v1/channels/{channel_id}/rotate"],
+  members:      ["GET", "/api/v1/channels/{channel_id}/members"],
+  memberGrant:  ["POST", "/api/v1/channels/{channel_id}/members"],
+  memberRevoke: ["DELETE", "/api/v1/channels/{channel_id}/members/{contact_id}"],
+
+  /* —— 图文 —— */
+  articles:     ["GET", "/api/v1/articles"],
+  articlePut:   ["PUT", "/api/v1/articles/{article_id}"],
+  articleGet:   ["GET", "/api/v1/articles/{article_id}"],
+  articleSend:  ["POST", "/api/v1/articles/{article_id}/send"],
+
+  /* —— 计费与激活码 —— */
+  account:      ["GET", "/api/v1/billing/account"],
+  ledger:       ["GET", "/api/v1/billing/ledger"],
+  billingOnline:["POST", "/api/v1/billing/online"],
+  billingSuspend:["POST", "/api/v1/billing/suspend"],
+  billingGrant: ["POST", "/api/v1/billing/grant"],
+  vouchers:     ["GET", "/api/v1/vouchers"],
+  voucherVerify:["POST", "/api/v1/vouchers/verify"],
+  voucherRedeem:["POST", "/api/v1/vouchers/redeem"],
+  h5Auth:       ["POST", "/api/v1/verifyH5Auth"],
+
+  /* —— 开放服务目录 —— */
+  catalogList:    ["GET", "/api/catalog/services"],
+  catalogGet:     ["GET", "/api/catalog/services/{service_id}"],
+  catalogRegister:["POST", "/api/catalog/services"],
+  catalogRemove:  ["DELETE", "/api/catalog/services/{service_id}"],
+  catalogUsage:   ["GET", "/api/catalog/services/{service_id}/usage"],
+  catalogRecord:  ["POST", "/api/catalog/services/{service_id}/usage"],
+  catalogAdminList:["GET", "/api/v1/admin/catalog/services"],
+  catalogSubmit:  ["POST", "/api/catalog/services/{service_id}/lifecycle"],
+  catalogReview:  ["POST", "/api/catalog/services/{service_id}/review"],
+
+  /* —— 商业连接器：支付 / 电商 / 文档 —— */
+  paymentCheckout:  ["POST", "/api/v1/connectors/payment/checkout"],
+  paymentSessions:  ["GET", "/api/v1/connectors/payment/sessions"],
+  paymentSession:   ["GET", "/api/v1/connectors/payment/sessions/{session_id}"],
+  paymentRefunds:   ["GET", "/api/v1/connectors/payment/refunds"],
+  paymentWebhook:   ["POST", "/api/v1/connectors/payment/webhook"],
+  paymentRefund:    ["POST", "/api/v1/admin/connectors/payment/refund"],
+  commerceSkuUpsert:["POST", "/api/v1/connectors/commerce/skus"],
+  commerceSkus:     ["GET", "/api/v1/connectors/commerce/skus"],
+  commerceOrderNew: ["POST", "/api/v1/connectors/commerce/orders"],
+  commerceOrders:   ["GET", "/api/v1/connectors/commerce/orders"],
+  commerceConfirm:  ["POST", "/api/v1/connectors/commerce/orders/{order_id}/confirm"],
+  commerceFulfill:  ["POST", "/api/v1/connectors/commerce/orders/{order_id}/fulfill"],
+  commerceRefund:   ["POST", "/api/v1/connectors/commerce/orders/{order_id}/refund"],
+  commerceWebhook:  ["POST", "/api/v1/connectors/commerce/webhook"],
+  docsReceivers:    ["GET", "/api/v1/connectors/docs/receivers"],
+  docsReceiverAdd:  ["POST", "/api/v1/connectors/docs/receivers"],
+  docsReceiverActive:["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/active"],
+  docsPush:         ["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/push"],
+  docsPull:         ["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/pull"],
+
+  /* —— 运维 —— */
+  plugins:      ["GET", "/api/v1/plugins"],
+  pluginStatus: ["GET", "/api/v1/plugins/{plugin_id}/status"],
+  callbacks:    ["GET", "/api/v1/callbacks"],
+  outbox:       ["GET", "/api/v1/outbox"],
+  outboxDrain:  ["POST", "/api/v1/outbox/drain"],
+  outboxDelete: ["DELETE", "/api/v1/outbox/{outbox_id}"],
+  outboxRetry:  ["POST", "/api/v1/outbox/{outbox_id}/retry"],
+  adminTokens:  ["GET", "/api/v1/admin/tokens"],
+  adminTokenMint:["POST", "/api/v1/admin/tokens"],
+  adminTokenAudit:["GET", "/api/v1/admin/tokens/audit"],
+  adminTokenRevoke:["DELETE", "/api/v1/admin/tokens/{token_id}"],
+  serviceTokens:["GET", "/api/v1/admin/service-tokens"],
+  serviceTokenMint:["POST", "/api/v1/admin/service-tokens"],
+  serviceTokenAudit:["GET", "/api/v1/admin/service-tokens/audit"],
+  serviceTokenRevoke:["DELETE", "/api/v1/admin/service-tokens/{token_id}"],
+  settings:     ["GET", "/api/v1/settings"],
+  settingPut:   ["PUT", "/api/v1/settings/{key}"],
+  diagnostics:  ["GET", "/api/v1/diagnostics"],
+
+  /* —— 插件：AI 客服 —— */
+  aiStatus:     ["GET", "/api/v1/plugins/ai/status"],
+  aiChat:       ["POST", "/api/v1/plugins/ai/chat"],
+  aiHistory:    ["GET", "/api/v1/plugins/ai/history"],
+  aiHistoryDel: ["DELETE", "/api/v1/plugins/ai/history"],
+  aiConfigure:  ["POST", "/api/v1/plugins/ai/configure"],
+  aiExport:     ["GET", "/api/v1/plugins/ai/transcript/{contact_id}/export"],
+
+  /* —— 插件：告警运营 —— */
+  alertsStatus: ["GET", "/api/v1/plugins/alerts/status"],
+  alertList:    ["GET", "/api/v1/plugins/alerts"],
+  alertGet:     ["GET", "/api/v1/plugins/alerts/{alert_id}"],
+  alertAck:     ["POST", "/api/v1/plugins/alerts/{alert_id}/ack"],
+  alertResolve: ["POST", "/api/v1/plugins/alerts/{alert_id}/resolve"],
+  alertTargets: ["GET", "/api/v1/plugins/alerts/targets"],
+  alertTargetsSet:["POST", "/api/v1/plugins/alerts/targets"],
+  alertTargetsDel:["DELETE", "/api/v1/plugins/alerts/targets"],
+  alertWebhook: ["POST", "/api/v1/plugins/alerts/webhook"],
+
+  /* —— 插件：免密登录 —— */
+  ssoStatus:    ["GET", "/api/v1/plugins/sso/status"],
+  ssoCreate:    ["POST", "/api/v1/plugins/sso/sessions"],
+  ssoGet:       ["GET", "/api/v1/plugins/sso/sessions/{session_id}"],
+  ssoCancel:    ["POST", "/api/v1/plugins/sso/sessions/{session_id}/cancel"],
+  ssoVerify:    ["POST", "/api/v1/plugins/sso/verify"],
+  ssoAudit:     ["GET", "/api/v1/plugins/sso/audit"],
+
+  /* —— 插件：投票 —— */
+  pollsStatus:  ["GET", "/api/v1/plugins/polls/status"],
+  pollsCreate:  ["POST", "/api/v1/plugins/polls"],
+  pollsList:    ["GET", "/api/v1/plugins/polls"],
+  pollGet:      ["GET", "/api/v1/plugins/polls/{poll_id}"],
+  pollResults:  ["GET", "/api/v1/plugins/polls/{poll_id}/results"],
+  pollClose:    ["POST", "/api/v1/plugins/polls/{poll_id}/close"],
+  pollReopen:   ["POST", "/api/v1/plugins/polls/{poll_id}/reopen"],
+  pollRefresh:  ["POST", "/api/v1/plugins/polls/{poll_id}/refresh"],
+
+  /* —— 插件：Web3 —— */
+  web3Status:   ["GET", "/api/v1/plugins/web3/status"],
+  web3Watchers: ["GET", "/api/v1/plugins/web3/watchers"],
+  web3WatcherAdd:["POST", "/api/v1/plugins/web3/watchers"],
+  web3WatcherPatch:["PATCH", "/api/v1/plugins/web3/watchers/{watch_id}"],
+  web3WatcherDel:["DELETE", "/api/v1/plugins/web3/watchers/{watch_id}"],
+  web3Whitelist:["GET", "/api/v1/plugins/web3/whitelist"],
+  web3WhitelistAdd:["POST", "/api/v1/plugins/web3/whitelist"],
+  web3WhitelistDel:["DELETE", "/api/v1/plugins/web3/whitelist"],
+  web3Events:   ["GET", "/api/v1/plugins/web3/events"],
+
+  /* —— 插件：开放工作流（Node-RED / Activepieces） —— */
+  workflowStatus: ["GET", "/api/v1/plugins/workflow/status"],
+  workflowSubs: ["GET", "/api/v1/plugins/workflow/subscriptions"],
+  workflowSubAdd: ["POST", "/api/v1/plugins/workflow/subscriptions"],
+  workflowSubPatch: ["PATCH", "/api/v1/plugins/workflow/subscriptions/{subscription_id}"],
+  workflowSubDel: ["DELETE", "/api/v1/plugins/workflow/subscriptions/{subscription_id}"],
+  workflowSubTest: ["POST", "/api/v1/plugins/workflow/subscriptions/{subscription_id}/test"],
+  workflowDeliveries: ["GET", "/api/v1/plugins/workflow/deliveries"],
+  workflowTokens: ["GET", "/api/v1/plugins/workflow/tokens"],
+  workflowTokenAdd: ["POST", "/api/v1/plugins/workflow/tokens"],
+  workflowTokenDel: ["DELETE", "/api/v1/plugins/workflow/tokens/{token_id}"],
+  workflowApprovals: ["GET", "/api/v1/plugins/workflow/approvals"],
+  workflowAudit: ["GET", "/api/v1/plugins/workflow/audit"],
+  workflowTrigger: ["POST", "/api/v1/workflows/trigger"],
+
+  /* —— 插件：CardDAV 通讯录 —— */
+  carddavStatus: ["GET", "/api/v1/plugins/carddav/status"],
+  carddavConfig: ["GET", "/api/v1/plugins/carddav/config"],
+  carddavConfigPut: ["PUT", "/api/v1/plugins/carddav/config"],
+  carddavProbe: ["POST", "/api/v1/plugins/carddav/probe"],
+  carddavQuery: ["POST", "/api/v1/plugins/carddav/query"],
+  carddavAudit: ["GET", "/api/v1/plugins/carddav/audit"],
+
+  /* —— 插件：CalDAV 日历 —— */
+  caldavStatus: ["GET", "/api/v1/plugins/caldav/status"],
+  caldavConfig: ["GET", "/api/v1/plugins/caldav/config"],
+  caldavConfigPut: ["PUT", "/api/v1/plugins/caldav/config"],
+  caldavProbe: ["POST", "/api/v1/plugins/caldav/probe"],
+  caldavFreebusy: ["POST", "/api/v1/plugins/caldav/freebusy"],
+  caldavAudit: ["GET", "/api/v1/plugins/caldav/audit"],
+
+  /* —— 插件：Slack / Discord 出站桥 —— */
+  slackDiscordStatus: ["GET", "/api/v1/plugins/slackdiscord/status"],
+  slackDiscordWorkspaces: ["GET", "/api/v1/plugins/slackdiscord/workspaces"],
+  slackWorkspaceAdd: ["POST", "/api/v1/plugins/slackdiscord/workspaces"],
+  slackWorkspacePatch: ["PATCH", "/api/v1/plugins/slackdiscord/workspaces/{workspace_id}"],
+  slackWorkspaceDel: ["DELETE", "/api/v1/plugins/slackdiscord/workspaces/{workspace_id}"],
+  slackDiscordSend: ["POST", "/api/v1/plugins/slackdiscord/send"],
+  slackDiscordAudit: ["GET", "/api/v1/plugins/slackdiscord/audit"],
+
+  /* —— 隐私运行时：数据生命周期与算力 —— */
+  policies:       ["GET", "/api/v1/data-lifecycle/policies"],
+  policyPut:      ["PUT", "/api/v1/data-lifecycle/policies/{policy_id}"],
+  lifecycleErase: ["POST", "/api/v1/data-lifecycle/erase"],
+  computeNodes:   ["GET", "/api/v1/compute/nodes"],
+  nodeHeartbeat:  ["POST", "/api/v1/compute/nodes/{node_id}/heartbeat"],
+  computeAllocate:["POST", "/api/v1/compute/allocate"],
+  workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"]
+};
+
+var LINKS = {
+  home:    ["GET", "/"],
+  h5:      ["GET", "/h5/{article_id}"]
+};
+
+window.POPOPX_TABLES = { LIMITS: LIMITS, API: API, LINKS: LINKS };
+</script>
+<script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

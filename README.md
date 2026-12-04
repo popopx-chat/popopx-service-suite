@@ -129,7 +129,7 @@ line — both agree), installs it 0755 to `/usr/local/bin/popopx-chat`, and writ
 recording release tag, asset name, digest, size, and source URL. It then generates a secure wrapper
 `/usr/local/bin/popopx-node` (0750 root:wheel, `#!/bin/sh` + `set -eu` + `umask 077`, sources
 `${CONF_DIR}/node.conf`, conditionally passes `--server`/`--xftp-server`/`--user-display-name` — only
-when the corresponding env var is non-empty, otherwise inherits the binary's built-in `smp1..8.popopx.im`
+when the corresponding env var is non-empty, otherwise inherits the binary's built-in `smp1..8.popopx.chat`
 dual-stack cluster preset). `node.conf` leaves `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` empty by default,
 with the canonical cluster addresses recorded in a comment as an optional override hook. Startup order
 is now node-before-gateway: `install_node_unit` → `wait_for_node_ready` (40s ceiling, timeout warns but
@@ -230,7 +230,7 @@ reinstall" is only proven the next time you actually reinstall. The node unit li
 "generated and linted": what this repository has started on a Mac is the development node in
 `start_macos.sh`; a node running as `_popopx-node` against its own database prefix has never been
 started. The real download path of `--with-node` (fetching the binary from GitHub Releases, SHA2-256
-verification, writing `.provenance`) and the node starting against the `smp1..8.popopx.im` cluster
+verification, writing `.provenance`) and the node starting against the `smp1..8.popopx.chat` cluster
 are also not verifiable on this sandbox (no SMP egress) — `--check`/`--dry-run` perform a non-fatal
 egress probe, and offline still exits 0.
 
@@ -251,7 +251,7 @@ installs it 0755 to `/usr/local/bin/popopx-chat`, and writes a `.provenance` fil
 secure wrapper `/usr/local/bin/popopx-node` (0755 root:root, `#!/bin/sh` + `set -eu` + `umask 077`,
 sources `/etc/default/popopx-node`, conditionally passes `--server`/`--xftp-server`/`--user-display-name`).
 `/etc/default/popopx-node` leaves `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` empty by default, with the
-canonical `smp1..8.popopx.im` dual-stack cluster addresses recorded in a comment as an optional override
+canonical `smp1..8.popopx.chat` dual-stack cluster addresses recorded in a comment as an optional override
 hook. The systemd unit's `ExecStart` is now `/usr/local/bin/popopx-node` (the wrapper), no longer inlining
 `$NODE_PORT`/`$NODE_DB_PREFIX`. Startup order is node-before-gateway: `systemctl restart popopx-node` →
 `wait_for_node_ready` (40s ceiling, timeout warns) → `systemctl restart popopx-gateway`.
@@ -674,8 +674,9 @@ query parameter is also accepted), a scoped `pxa_…` token minted at
 token without the required scope gets 403 rather than 401 (`admin_auth.py:205`). The one
 deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
 also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
-its own shared token (`alert_ops_plugin.py:1216`). The console sends header and query at once
-(`gateway/app/static/index.html:691`–`:693`) so one token works whichever route it lands on.
+its own shared token (`alert_ops_plugin.py:1216`). The console sends all three header spellings
+at once (`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it
+lands on.
 Field names below are the ones the handlers read.
 
 ```bash
@@ -718,7 +719,7 @@ curl -s "$API/api/v1/invite-links/audit?limit=20" -H "X-Admin-Token: $TOKEN"
 
 The fields to share are `contact_link` (service account) and `invite_link` (channel), shaped like
 `https://popopx.chat/i/v1/<Base64URL>`: the raw connection URI is sealed in a
-ChaCha20-Poly1305 envelope, and neither the link nor `qr_svg` contains the `smpN.popopx.im` relay
+ChaCha20-Poly1305 envelope, and neither the link nor `qr_svg` contains the `smpN.popopx.chat` relay
 host. `contact_address` / `public_uri` are kept verbatim and shown only under the console's
 "高级诊断：查看原始协议地址" fold. The format key is a **published constant** (HKDF-SHA256 over
 the published IKM), so what this protects is link previews, screenshots and casual forwarding, not
@@ -825,7 +826,7 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
-(`gateway/app/static/index.html:691`–`:693`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it lands on.
 Six classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,

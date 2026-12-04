@@ -1,7 +1,38 @@
 # CHANGELOG
 
-Delivery changes for `popopx-service-suite`, newest first. The first entry covers the commercial
-connector batch; earlier deliveries are in the git history and the READMEs.
+Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
+history and the READMEs.
+
+## 2026-12-04 — Admin console rebuilt on Glisse (Liquid Glass); official domain unified
+
+### Changed
+
+- **Console is now a React + TypeScript + Vite app** (`console/`): the admin-console source
+  lives in its own frontend tree (Vite 8, React 19, TypeScript, `glisse` 1.0.2) and builds to
+  the single self-hosted `gateway/app/static/index.html` — 1,335,990 bytes, all JavaScript and
+  CSS inlined, zero external references and no tracking/CDN markers. FastAPI keeps serving the
+  same URL, the start commands and port configuration are unchanged, and the H5 article pages
+  are untouched.
+- **All 23 console views rebuilt** on glisse components (`Glass`, `Button`, `Switch`,
+  `SegmentedControl`): overview with zero-knowledge channel epochs and connection health, the
+  menu/card editor with the three card templates and the scan-to-login SSO policy, the
+  nine-plugin manager with fuse states, `pxs_` scoped-token management, plus workflows, DAV,
+  Slack/Discord, runtime and diagnostics. Every hash route was smoke-tested in headless Chrome
+  against a live gateway with zero uncaught exceptions.
+- **Post-build contract gate** (`console/scripts/check-tables.mjs`): fails when a `call("key")`
+  has no `API` entry, an `API` entry is never cited, or a `LINKS` entry is never opened — the
+  same contract `main.py::console_drift_checks` parses from the shipped file (165 API entries,
+  154 distinct call keys).
+- **Official domain unified on `popopx.chat`**: the README twins, both installers, the invite
+  codec docstring and the Swift oracle no longer reference the retired relay domain, and
+  fixture/vector relay hosts use `example.invalid` only. The opaque invite vectors were
+  regenerated against those example hosts (same fixed nonces and format key), and the
+  CryptoKit oracle agrees on both vectors.
+
+### Verified
+
+- Self-test: 3,460 checks across 40 groups, exit 0. pytest: 125 passed. Console drift gate:
+  PASS. Repo-wide census for the retired domain: 0 occurrences.
 
 ## 2026-11-30 — Commercial connectors: payments, commerce orders, docs/sheets sync
 

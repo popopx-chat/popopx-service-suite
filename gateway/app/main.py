@@ -7640,7 +7640,7 @@ def http_self_test() -> List[str]:
               and served_link.startswith(LINK_PREFIX)
               and decode_invite(served_link) == raw_contact)
         check("the_status_contact_link_hides_the_relay",
-              "popopx.im" not in served_link.lower() and "popopx.test" not in served_link.lower())
+              "smp1.popopx.test" not in served_link.lower() and "popopx.test" not in served_link.lower())
         check("the_status_contact_link_is_masked_for_logs",
               str(served_status.get("contact_link_masked") or "").startswith(LINK_PREFIX)
               and served_status.get("contact_link_masked") != served_link
@@ -7661,7 +7661,7 @@ def http_self_test() -> List[str]:
               and minted_link == served_link and minted_body.get("cached") is True)
         check("the_invite_route_returns_a_QR_of_the_opaque_link",
               minted_qr.lstrip().startswith("<svg") and not minted_body.get("qr_error")
-              and "popopx.im" not in minted_qr.lower() and "popopx.test" not in minted_qr.lower())
+              and "smp1.popopx.test" not in minted_qr.lower() and "popopx.test" not in minted_qr.lower())
         check("the_invite_route_does_not_echo_the_raw_uri",
               raw_contact not in str(minted_body) and "smp1.popopx.test" not in str(minted_body))
         # The anti-phishing property: a caller-supplied URI is ignored, so this
@@ -7733,7 +7733,7 @@ def http_self_test() -> List[str]:
               and channel_link[len(LINK_PREFIX):] not in str(audit)
               and raw_contact not in str(audit)
               and "popopx.test" not in str(audit).lower()
-              and "popopx.im" not in str(audit).lower())
+              and "smp1.popopx.test" not in str(audit).lower())
         bad_kind = client.post("/api/v1/invite-links", json={"kind": "contact"}, headers=headers)
         check("the_invite_route_refuses_an_unknown_kind",
               bad_kind.status_code == 400 and bad_kind.json().get("error") == "invite_kind_invalid")

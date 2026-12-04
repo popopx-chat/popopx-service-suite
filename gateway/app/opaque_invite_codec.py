@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Opaque invite links: the public share form of a connection URI.
 
-The gateway's connection URIs contain the relay host (`smpN.popopx.im`). That is
+The gateway's connection URIs contain the relay host (`smpN.popopx.chat`). That is
 an operational detail, not part of what a follower is being invited to, and a
 link pasted into a chat app should not advertise it to every link preview,
 screenshot and forward. This module wraps the raw URI in an authenticated
@@ -366,7 +366,7 @@ def opaque_invite_self_test(path: Optional[Path] = None) -> List[str]:
         check("vector_%s_decodes_to_the_original_uri" % name, decode_invite(expected_link) == plaintext)
         check(
             "vector_%s_plaintext_really_names_the_relay" % name,
-            ".popopx.im" in plaintext.lower(),
+            ".example.invalid" in plaintext.lower(),
         )
         check(
             "vector_%s_link_carries_no_plaintext" % name,
@@ -374,7 +374,7 @@ def opaque_invite_self_test(path: Optional[Path] = None) -> List[str]:
         )
         check(
             "vector_%s_link_carries_no_relay_domain" % name,
-            ".popopx.im" not in expected_link.lower() and "popopx.im" not in expected_link.lower(),
+            ".example.invalid" not in expected_link.lower() and "example.invalid" not in expected_link.lower(),
         )
         check(
             "vector_%s_mask_keeps_only_a_prefix" % name,
@@ -398,13 +398,13 @@ def opaque_invite_self_test(path: Optional[Path] = None) -> List[str]:
     check("vectors_cover_a_service_account_uri", contact_seen)
     check("vectors_cover_a_channel_uri", channel_seen)
 
-    sample = "https://smp1.popopx.im/a#example"
+    sample = "https://smp1.example.invalid/a#example"
     fresh_a = encode_invite(sample)
     fresh_b = encode_invite(sample)
     check("fresh_links_use_a_random_nonce", fresh_a != fresh_b)
     check("fresh_links_round_trip", decode_invite(fresh_a) == sample and decode_invite(fresh_b) == sample)
     check("fresh_links_hide_the_relay_domain",
-          "popopx.im" not in fresh_a.lower() and "popopx.im" in sample.lower())
+          "example.invalid" not in fresh_a.lower() and "example.invalid" in sample.lower())
     check("fresh_links_stay_within_the_v1_length", len(fresh_a) <= MAX_LINK_CHARS)
     check("opaque_shape_check_accepts_a_fresh_link", is_opaque_invite_link(fresh_a))
     check("opaque_shape_check_rejects_a_bare_code", not is_opaque_invite_link(fresh_a[_PREFIX_LEN:]))
@@ -419,14 +419,14 @@ def opaque_invite_self_test(path: Optional[Path] = None) -> List[str]:
         "invite_link_version_unsupported",
         lambda: decode_invite(sample),
     )
-    raises("a_non_uri_is_refused", "invite_uri_scheme_invalid", lambda: encode_invite("smp1.popopx.im/a"))
+    raises("a_non_uri_is_refused", "invite_uri_scheme_invalid", lambda: encode_invite("smp1.example.invalid/a"))
     raises("a_javascript_uri_is_refused", "invite_uri_scheme_invalid", lambda: encode_invite("javascript:alert(1)"))
-    raises("a_uri_with_whitespace_is_refused", "invite_uri_invalid", lambda: encode_invite("https://smp1.popopx.im/a b"))
-    raises("a_uri_with_a_newline_is_refused", "invite_uri_invalid", lambda: encode_invite("https://smp1.popopx.im/a\nb"))
+    raises("a_uri_with_whitespace_is_refused", "invite_uri_invalid", lambda: encode_invite("https://smp1.example.invalid/a b"))
+    raises("a_uri_with_a_newline_is_refused", "invite_uri_invalid", lambda: encode_invite("https://smp1.example.invalid/a\nb"))
     raises("an_empty_uri_is_refused", "invite_uri_required", lambda: encode_invite(""))
-    raises("an_oversized_uri_is_refused", "invite_uri_too_long", lambda: encode_invite("https://smp1.popopx.im/" + "a" * MAX_URI_BYTES))
+    raises("an_oversized_uri_is_refused", "invite_uri_too_long", lambda: encode_invite("https://smp1.example.invalid/" + "a" * MAX_URI_BYTES))
     raises("a_short_nonce_is_refused", "invite_nonce_invalid", lambda: encode_invite(sample, nonce=b"\x00" * 8))
-    check("masking_a_non_link_is_a_bare_ellipsis", mask_invite_link("https://smp1.popopx.im/a") == "…")
+    check("masking_a_non_link_is_a_bare_ellipsis", mask_invite_link("https://smp1.example.invalid/a") == "…")
     check("masking_a_code_is_a_bare_ellipsis_for_garbage", mask_invite_code("not base64!") == "…")
 
     return checks

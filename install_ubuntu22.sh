@@ -533,11 +533,11 @@ NODE_PORT=${NODE_PORT}
 # identity that is already paired with devices, so set this to that name.
 NODE_DISPLAY_NAME=POPOPX Service
 # Cluster override hooks (empty by default). Leave empty to inherit the binary's
-# built-in popopx.im dual-stack preset (smp1..8.popopx.im + .onion, useSMP=4).
+# built-in popopx.chat dual-stack preset (smp1..8.popopx.chat + .onion, useSMP=4).
 # To override, fill with space-separated smp://<key>@<host>,<onion>[:port] addresses.
 # The wrapper passes --server / --xftp-server ONLY when these are non-empty.
 # Canonical cluster (for reference — do not uncomment, leave empty to inherit):
-# NODE_SMP_SERVERS="smp://f2X5hAgHZW9-SVkhMou0sUFg3AHUi2pE3kSw46AiGjY=@smp1.popopx.im,quheabd5hdghpztkw53fho6fki722npoytgvkutnbh3gtpgrlna5ukad.onion smp://4bJjC-wqSpviWwuDnkhSKTD4V8mYxpLqj4aiCUSfGfA=@smp2.popopx.im,e2ox73tvq54iv6z46c2rsxo7qc3ngrb26rx54qctuxoornn6w4l2uxyd.onion ..."
+# NODE_SMP_SERVERS="smp://f2X5hAgHZW9-SVkhMou0sUFg3AHUi2pE3kSw46AiGjY=@smp1.popopx.chat,quheabd5hdghpztkw53fho6fki722npoytgvkutnbh3gtpgrlna5ukad.onion smp://4bJjC-wqSpviWwuDnkhSKTD4V8mYxpLqj4aiCUSfGfA=@smp2.popopx.chat,e2ox73tvq54iv6z46c2rsxo7qc3ngrb26rx54qctuxoornn6w4l2uxyd.onion ..."
 NODE_SMP_SERVERS=
 NODE_XFTP_SERVERS=
 DEF
