@@ -3,6 +3,109 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
+## v1.1.0 — 2026-12-05
+
+Tagged at `0708e9d`. Everything between `v1.0.0` (`f727323`, 2026-11-21) and that commit: **27 commits,
+116 files, +73,794 / −4,069**. Two threads run through the range — the admin console became a real
+frontend on Apple's Liquid Glass, and the credential surface stopped being one super-admin token. The
+dated sections below carry the console (`2026-12-04`) and the connectors (`2026-11-30`) in full; this one
+is the release summary and records the security work, which had no section of its own.
+
+### Liquid Glass admin console — `0708e9d`
+
+- `console/` is a React 19 + TypeScript + Vite tree built on `glisse` 1.0.2, and it compiles to the single
+  self-hosted file FastAPI serves: `gateway/app/static/index.html`, **1,335,990 bytes**, every byte of
+  JavaScript and CSS inlined, no external reference, no CDN, no tracking marker. The serving URL, the
+  start commands and the port configuration are unchanged.
+- **23 panel modules** (`console/src/panels/`): overview, menu/card editor, the **9-plugin** manager
+  (`ai_agent`, `alert_ops`, `privacy_sso`, `polls`, `web3_bridge`, `workflow_webhook`,
+  `carddav_connector`, `caldav_connector`, `slack_discord`), `pxs_` token management, catalog review,
+  connectors, workflows, DAV, runtime and diagnostics.
+- The build is gated against the shipped bytes: `node console/scripts/check-tables.mjs` answers
+  **API 165 entries · LINKS 2 · call keys 154 · link keys 2 → PASS**, and
+  `main.py::console_drift_checks` parses that same contract out of the built file rather than the source.
+
+### Security and compliance — `c9193cb`, `31739db`, `a6c1632`, `95b3d60`
+
+- **A third credential tier** (`gateway/security/scoped_acl.py`): a `pxs_…` token belongs to exactly one
+  catalog service and carries an explicit subset of six scopes — `catalog:read`, `catalog:write`,
+  `plugin:invoke`, `channel:publish`, `booking:manage`, `metering:read`. No scope implies another, and a
+  `catalog:write` naming a different `service_id` is refused as `foreign_service`.
+- **Nothing reversible is stored**: `service_tokens` holds only the SHA-256 hex digest plus a
+  16-character prefix, and a revoked token is refused by the next request (`reason=revoked`) instead of at
+  the next cache expiry.
+- **The audit row is anonymous by construction**: `service_token_audit` is eight columns — id, `token_id`,
+  `service_id`, `target`, `action`, `outcome`, `reason`, `created_at_ms` — no path, query, header, body or
+  IP, and the table is capped at 5,000 rows so an audit trail cannot fill the disk.
+- **Plugin traffic is an allowlist**: a token reaches only the plugins it was granted; anything else
+  answers `plugin_not_allowed`, and an unregistered prefix answers `unknown_plugin`.
+- **The catalog has a review gate, not a self-publish path** (`gateway/marketplace/store.py`): seven
+  statuses behind a closed transition table. An owner's only verb is `submit`
+  (`draft|rejected → pending_review`) on `/lifecycle`; `approve`, `reject`, `publish` and `suspend` are
+  root-token-only on `/api/catalog/services/{id}/review`, `reject` and `suspend` require a reason, and
+  every write route is loopback-bound.
+- **High-risk actions need a one-shot receipt** (`gateway/presets/action_approval.py`): a `pxaa1.…`
+  receipt is HMAC-SHA256 over the canonical task, bound to the `expect_task_id` of the task it answers,
+  matched against the stored nonce, and consumed when presented — a replay or a receipt carried across
+  orders is refused. The gate is in-process and publishes no HTTP route of its own.
+- **Allocation is default-deny** (`gateway/app/compute/authorizer.py`): policy, capability and the user's
+  approval must each pass, every refusal carries a named reason and is audited, and approval is matched as
+  a JSON shape rather than a truthy value — `{"approved": "yes"}` is a refusal.
+- **Retention is enforceable** (`gateway/app/data_lifecycle/`): erase runs on a `task`, `workspace` or
+  `expired` scope, and the ZDR presets keep `zero_retention` with inbound scrubbing before the INSERT.
+- **Invite links hide their structure**: service and channel invites are HKDF + ChaCha20-Poly1305 sealed
+  into `https://popopx.chat/i/v1/<code>`, the gateway mints the link from its own configuration and ignores
+  a caller-supplied `uri`, and the log-safe form is ten characters plus an ellipsis.
+- **Payment and sync boundaries**: no card-number column exists in the payment schema; inbound webhooks are
+  HMAC-verified inside a five-minute window and idempotent by event id; docs pushes strip PII before every
+  send and accept only exact hosts from the admin allowlist.
+- **Licensing and provenance**: all 65 Python and shell files carry `SPDX-License-Identifier:
+  AGPL-3.0-only`; the 37 TypeScript sources under `console/` have no per-file header and are covered by the
+  root `LICENSE`. The retired relay domain measures **0** occurrences repo-wide, and fixture or vector
+  relay hosts are `example.invalid` only.
+
+### Also in this range
+
+| Commit | Delivery |
+|---|---|
+| `0aa7e57` | READMEs made section-parallel, install claims corrected |
+| `12a5de7`, `ce5f558`, `95f15e9`, `76c2ca0` | macOS production LaunchDaemon installer, node auto-download with SHA-256, deploy exclusions |
+| `a6e34bb`, `d2e5367` | runnable channel-rotate example, deterministic throttle-key check |
+| `f0eee63` | Node-RED / Activepieces webhook bridge, privacy-preserving CardDAV/CalDAV connectors |
+| `79217c4` | inbound triggers queued while the node is offline |
+| `a6c1632` | opaque encrypted invite links and QR codes |
+| `d68f2d5` | portal features: vault at rest, `pxa_` operator tokens, alert HMAC replay cache |
+| `31739db` | ZDR data lifecycle engine and Compute authorization registry |
+| `0936491`, `e011bac`, `ec696a4` | GitHub Actions CI — 3.9 + 3.11 + wheel-less tiers, runners pinned to `ubuntu-24.04` |
+| `81dabc2`, `63d3345` | inbound work dispatched off the reader task, count re-pins |
+| `52389f5` | official presets: Utility Service Account, Zero-Knowledge Channel |
+| `dcac229` | open service catalog, anonymous usage metering, booking concierge |
+| `c9193cb` | scoped tokens, plugin ACL, catalog review, action approval gate |
+| `95b3d60`, `cdd5f0a` | commercial connectors (payments, commerce, docs/sheets) and a citation fix |
+| `897e5df`, `4003bf3`, `e8b0eb2` | stakeholder briefs (zh + en) and this changelog |
+| `08ae8a9` | English README as default, Chinese moved to `README.cn.md` |
+| `0708e9d` | admin console rebuilt on Glisse |
+
+### Verified for this release
+
+- `python -m app.main --self-test` → **3460 checks across 40 groups**, exit 0, no SKIPPED.
+- `python -m pytest -q` → **125 passed**.
+- `node console/scripts/check-tables.mjs` → **PASS** (165 / 2 / 154 / 2).
+- Census: `gateway/app/database.py` declares **59** tables; `.env.example` has **64** active keys;
+  `gateway/app/static/index.html` is **1,335,990** bytes.
+- CI: `47369839379` at `0708e9d` is green — all four jobs, every step, including the wheel-less tier
+  (pinned at **3271 checks / 37 groups** with the three named SKIPPED groups) and the fixed-name `CI Gate`.
+
+### Not verified by this release
+
+- A `docker build` of `gateway/Dockerfile` — the image has never been built here.
+- Card rendering against a live `popopx-chat` node or relay.
+- Webhook delivery against real Stripe / Shopify / WooCommerce accounts.
+- The console clicked through by hand in a browser (the 23 routes are smoke-tested headless, not audited
+  visually).
+- The macOS installer's `KeepAlive` behaviour under `kill -9` and its `--uninstall` path on a real
+  launchd host.
+
 ## 2026-12-04 — Admin console rebuilt on Glisse (Liquid Glass); official domain unified
 
 ### Changed

@@ -3655,7 +3655,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             await gw.stop()
 
     app = FastAPI(
-        title="POPOPX service gateway", version="1.0.0",
+        title="POPOPX service gateway", version="1.1.0",
         docs_url=None, redoc_url=None, lifespan=_lifespan,
     )
     app.state.gateway = gw
