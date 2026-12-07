@@ -4,7 +4,9 @@
 - 审查者：Qoder（自动化代理），GitHub 账号 `popopx-chat`（即 PR 作者；**不是**非作者人工审查者，不构成 GitHub APPROVE）
 - PR：https://github.com/popopx-chat/popopx-service-suite/pull/3
 - base：`release/rc-2026-12-07` @ `898720e`
-- head（审查时）：`governance/d1-required-checks-staging-gate` @ `e0dd36d`；本文件所在 docs 提交使 head 前移，最终 tip 与 run 记入 `FINAL_RELEASE_READINESS_REPORT.md`
+- head（审查内容）：`governance/d1-required-checks-staging-gate` @ `e0dd36d`；审查文档提交后 head 为 `a4a44b1`
+- 最终 docs-tip CI：`a4a44b1` run [47876716253](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47876716253)，8/8 success（`workflow_dispatch`；非 pull_request，见 M1）
+- GitHub review（作者 COMMENT，不是 APPROVE）：https://github.com/popopx-chat/popopx-service-suite/pull/3#pullrequestreview-6226105423
 - 审查性质：逐文件代码/治理审查，不是项目所有者批准，不替代 D1 签署，不构成合并授权
 
 ## 1. 文件清单（base..head，16 文件 / +1139 / −8）

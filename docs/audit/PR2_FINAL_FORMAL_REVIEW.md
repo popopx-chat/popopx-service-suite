@@ -6,6 +6,7 @@
 - base：`main` @ `e5c5395`（v1.1.0）
 - head（实测未变）：`release/rc-2026-12-07` @ `898720e`
 - 状态：`BLOCKED` / `REVIEW_REQUIRED`
+- GitHub review（作者 COMMENT，不是 APPROVE）：https://github.com/popopx-chat/popopx-service-suite/pull/2#pullrequestreview-6226106650
 
 ## 1. 结论先行
 
