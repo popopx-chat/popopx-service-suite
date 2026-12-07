@@ -173,3 +173,80 @@ jobs:
               sys.exit("artifact content does not carry the expected count: %r" % wrong)
           print("artifacts verified for 3.9, 3.11 and the wheel-less tier")
           PY
+
+  # The two jobs below supplement the gates above; they do not feed CI Gate and
+  # do not change what the mandatory jobs require. compile-gate is a syntax
+  # oracle on both shipping interpreters. dependency-audit freezes the accepted
+  # advisory state per interpreter tier in scripts/ci/advisory-baseline-<py>.json
+  # and fails only on advisories *new* relative to that baseline; existing
+  # advisories are reported and pass, disappeared ones are reported as fixed so
+  # the baseline can be tightened with the change that fixes them.
+  compile-gate:
+    name: py_compile (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Every Python file under gateway/ must parse on this interpreter
+        run: |
+          set -euo pipefail
+          count=$(find gateway -name '*.py' | wc -l | tr -d ' ')
+          echo "compiling $count Python files with $(python --version 2>&1)"
+          if [ "$count" -lt 50 ]; then
+            echo "::error::suspiciously few .py files ($count); refusing to call this a compile gate"
+            exit 1
+          fi
+          python -m compileall -q gateway
+
+  dependency-audit:
+    name: dependency audit (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the runtime dependency closure into its own venv
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/audit-target
+          /tmp/audit-target/bin/pip install -q -r gateway/requirements.txt
+      - name: Install pip-audit in a separate tool venv
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/audit-tool
+          /tmp/audit-tool/bin/pip install -q pip-audit==2.9.0
+      - name: Audit and classify against the recorded baseline
+        run: |
+          set -euo pipefail
+          set +e
+          /tmp/audit-tool/bin/pip-audit \
+            --path "/tmp/audit-target/lib/python${{ matrix.python }}/site-packages" \
+            --format json --desc off > /tmp/audit.json
+          audit_rc=$?
+          set -e
+          # rc 0 = no advisories, rc 1 = advisories found; anything else is a
+          # broken audit and must not be mistaken for either.
+          if [ "$audit_rc" -ne 0 ] && [ "$audit_rc" -ne 1 ]; then
+            echo "::error::pip-audit failed with rc=$audit_rc"
+            exit 1
+          fi
+          if [ ! -s /tmp/audit.json ]; then
+            echo "::error::pip-audit produced no JSON report"
+            exit 1
+          fi
+          python scripts/ci/advisory_check.py \
+            --audit /tmp/audit.json \
+            --baseline "scripts/ci/advisory-baseline-${{ matrix.python }}.json"
