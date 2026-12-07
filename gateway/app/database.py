@@ -53,7 +53,11 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: `active`/`removed`, so `draft`, `pending_review`, `approved`, `published`,
 #: `rejected` and `suspended` were unrepresentable. `active` rows are migrated
 #: to `published`, which is the same statement the old status made to a reader.
-SCHEMA_VERSION = 3
+#: v4 added ``outbox.claimed_at_ms``: a row is moved to `in_flight` when the
+#: drain claims it, and without a claim timestamp an `in_flight` row left by a
+#: crashed process could never be told apart from one being worked on, so it
+#: stayed orphaned forever. A v3 file gets the column added in place.
+SCHEMA_VERSION = 5
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -507,6 +511,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     last_error          TEXT,
     corr_id             TEXT,
     credits_charged     INTEGER NOT NULL DEFAULT 0,
+    claimed_at_ms       INTEGER,
     sent_at_ms          INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
@@ -1045,6 +1050,18 @@ CREATE TABLE IF NOT EXISTS docs_sync_log (
     status              TEXT NOT NULL,
     created_at_ms       INTEGER NOT NULL
 );
+
+-- H5 auth V2 one-shot nonces (schema v5). The primary key *is* the replay
+-- guard: a second INSERT of the same nonce fails and the caller answers
+-- `nonce: replay`. Rows older than the 1-hour retention are pruned on each
+-- successful consume, so the table is bounded by traffic, not by time.
+CREATE TABLE IF NOT EXISTS h5_auth_nonces (
+    nonce               TEXT PRIMARY KEY,
+    pairwise_uid        TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_h5_auth_nonces_created
+    ON h5_auth_nonces (created_at_ms);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -1068,6 +1085,50 @@ CREATE TABLE IF NOT EXISTS callbacks (
     meta_json           TEXT
 );
 """
+
+
+def _backup_before_migration(source: Path, version: int, timeout_seconds: float = 10.0) -> Path:
+    """A verified copy of ``source`` as it stands right before an upgrade.
+
+    SQLite's online backup API is used rather than ``shutil.copy``: the file is
+    in WAL mode, and a byte copy of the main file alone can miss committed
+    pages still in the ``-wal`` file. The destination is created 0600 up front
+    (it holds the same secrets as the database), then ``PRAGMA integrity_check``
+    must return ``ok`` or the copy is removed and the upgrade is refused.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    destination = source.with_name("%s.pre-migration-v%d-%s.bak" % (source.name, version, stamp))
+    try:
+        fd = os.open(str(destination), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        # A same-second retry must not clobber the first backup.
+        destination = destination.with_name(destination.name[:-4] + "-%d.bak" % os.getpid())
+        fd = os.open(str(destination), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    src = sqlite3.connect(str(source), timeout=timeout_seconds)
+    try:
+        dst = sqlite3.connect(str(destination), timeout=timeout_seconds)
+        try:
+            src.backup(dst)
+            result = dst.execute("PRAGMA integrity_check").fetchone()
+            if result is None or result[0] != "ok":
+                raise RuntimeError(
+                    "pre-migration backup %s failed PRAGMA integrity_check (%r); "
+                    "refusing to upgrade %s" % (destination, result[0] if result else None, source)
+                )
+        finally:
+            dst.close()
+    except BaseException:
+        try:
+            destination.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        src.close()
+    os.chmod(destination, 0o600)
+    return destination
 
 
 class Database:
@@ -1142,6 +1203,14 @@ class Database:
         with self._bootstrap_lock:
             if self._bootstrapped:
                 return
+            # Read the version before any DDL runs, and take the backup before
+            # anything writes: `_migrate` rebuilds tables in place, so the only
+            # honest copy of the pre-upgrade file is the one made here. The
+            # backup is fail-closed (a missing or corrupt copy aborts the
+            # upgrade) and lands next to the database at mode 0600.
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if 0 < version < SCHEMA_VERSION:
+                _backup_before_migration(self.path, version, self.timeout_seconds)
             # `executescript` implicitly COMMITs the transaction it is handed
             # before running the script, so a BEGIN around it is not protection
             # but a bug: the COMMIT afterwards fails with "no transaction is
@@ -1227,7 +1296,47 @@ class Database:
                         "CREATE INDEX IF NOT EXISTS catalog_services_browse"
                         " ON catalog_services (status, category, pricing)"
                     )
-                conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+                # Bookmark THIS step, not the latest one: if the v4 ALTER below
+                # fails, a restart must re-enter at v4 and not believe the file
+                # already has `claimed_at_ms`.
+                conn.execute("PRAGMA user_version=3")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 4:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(outbox)").fetchall()
+                }
+                if "claimed_at_ms" not in columns:
+                    conn.execute("ALTER TABLE outbox ADD COLUMN claimed_at_ms INTEGER")
+                conn.execute("PRAGMA user_version=4")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 5:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` already created the v5 table and its
+                # index; the step exists so the bookmark is honest and a file
+                # that only reached v4 is measured as upgraded, not current.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS h5_auth_nonces ("
+                    " nonce TEXT PRIMARY KEY,"
+                    " pairwise_uid TEXT NOT NULL,"
+                    " created_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_h5_auth_nonces_created"
+                    " ON h5_auth_nonces (created_at_ms)"
+                )
+                conn.execute("PRAGMA user_version=5")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1264,6 +1373,37 @@ class Database:
 
     def execute_many(self, sql: str, seq: Sequence[Sequence[Any]]) -> int:
         return self.connection().executemany(sql, tuple(tuple(s) for s in seq)).rowcount
+
+    def backup_to(self, destination: Path) -> Path:
+        """A verified online copy of the live file, created owner-only.
+
+        Same reasoning as :func:`_backup_before_migration`: WAL means a byte
+        copy can miss committed pages, and a backup that does not pass
+        ``PRAGMA integrity_check`` is worse than no backup because it looks like
+        one. Refuses to overwrite an existing path.
+        """
+        destination = Path(destination)
+        fd = os.open(str(destination), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        dst = sqlite3.connect(str(destination), timeout=self.timeout_seconds)
+        try:
+            self.connection().backup(dst)
+            result = dst.execute("PRAGMA integrity_check").fetchone()
+            if result is None or result[0] != "ok":
+                raise RuntimeError(
+                    "backup %s failed PRAGMA integrity_check (%r)"
+                    % (destination, result[0] if result else None)
+                )
+        except BaseException:
+            dst.close()
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+            raise
+        dst.close()
+        os.chmod(destination, 0o600)
+        return destination
 
     @contextmanager
     def transaction(self, immediate: bool = True) -> Iterator[sqlite3.Connection]:
@@ -1566,6 +1706,14 @@ def self_test() -> List[str]:
         and migrated.execute("UPDATE catalog_services SET status='pending_review' WHERE service_id='svc_live'") == 1
         and migrated.execute("UPDATE catalog_services SET status='rejected', status_reason='incomplete' WHERE service_id='svc_live'") == 1,
     )
+    backups = sorted(p for p in tmp.iterdir() if ".pre-migration-v2-" in p.name and p.name.endswith(".bak"))
+    check("an_upgrade_writes_one_pre_migration_backup", len(backups) == 1)
+    check("the_pre_migration_backup_keeps_the_old_version",
+          int(sqlite3.connect(str(backups[0])).execute("PRAGMA user_version").fetchone()[0]) == 2)
+    check("the_pre_migration_backup_is_intact",
+          sqlite3.connect(str(backups[0])).execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+    check("the_pre_migration_backup_is_owner_only",
+          (os.stat(backups[0]).st_mode & 0o777) == 0o600)
     fails(
         "a_retired_status_is_refused_after_the_upgrade",
         sqlite3.IntegrityError,
@@ -1583,6 +1731,88 @@ def self_test() -> List[str]:
         audit_columns == ["id", "token_id", "service_id", "target", "action", "outcome", "reason", "created_at_ms"],
     )
     migrated.close()
+
+    # ── 2d. a v3 file takes the v4 ALTER and the v5 nonce table ─────────────
+    # v3 is the shape between the catalog rebuild and the outbox claim
+    # timestamp. The v4 bookmark used to jump to SCHEMA_VERSION, so this fixture
+    # is what proves the step now bookmarks 4 and that v5 is a real step rather
+    # than a line in the DDL only.
+    v3_path = tmp / "v3.sqlite3"
+    old3 = sqlite3.connect(str(v3_path))
+    old3.executescript(
+        """
+        CREATE TABLE catalog_services (
+            service_id          TEXT PRIMARY KEY,
+            schema              TEXT NOT NULL,
+            name                TEXT NOT NULL,
+            description         TEXT NOT NULL DEFAULT '',
+            category            TEXT NOT NULL,
+            capabilities_json   TEXT NOT NULL DEFAULT '[]',
+            pricing             TEXT NOT NULL,
+            price_per_call_cp   INTEGER,
+            api_version         TEXT NOT NULL,
+            endpoint            TEXT NOT NULL DEFAULT '',
+            public_key          TEXT NOT NULL DEFAULT '',
+            key_algorithm       TEXT NOT NULL DEFAULT '',
+            manifest_json       TEXT NOT NULL,
+            manifest_hash       TEXT NOT NULL,
+            signature           TEXT NOT NULL DEFAULT '',
+            quota_calls         INTEGER,
+            quota_window_ms     INTEGER NOT NULL,
+            status              TEXT NOT NULL DEFAULT 'draft',
+            status_reason       TEXT NOT NULL DEFAULT '',
+            created_at_ms       INTEGER NOT NULL,
+            updated_at_ms       INTEGER NOT NULL
+        );
+        CREATE TABLE outbox (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms               INTEGER NOT NULL,
+            contact_id          INTEGER,
+            frame_kind          TEXT NOT NULL,
+            card_id             TEXT,
+            body                TEXT NOT NULL,
+            status              TEXT NOT NULL DEFAULT 'queued'
+                                CHECK (status IN ('queued','in_flight','sent','failed','abandoned')),
+            attempts            INTEGER NOT NULL DEFAULT 0,
+            last_error          TEXT,
+            corr_id             TEXT,
+            credits_charged     INTEGER NOT NULL DEFAULT 0,
+            sent_at_ms          INTEGER
+        );
+        """
+    )
+    old3.execute("PRAGMA user_version=3")
+    old3.commit()
+    old3.close()
+    v3_path.chmod(0o600)
+    up3 = Database(v3_path)
+    up3_conn = up3.connection()
+    check("the_v3_file_reaches_the_current_version",
+          up3_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION)
+    check("the_v4_alter_lands_on_a_v3_file",
+          "claimed_at_ms" in [row[1] for row in up3_conn.execute("PRAGMA table_info(outbox)").fetchall()])
+    check("the_v5_nonce_table_exists",
+          up3_conn.execute(
+              "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='h5_auth_nonces'"
+          ).fetchone()[0] == 1)
+    check("a_fresh_nonce_row_is_insertable",
+          up3.execute(
+              "INSERT INTO h5_auth_nonces (nonce, pairwise_uid, created_at_ms) VALUES (?,?,?)",
+              ("a" * 32, "pw_x", 1),
+          ) == 1)
+    fails(
+        "a_duplicate_nonce_is_refused_by_the_primary_key",
+        sqlite3.IntegrityError,
+        lambda: up3.execute(
+            "INSERT INTO h5_auth_nonces (nonce, pairwise_uid, created_at_ms) VALUES (?,?,?)",
+            ("a" * 32, "pw_y", 2),
+        ),
+    )
+    backups_v3 = sorted(p for p in tmp.iterdir() if ".pre-migration-v3-" in p.name and p.name.endswith(".bak"))
+    check("the_v3_upgrade_writes_one_pre_migration_backup", len(backups_v3) == 1)
+    check("the_v3_backup_keeps_the_old_version",
+          int(sqlite3.connect(str(backups_v3[0])).execute("PRAGMA user_version").fetchone()[0]) == 3)
+    up3.close()
 
     # ── 3. one connection per thread, and loudly so ─────────────────────────
     main_conn = db.connection()

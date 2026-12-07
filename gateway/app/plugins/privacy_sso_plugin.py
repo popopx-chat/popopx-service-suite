@@ -1828,13 +1828,16 @@ def create_router(deps: "PluginDeps") -> "APIRouter":
 
     async def json_body(request: "Request") -> Dict[str, Any]:
         """Read a bounded JSON object, or raise the 4xx that says why not."""
-        raw = await request.body()
-        if len(raw) > MAX_BODY_BYTES:
+        from app.body_limits import BodyTooLarge, read_bounded
+
+        try:
+            raw = await read_bounded(request, MAX_BODY_BYTES)
+        except BodyTooLarge:
             raise SsoRequestError(
                 413, "body_too_large",
-                "a mint request is a handful of short strings; %d bytes is not one (limit %d)"
-                % (len(raw), MAX_BODY_BYTES),
-            )
+                "a mint request is a handful of short strings; it crosses the %d byte limit"
+                % MAX_BODY_BYTES,
+            ) from None
         if not raw:
             return {}
         try:

@@ -619,8 +619,15 @@ async def handle_trigger(deps: PluginDeps, request: "Request") -> Any:
     def respond(status: int, body: Mapping[str, Any]) -> Any:
         return JSONResponse(status_code=int(status), content=dict(body))
 
+    from app.body_limits import BodyTooLarge, read_bounded
+
     try:
-        raw = await request.body()
+        raw = await read_bounded(request, MAX_BODY_BYTES)
+    except BodyTooLarge:
+        record_audit(deps.db, connector="workflow", direction="inbound", action="trigger",
+                     source="http", outcome="body_too_large", status_code=413,
+                     latency_ms=_now_ms() - started)
+        return respond(413, {"ok": False, "error": "body_too_large"})
     except Exception:  # noqa: BLE001
         return respond(400, {"ok": False, "error": "body_unreadable"})
     if len(raw) > MAX_BODY_BYTES:
@@ -847,8 +854,12 @@ def create_router(deps: PluginDeps) -> "APIRouter":
         return json_response(401, {"ok": False, "plugin": PLUGIN_ID, "reason": "unauthorized", "detail": reason})
 
     async def read_json(request: "Request") -> Tuple[Any, Optional[Any]]:
+        from app.body_limits import BodyTooLarge, read_bounded
+
         try:
-            raw = await request.body()
+            raw = await read_bounded(request, MAX_BODY_BYTES)
+        except BodyTooLarge:
+            return None, json_response(413, {"ok": False, "error": "body_too_large"})
         except Exception:  # noqa: BLE001
             return None, json_response(400, {"ok": False, "error": "body_unreadable"})
         if len(raw) > MAX_BODY_BYTES:

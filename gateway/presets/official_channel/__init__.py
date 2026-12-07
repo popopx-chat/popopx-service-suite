@@ -167,10 +167,13 @@ def open_broadcast(
     envelope: Mapping[str, Any],
     epoch_key: bytes,
     identity_public_key: bytes,
+    expected_epoch: Optional[int] = None,
 ) -> Broadcast:
     """Verify + decrypt + parse, in that order (the client's order)."""
 
-    return parse_broadcast(open_envelope(channel_id, envelope, epoch_key, identity_public_key))
+    return parse_broadcast(
+        open_envelope(channel_id, envelope, epoch_key, identity_public_key, expected_epoch=expected_epoch)
+    )
 
 
 def _material_bytes(material: Mapping[str, Any], key: str) -> bytes:
@@ -570,7 +573,7 @@ def self_test() -> List[str]:
     )
     secret = epoch_secret_plaintext(2, epoch_key)
     delivered = open_envelope(
-        CHANNEL_ID, handover["update"]["env"], epoch_one_key, identity_public
+        CHANNEL_ID, handover["update"]["env"], epoch_one_key, identity_public, expected_epoch=2
     )
     check("the_handover_decrypts_with_the_epoch_one_key", delivered == secret)
     opened2 = [

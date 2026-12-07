@@ -3,6 +3,64 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
+## Unreleased — security hardening (2026-12-07)
+
+Audit plus remediation of the gateway's P0 security surface, on top of `e5c5395`. Not tagged;
+the engineering record (files, tests, decisions) is `docs/engineering/CHANGELOG.md`, the
+status table is `docs/audit/REMEDIATION_TRACKER.md`, and the 16-section report is
+`docs/audit/FINAL_REMEDIATION_REPORT.md`.
+
+- **Production refuses to start unsafe**: `POPOPX_ENV=production` aggregates every fatal
+  finding into one `ConfigError` — missing vault key, admin token under 24 chars, DEBUG
+  logging, `*`//0 proxy trust, remote node without `wss` + opt-in, non-https public origin,
+  group/world-writable DB dir/file — plus warnings that never echo a secret value.
+- **Vault key versioning and rotation**: ciphertext is now `vault2:<key id>:<blob>` with an
+  active + old key ring; `vault1:` stays readable; `--migrate-secrets --migrate-dry-run`
+  reports before writing, the real run takes an integrity-verified `0600` backup first, and a
+  row no configured key opens is never overwritten.
+- **Proxy and browser boundaries**: uvicorn trusts `X-Forwarded-*` only for explicitly
+  configured proxies; a Host allowlist and same-origin `Origin` check (with `Origin: null`
+  refused) close DNS-rebinding/CSRF shapes, and every response — refusals included — carries
+  `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`.
+- **Crypto correctness**: envelopes bind an expected epoch (`1..2**31-1`); the card-seal
+  preimage escapes its separators and gains an optional freshness window; the cross-language
+  fixture tool refuses incomplete fixtures instead of silently skipping the comparison.
+- **Bounded input and crash recovery**: JSON bodies are capped at 1 MiB and webhooks at
+  512 KiB (plugins 8–64 KiB) with `413 body_too_large` before parsing; schema v4 records
+  outbox claim timestamps, so a crash-orphaned `in_flight` row requeues after 10 minutes and
+  an exhausted sender is abandoned instead of retried forever.
+- **Tests and gates**: round 1 raised self-test 3460→3490 checks / 40 groups, wheel-less
+  3271→3281 / 37 and pytest 125→148; the RC review round landed at self-test **3516** / 40,
+  wheel-less **3307** / 37 and pytest **158** (40 adapter + 118 dedicated;
+  `gateway/tests/test_security_hardening.py` is 33 cases). CI pins and both READMEs updated in
+  the same change; `.env.example` grows to 70 active keys.
+
+### RC review round (2026-12-07)
+
+- **H5 V2 one-time nonce**: an optional `popopx_nonce` (32 lowercase hex) is appended to the
+  HMAC preimage and consumed atomically in the schema-v5 `h5_auth_nonces` table (primary key +
+  `BEGIN IMMEDIATE`; a second use answers `nonce: replay`). Default is **off**
+  (`POPOPX_H5_REQUIRE_NONCE=0`), and V1 URLs stay byte-identical, so existing iOS clients are
+  unaffected. Server-side only; client upgrade and retirement plan in
+  `docs/security/H5_AUTH_V2.md`.
+- **CSP**: the console is served with a hash-based `script-src` (two inline-script sha256
+  digests, no `unsafe-eval`, no external origin); the H5 page is `script-src 'none'`. Verified
+  in headless Chrome: both render with zero CSP refusals.
+- **Duplicate Host refused**: a request carrying more than one `Host` header answers 400
+  `host_duplicate` (RFC 7230 §5.4) in `HostOriginMiddleware`.
+- **Fixes found by the per-file re-review**: `web3_bridge_plugin` raised `NameError` on every
+  POST (`MAX_BODY_BYTES` → `read_bounded(..., MAX_REQUEST_BODY_BYTES)`); a contact-request log
+  line echoed top-level key names (now the sorted key list only, never values); vault
+  `migrate_secrets` counted a lost optimistic-lock race as success (rowcount 0 now fails as
+  `changed_during_migration`).
+- **Dependencies**: `cryptography` 45.0.7 → `>=50.0,<51.0` (clears all seven advisories;
+  cp39-abi3 wheels kept; self-test 3516/40 and pytest 158 on 3.9.6 with 50.0.2).
+  starlette/anyio/python-dotenv fixes require Python ≥3.10 and were not forced on the 3.9 CI
+  tier (per-advisory table in the RC report).
+- **Docs**: `docs/security/H5_AUTH_V2.md`, `docs/security/CARD_SEAL_DECISION.md` (seal stays
+  disabled), `docs/engineering/PLUGIN_SANDBOX_DESIGN.md` (design only, no container code), and
+  `docs/audit/RELEASE_CANDIDATE_REPORT.md`.
+
 ## v1.1.0 — 2026-12-05
 
 Tagged at `0708e9d`. Everything between `v1.0.0` (`f727323`, 2026-11-21) and that commit: **27 commits,
