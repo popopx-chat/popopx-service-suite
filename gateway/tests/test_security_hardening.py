@@ -199,6 +199,22 @@ def test_config_refuses_plaintext_ws_to_remote_node(tmp_path, monkeypatch):
     assert "no authentication" in str(caught.value)
 
 
+def test_config_refuses_non_ascii_node_ws_host(tmp_path, monkeypatch):
+    # The WebSocket client hands the hostname to TLS verbatim, where CPython
+    # applies IDNA-2003 (faß.de -> fass.de) and a certificate for that other
+    # name could validate. The A-label control below is the accepted spelling.
+    extra = "POPOPX_NODE_WS_URL=wss://faß.de:443\nPOPOPX_NODE_ALLOW_REMOTE=1\n"
+    with pytest.raises(ConfigError) as caught:
+        _make_config(tmp_path, monkeypatch, extra=extra)
+    assert "A-label" in str(caught.value)
+
+
+def test_config_accepts_the_alabel_node_ws_host(tmp_path, monkeypatch):
+    extra = "POPOPX_NODE_WS_URL=wss://xn--fa-hia.de:443\nPOPOPX_NODE_ALLOW_REMOTE=1\n"
+    config = _make_config(tmp_path, monkeypatch, extra=extra)
+    assert config.node.ws_url == "wss://xn--fa-hia.de:443"
+
+
 def test_config_refuses_remote_wss_without_opt_in_in_production(tmp_path, monkeypatch):
     extra = (
         "POPOPX_ENV=production\n"

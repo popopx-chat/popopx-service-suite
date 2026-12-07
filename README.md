@@ -1071,7 +1071,7 @@ carries no body or URL.
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
 cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 groups green, no SKIPPED (3516 here)
-../.venv/bin/python -m pytest                                # 158 passed: 40 adapter + 118 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 33)
+../.venv/bin/python -m pytest                                # 166 passed: 40 adapter + 126 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 35, outbound-IDNA 6)
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1082,7 +1082,7 @@ jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
   requires the self-test line `3516 checks passed across 40 groups` with no
-  `group(s) skipped`, and pytest `158 passed`.
+  `group(s) skipped`, and pytest `166 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
   `3307 checks passed across 37 groups` with exactly 3 named SKIPPED groups

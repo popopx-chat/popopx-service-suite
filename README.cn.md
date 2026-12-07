@@ -847,7 +847,7 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
 cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 组全绿、无 SKIPPED（本机实测 3516 条）
-../.venv/bin/python -m pytest                                # 158 passed：40 条适配器 + 118 条专用断言（生命周期 9、算力 13、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 33）
+../.venv/bin/python -m pytest                                # 166 passed：40 条适配器 + 126 条专用断言（生命周期 9、算力 13、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 35、出站 IDNA 6）
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -856,7 +856,7 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。三个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `3516 checks passed across 40 groups` 且没有任何 `group(s) skipped`，pytest 要求 `158 passed`。
+  `3516 checks passed across 40 groups` 且没有任何 `group(s) skipped`，pytest 要求 `166 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
   `fastapi` / `cryptography` 都导入失败，再要求自检 `3307 checks passed across 37 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。

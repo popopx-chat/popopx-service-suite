@@ -1,13 +1,13 @@
 # TEST STRATEGY — POPOPX Service Suite
 
 - 目标：每一次"安全修复完成"都能被一条命令重放；计数是门禁，不是装饰。
-- 当前实测（2026-12-07，仓库 `.venv` = Python 3.9.6 / fastapi 0.128.8 / cryptography 50.0.2）：
+- 当前实测（2026-12-08，仓库 `.venv` = Python 3.9.6 / fastapi 0.128.8 / cryptography 50.0.2）：
   - `python -m app.main --self-test` → **3516 checks across 40 groups**，无 SKIPPED；
   - wheel-less（`python -m venv --without-pip`，3.9.6）→ **3307 / 37 组**，
     3 个具名 SKIPPED；
-  - `python -m pytest -q` → **158 passed**。
+  - `python -m pytest -q` → **166 passed**。
 - CI（`.github/workflows/ci.yml`）把三者钉成字符串门禁：`3516/40`（3.9 与 3.11 两条腿）、
-  `158 passed`、`3307/37`；`CI Gate` 聚合 job 要求每个 job 恰好 `success` 并复核计数。
+  `166 passed`、`3307/37`；`CI Gate` 聚合 job 要求每个 job 恰好 `success` 并复核计数。
 
 ## 1. 分层
 
@@ -15,7 +15,7 @@
 |---|---|---|---|
 | 协议自检（stdlib） | `python -m app.main --self-test` | 40 组 / 3516 项 | 无 ASGI、无网络；每个模块自带 `self_test()` |
 | 轮少降级 | 无 wheel venv 跑同一命令 | 37 组 / 3307 项 | 证明"缺 wheel 时具名降级，而不是静默跳过" |
-| HTTP/DB 集成 | `python -m pytest -q`（Starlette TestClient + 临时 SQLite） | 158 项 | 真实路由、真实 DB、真实签名 |
+| HTTP/DB 集成 | `python -m pytest -q`（Starlette TestClient + 临时 SQLite） | 166 项 | 真实路由、真实 DB、真实签名 |
 | CI | GitHub Actions | 3 腿 | 3.9/3.11 有 wheel + 3.11 无 wheel |
 
 为什么保留 stdlib 自检：网关可以用 `--self-test` 在没有 FastAPI/cryptography 的机器上
@@ -84,7 +84,7 @@
 ```bash
 cd gateway
 ../.venv/bin/python -m app.main --self-test      # 3516/40
-../.venv/bin/python -m pytest -q                  # 158 passed
+../.venv/bin/python -m pytest -q                  # 166 passed
 python3 -m venv --without-pip /tmp/wl && /tmp/wl/bin/python -m app.main --self-test  # 3307/37
 ```
 

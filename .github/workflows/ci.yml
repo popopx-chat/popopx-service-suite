@@ -51,13 +51,13 @@ jobs:
             echo '::error::a wheeled interpreter reported SKIPPED groups'
             exit 1
           fi
-      - name: pytest (expect 158 passed)
+      - name: pytest (expect 166 passed)
         run: |
           set -euo pipefail
           cd gateway
           python -m pytest -q | tee /tmp/pytest.txt
-          grep -qE '^158 passed' /tmp/pytest.txt || {
-            echo '::error::pytest count changed; expected 158 passed'
+          grep -qE '^166 passed' /tmp/pytest.txt || {
+            echo '::error::pytest count changed; expected 166 passed'
             exit 1
           }
       - name: Record this leg's result

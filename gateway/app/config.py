@@ -453,7 +453,22 @@ def _validate_node_endpoint(ws_url: str, allow_remote: bool, production: bool, w
     authenticated one.
     """
     host = _url_host(ws_url)
-    if not host or _host_is_loopback(host):
+    if not host:
+        return
+    if not host.isascii():
+        # The WebSocket client hands the name to TLS verbatim, and CPython's
+        # ssl applies the IDNA-2003 codec to it (faß.de becomes fass.de), so a
+        # certificate issued for that different name would pass verification.
+        # This is the node-link instance of the AnyIO TLSStream hostname class
+        # (CVE-2026-63374); refusing the raw name keeps the operator on the one
+        # spelling whose certificate check is the one they intend.
+        raise ConfigError(
+            "POPOPX_NODE_WS_URL names non-ASCII host %r: the WebSocket client passes the name to "
+            "TLS verbatim, where CPython applies IDNA-2003 (e.g. faß.de becomes fass.de) and a "
+            "certificate for that different name could validate. Use the ASCII A-label (xn--...) "
+            "form, which every client sends unchanged" % host
+        )
+    if _host_is_loopback(host):
         return
     scheme = ws_url.split("://", 1)[0].lower()
     if scheme == "ws":
