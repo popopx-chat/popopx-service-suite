@@ -100,3 +100,27 @@
 - 配置操作以仓库管理员权限执行成功（PUT 200、回读一致），因此不适用 `PENDING_GITHUB_ADMIN_ACTION`。
 - 最终状态：**CONFIGURED_AND_VERIFIED**。
 - 未做任何合并实验；未合并任何 PR。
+
+## 8. 2026-12-08 严格保护升级（本文件第 3 节为历史快照）
+
+第 3 节记录的 `strict=false` / `enforce_admins=false` / 无 review 是 2026-12-08 早先配置，仅作历史证据。同日按新任务书要求升级并逐项回读：
+
+| 设置 | main 回读 | `release/rc-2026-12-07` 回读 |
+|---|---|---|
+| `required_status_checks.strict` | `true` | `true` |
+| contexts（app_id 15368） | 8 个（名称同 §2） | 8 个（名称同 §2） |
+| `enforce_admins.enabled` | `true` | `true` |
+| `required_pull_request_reviews.required_approving_review_count` | `1` | `1` |
+| `dismiss_stale_reviews` | `true` | `true` |
+| `required_conversation_resolution.enabled` | `true` | `true` |
+| `allow_force_pushes.enabled` / `allow_deletions.enabled` | `false` / `false` | `false` / `false` |
+| rulesets | `[]`（无冲突） | `[]` |
+
+请求体：`/tmp/strict_protection_2026-12-08.json`；变更前快照：`/tmp/before_main_protection_2026-12-08.json`、`/tmp/before_rc_protection_2026-12-08.json`（后者为 404 未保护）；变更后回读：`/tmp/after_main_protection_2026-12-08.json`、`/tmp/after_rc_protection_2026-12-08.json`。
+
+效果与限制：
+
+- PR #1/#2/#3 的 `mergeStateStatus` 均变为 `BLOCKED`，`reviewDecision=REVIEW_REQUIRED`。
+- 仓库唯一协作者是作者账号 `popopx-chat`；GitHub 不允许作者批准自己的 PR，因此 1 名非作者审批在当前协作配置下无法满足。这是本轮无法自动合并 PR #3/#2 的直接原因之一（另一原因是 D1 未签署）。
+- `enforce_admins=true` 约束受保护分支的推送/合并；仓库所有者仍可修改保护规则本身，这是 GitHub 平台限制，未声称可完全禁止紧急旁路。本轮未使用任何旁路。
+- 未删除任何 required context，未临时关闭保护。
