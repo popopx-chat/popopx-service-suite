@@ -47,3 +47,10 @@
 - 未关闭 PR #1。
 - 未删除任何分支。
 - 未改写任何历史。
+
+## 4. 2026-12-08 后续处置（本轮）
+
+- PR #1 已**关闭**（未合并、未删除分支、未改写历史）。关闭评论记录了覆盖关系：checker 与治理分支字节相同，baseline 已按 RC 依赖重建（cryptography 50.x；3.11 基线为空是 RC 实测结果），PR #1 的 8/8 仅证明旧 main 基线。
+- 关闭实测：`state=CLOSED`、`mergedAt=null`、head 仍为 `faea6cd`。
+- `ci/advisory-gates-on-rc@724cb06` 未删除，保留为 RC 代码上最早的 8-job 审计证据；未为其开 PR。
+- PR #2 未关闭、未合并；仍等待 D1 与非作者 APPROVE。

@@ -68,7 +68,7 @@ PR #3 的 8/8 来自**真实 `pull_request`** run 47880185796（head `52e4719`�
 ## 7. PR #1 与辅助分支处置
 
 - 记录：`docs/audit/LEGACY_PR_AND_BRANCH_CLEANUP.md`
-- PR #1：OPEN、BLOCKED/REVIEW_REQUIRED；历史 main 基线（run 47866979131 8/8 只证明 main 基线），已被治理链取代；建议保留或由 owner 关闭，**不合并**。
+- PR #1：已 **CLOSED**（2026-12-08，未合并，`mergedAt=null`）；历史 main 基线（run 47866979131 8/8 只证明 main 基线），已被治理链取代。关闭评论记录了覆盖关系；分支 `ci/advisory-gates` 保留为审计证据。
 - `ci/advisory-gates-on-rc` @ `724cb06`：基于 `a1bab0f`，缺 `ccf56cf`/`898720e`；保留为审计证据，删除属 owner 决定。
 - 本轮未关闭 PR、未删除分支。
 
