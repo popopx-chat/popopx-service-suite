@@ -229,7 +229,7 @@ python-dotenv 1.2.4 / cryptography 50.0.2，pip-audit 0 命中。[LOCAL]
   `gateway/app/plugins/ai_agent_plugin.py:1298`（目标 = 运营方配置的
   `endpoint`/`base_url`，`POPOPX_AI_API_KEY` 授权；插件默认开启但未配置即不出站）、
   `gateway/app/plugins/web3_bridge_plugin.py:2991`（RPC 端点由运营方配置；
-  `web3_bridge` 默认关闭，`config.py:745`）。
+  `web3_bridge` 默认关闭，`config.py:760`）。
 - 间接可达性：存在，但触发链要求同时满足：①运营方在插件配置里填入了**非 ASCII/IDN
   主机名**；②攻击者能劫持该出站连接；③攻击者持有该域名的 IDNA-2003 编码形式证书。
   连接器出站面（payment/commerce/docs 等）使用精确主机白名单、主机名为运营方配置的
@@ -423,7 +423,7 @@ CVE 标为"低风险"或"已接受"**；其风险接受与 Python 3.9 支持政�
 | # | 决策项 | 当前状态（本轮未改变） | 建议（待人工批准） | 责任人/日期 |
 |---|---|---|---|---|
 | D1 | Python 3.9 支持政策 + 依赖风险（含 CVE-2026-63374 接受） | 3.9 层保留，8 条 advisory 记录在案；CVE-2026-63374 **未接受**，第一方可达路径已关闭（§2.5） | 按 §4.1：3.11 = 唯一生产支持层；3.9 = CI 兼容层（保留，不删除），设退役触发条件；其余 7 条按原建议，CVE 单独签字；复审 2027-01-06 | 项目所有者（待确认）/ 复审日待批准 |
-| D2 | H5 nonce 灰度 | 服务端校验存在但**默认关闭**（`POPOPX_H5_REQUIRE_NONCE=false`，`gateway/app/config.py:801`）；`validate_h5_nonce` 要求 16 字节随机数的 32 位小写 hex（`crypto_service.py:873–884`）；回放窗口 `H5_MAX_SKEW_SECONDS=300`（`crypto_service.py:104`） | 灰度顺序：预发开启 → 观察 V2 客户端全部通过 → 生产开启；回滚=关闭该环境变量（即时、服务端生效，无客户端发版依赖） | 待人工排期 |
+| D2 | H5 nonce 灰度 | 服务端校验存在但**默认关闭**（`POPOPX_H5_REQUIRE_NONCE=false`，`gateway/app/config.py:816`）；`validate_h5_nonce` 要求 16 字节随机数的 32 位小写 hex（`crypto_service.py:873–884`）；回放窗口 `H5_MAX_SKEW_SECONDS=300`（`crypto_service.py:104`） | 灰度顺序：预发开启 → 观察 V2 客户端全部通过 → 生产开启；回滚=关闭该环境变量（即时、服务端生效，无客户端发版依赖） | 待人工排期 |
 | D3 | 卡片 seal 继续禁用 | 仅有 HMAC 帮助函数与自测（`crypto_service.py:1020–1068`、自测 1659–1685），**没有任何路由/插件引用**（实测 0 调用点）；"禁用"=无启用面 | 继续禁用；重新评估条件=客户端可验证的 seal 格式定稿 + 密钥分发方案 + 迁移/回滚设计三者齐备 | 待人工排期 |
 | D4 | 插件进程/容器沙箱 | 仅设计文档 `docs/engineering/PLUGIN_SANDBOX_DESIGN.md`（状态：设计稿，未实现）；插件仍为同进程模块 | 正式发布后单独立项；第一里程碑=进程级隔离原型（目标主机无容器运行时的约束见该文档） | 待人工排期 |
 
@@ -532,16 +532,17 @@ CVE 标为"低风险"或"已接受"**；其风险接受与 Python 3.9 支持政�
 
 状态：PR [#2](https://github.com/popopx-chat/popopx-service-suite/pull/2) 已发起
 （unmerged）。提交 `9fc7e7e` 后的 pull_request run `47859269328` 4/4 绿；补充轮
-代码 tip `a1bab0f` 的 pull_request run `47867705552` 4/4 绿；本报告的文档 tip
-commit 推送后再触发一次 workflow_dispatch 并回填。**不合并。**
+代码 tip `a1bab0f` 的 pull_request run `47867705552` 4/4 绿；报告补充 commit
+`ccf56cf` 的 pull_request run `47869021604` 4/4 绿（同 SHA 的 workflow_dispatch
+重复 run `47869022602` 已取消，不用于取证）。**不合并。**
 
 - **变更摘要**：RC 安全加固（vault2 密钥层级、请求体上限、Host/Origin 校验与
   安全响应头、CSP、schema v5 H5 nonce 服务端校验默认关、依赖修复层 cryptography
   50、确定性 tamper 测试修复、审计/变更日志/RC 报告/本报告）；补充轮新增 node WS
   ASCII 强制与 8 条出站 IDNA 回归测试（§2.5）。
 - **CI 结果（真实链接）**：run 47855138723（RC tip 1490524，4/4）；run 47867705552
-  （代码 tip a1bab0f，4/4）；9fc7e7e 时的 47859269328（4/4）。文档 tip 的运行
-  回填到 PR 描述。
+  （代码 tip a1bab0f，4/4）；9fc7e7e 时的 47859269328（4/4）；报告 tip ccf56cf 的
+  47869021604（4/4）。后续文档 commit 的运行随 PR 描述回填。
 - **测试结果**：3.9.6 与 3.11.18 `3516/40`、wheel-less `3307/37`（3 组点名 SKIPPED）、
   pytest `166 passed`；均为 CI 复现的计数门禁，非本地拷贝。
 - **已接受风险**：3.9 层 7 条 advisory（本报告 §2，CVE-2026-63374 除外）、H5 nonce
@@ -582,7 +583,7 @@ commit 推送后再触发一次 workflow_dispatch 并回填。**不合并。**
 | D3 卡片 seal 禁用 | [DECISION] 待人工 |
 | D4 插件沙箱排期 | [DECISION] 待人工 |
 | 预发检查单/备份演练/商户回调/relay 卡片/docker build/主机配置/监控回滚 | [STAGING] 方案就绪，未执行 |
-| RC PR #2 | 已发起（head `a1bab0f` + 本轮文档 commit），未合并 |
+| RC PR #2 | 已发起，未合并（报告补充 `ccf56cf` run 47869021604 4/4；其后文档 commit 的 run 见 PR 描述） |
 
 ---
 
@@ -606,7 +607,8 @@ commit 推送后再触发一次 workflow_dispatch 并回填。**不合并。**
 - RC 前序失败 run（预存在 tamper flake）：https://github.com/popopx-chat/popopx-service-suite/actions/runs/47854124380
 - RC 代码 tip `a1bab0f` CI（CVE 专项 guard + 8 条回归测试，4/4 绿）：
   https://github.com/popopx-chat/popopx-service-suite/actions/runs/47867705552
-- RC PR #2：https://github.com/popopx-chat/popopx-service-suite/pull/2
+- RC PR #2：https://github.com/popopx-chat/popopx-service-suite/pull/2 ·
+  报告补充 tip `ccf56cf` 的 CI：https://github.com/popopx-chat/popopx-service-suite/actions/runs/47869021604
 - CI 补充 PR #1（main 基线）：https://github.com/popopx-chat/popopx-service-suite/pull/1 ·
   run https://github.com/popopx-chat/popopx-service-suite/actions/runs/47857975876 ·
   修复后复跑 https://github.com/popopx-chat/popopx-service-suite/actions/runs/47866979131
