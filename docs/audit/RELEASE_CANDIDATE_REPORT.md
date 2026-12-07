@@ -1,5 +1,9 @@
 # RELEASE CANDIDATE REPORT — POPOPX Service Suite
 
+> 后续阶段：正式发布审查材料见 `RELEASE_REVIEW_REPORT.md`（2026-12-07，任务书
+> §二–§九：CI 补充门禁、8 条 advisory 逐条复核、发布决策记录、预发清单、PR 准备）。
+> 本文件保持 RC 阶段验收记录不变。
+
 - 日期：2026-12-07（第二轮：RC 复核与安全收尾；人工批准后执行 RC 流程）
 - 基线：`main@e5c5395`（v1.1.0）。第一轮报告见 `FINAL_REMEDIATION_REPORT.md`（历史数字），
   本文件是 RC 分支的唯一状态基准。
