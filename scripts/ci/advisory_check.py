@@ -4,7 +4,7 @@
 """Compare a pip-audit JSON report against the recorded advisory baseline.
 
 The gate fails only on advisories that are *new* relative to
-``scripts/ci/advisory-baseline.json``. Entries present in both the baseline and
+``scripts/ci/advisory-baseline-<python>.json``. Entries present in both the baseline and
 the live report are the explicitly accepted state of the dependency tier and
 pass; baseline entries that no longer appear are reported as fixed so the
 baseline can be tightened in the same change that fixes them.
@@ -19,9 +19,12 @@ shipped to a merchant server, and their advisories would otherwise track the
 runner image rather than this repository, so they are excluded by name.
 
 Modes:
-  --audit JSON --baseline JSON   compare and classify (exit 1 on new)
-  --audit JSON --write JSON      write a baseline from the audit (for repo
-                                 maintenance when the accepted state changes)
+  --audit JSON --baseline JSON              compare and classify (exit 1 on new)
+  --audit JSON --write JSON --tier-label X  write a baseline from the audit
+                                            (for repo maintenance when the
+                                            accepted state changes); the label
+                                            names the target interpreter, e.g.
+                                            "3.9" or "3.11", never a fixed tier
 """
 
 from __future__ import annotations
@@ -83,8 +86,10 @@ def load_baseline(path: str) -> dict:
     except (OSError, ValueError) as exc:
         fail("cannot read baseline %s: %s" % (path, exc))
     packages = baseline.get("packages")
-    if not isinstance(packages, dict) or not packages:
+    if not isinstance(packages, dict):
         fail("baseline %s has no packages map" % path)
+    # An empty map is the legitimate state of an advisory-clean tier: every
+    # advisory-free pip-audit report compares to it and only NEW fails.
     return packages
 
 
@@ -114,8 +119,15 @@ def main() -> int:
     parser.add_argument("--audit", required=True, help="pip-audit report (JSON)")
     parser.add_argument("--baseline", help="recorded baseline (JSON) to compare against")
     parser.add_argument("--write", help="write the audit as a baseline to this path")
+    parser.add_argument("--tier-label", default="",
+                        help="target interpreter of the audit (e.g. 3.9, 3.11); "
+                             "required with --write")
     parser.add_argument("--generated-from", default="", help="free-form provenance for --write")
     args = parser.parse_args()
+
+    if args.write and not args.tier_label:
+        fail("--write requires --tier-label naming the target interpreter "
+             "(for example --tier-label 3.11)")
 
     findings = load_audit(args.audit)
 
@@ -125,10 +137,11 @@ def main() -> int:
             "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"),
             "note": (
-                "Accepted advisory state for the Python 3.9 dependency tier. "
+                "Accepted advisory state for the Python %s dependency tier. "
                 "A matching live report passes; only new advisories fail the gate. "
-                "Regenerate with scripts/ci/advisory_check.py --write together with "
-                "the change that alters this state."
+                "Regenerate with scripts/ci/advisory_check.py --write "
+                "--tier-label %s together with the change that alters this state."
+                % (args.tier_label, args.tier_label)
             ),
             "packages": findings,
         }
