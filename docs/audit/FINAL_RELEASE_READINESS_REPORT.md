@@ -31,7 +31,7 @@
 |---|---|---|
 | `main` | `e5c5395` | 未变 |
 | `release/rc-2026-12-07` | `898720e` | 未变（PR #3 未合并） |
-| `governance/d1-required-checks-staging-gate` | 最后含内容变更的 tip `52e4719`（真实 pull_request 8/8，run 47880185796）；本报告所在提交为该 docs 链末尾 | `52e4719` 为 ci.yml 一行（M1 修复）；其余为 docs/审查记录 |
+| `governance/d1-required-checks-staging-gate` | 最后含内容变更的 tip `52e4719`（真实 pull_request 8/8，run 47880185796）；本报告及后续 `AUTOMATION_EXECUTION_BASELINE.md` 均为 docs-only | `52e4719` 为 ci.yml 一行（M1 修复）；其余为 docs/审查记录 |
 
 PR #3 真实 PR CI：head `52e4719` run [47880185796](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47880185796)，event=`pull_request`，8/8 success（M1 修复后实测）。历史 dispatch 证据：`e0dd36d` run 47874431823、`651cf47` run 47877100810，均 8/8，不作为 PR CI 替代。GitHub 正式 review（作者 COMMENT，不构成 APPROVE）：PR #3 review 6226105423；PR #2 review 6226106650。
 
