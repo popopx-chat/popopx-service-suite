@@ -4,8 +4,8 @@
 - 审查者：Qoder（自动化代理），GitHub 账号 `popopx-chat`（即 PR 作者；**不是**非作者人工审查者，不构成 GitHub APPROVE）
 - PR：https://github.com/popopx-chat/popopx-service-suite/pull/3
 - base：`release/rc-2026-12-07` @ `898720e`
-- head（审查内容）：`governance/d1-required-checks-staging-gate` @ `e0dd36d`；审查文档提交后 head 为 `a4a44b1`
-- 最终 docs-tip CI：`a4a44b1` run [47876716253](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47876716253)，8/8 success（`workflow_dispatch`；非 pull_request，见 M1）
+- head（审查内容）：`governance/d1-required-checks-staging-gate` @ `e0dd36d`；此后为 docs-only 提交（`a4a44b1`、`651cf47` 及本报告提交），代码 diff 不变
+- 最终含内容变更的 docs-tip CI：`651cf47` run [47877100810](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47877100810)，8/8 success（`workflow_dispatch`；非 pull_request，见 M1）；`a4a44b1` run 47876716253 亦为 8/8。自 `e0dd36d` 起全部为文档提交
 - GitHub review（作者 COMMENT，不是 APPROVE）：https://github.com/popopx-chat/popopx-service-suite/pull/3#pullrequestreview-6226105423
 - 审查性质：逐文件代码/治理审查，不是项目所有者批准，不替代 D1 签署，不构成合并授权
 

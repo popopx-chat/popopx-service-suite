@@ -31,9 +31,9 @@
 |---|---|---|
 | `main` | `e5c5395` | 未变 |
 | `release/rc-2026-12-07` | `898720e` | 未变（PR #3 未合并） |
-| `governance/d1-required-checks-staging-gate` | 审查后 tip `a4a44b1`；本轮最后一次 docs 提交再前移一位 | 仅文档/审查记录 |
+| `governance/d1-required-checks-staging-gate` | 最后含内容变更的 tip `651cf47`（8/8，run 47877100810）；本报告所在提交为该 docs 链末尾 | 仅文档/审查记录（自 `e0dd36d` 起无代码变更） |
 
-审查内容 tip `a4a44b1` 的 CI：run [47876716253](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47876716253)，8/8 success（`workflow_dispatch`）。GitHub 正式 review（作者 COMMENT，不构成 APPROVE）：PR #3 review 6226105423；PR #2 review 6226106650。
+审查内容代码 tip `e0dd36d` 的 CI：run [47874431823](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47874431823)，8/8 success（`workflow_dispatch`）；最后含内容变更的 tip `651cf47`：run [47877100810](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47877100810)，8/8 success。其后仅文档提交。GitHub 正式 review（作者 COMMENT，不构成 APPROVE）：PR #3 review 6226105423；PR #2 review 6226106650。
 
 ## 5. 管理员旁路策略实际状态（回读，不是意图）
 
