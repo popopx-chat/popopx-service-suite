@@ -124,3 +124,9 @@
 - 仓库唯一协作者是作者账号 `popopx-chat`；GitHub 不允许作者批准自己的 PR，因此 1 名非作者审批在当前协作配置下无法满足。这是本轮无法自动合并 PR #3/#2 的直接原因之一（另一原因是 D1 未签署）。
 - `enforce_admins=true` 约束受保护分支的推送/合并；仓库所有者仍可修改保护规则本身，这是 GitHub 平台限制，未声称可完全禁止紧急旁路。本轮未使用任何旁路。
 - 未删除任何 required context，未临时关闭保护。
+
+## 9. 2026-12-08 后续：`pull_request` 触发扩展（M1）
+
+- `.github/workflows/ci.yml` 的 `pull_request.branches` 由 `[main]` 扩展为 `[main, "release/**"]`（提交 `52e4719`），使 base 为 RC 的 PR 也产生真实 `pull_request` CI；`push` 仍仅 `main`，无重复触发。
+- 实测：PR #3 head `52e4719` run [47880185796](https://github.com/popopx-chat/popopx-service-suite/actions/runs/47880185796)，event=`pull_request`，8/8 success。
+- 历史 `workflow_dispatch` 8/8（run 47874431823/47877100810）仅作记录，不作为 PR CI 替代。
