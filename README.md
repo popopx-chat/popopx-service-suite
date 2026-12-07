@@ -76,6 +76,11 @@ popopx-service-suite/
   run 37 of the 40 self-test groups, because the runner names the three that need those wheels
   as `SKIPPED` — that is what the **3307 checks across 37 groups** figure below is, and it is
   not a gateway answering requests.
+- Python 3.11 is the **only supported production interpreter** (decision D1,
+  `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
+  compatibility regression tier only: no production support, no security fixes, and its
+  dependency tier keeps the recorded advisories (CVE-2026-63374 among them) until the tier
+  is retired.
 - A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
   `127.0.0.1:5225`.
 
