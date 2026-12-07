@@ -125,7 +125,7 @@ jobs:
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-24.04
-    needs: [self-test, wheel-less]
+    needs: [self-test, wheel-less, compile-gate, dependency-audit]
     if: always()
     steps:
       - name: Every mandatory job must be exactly "success"
@@ -138,7 +138,7 @@ jobs:
           import sys
 
           needs = json.loads(os.environ["NEEDS"])
-          required = {"self-test", "wheel-less"}
+          required = {"self-test", "wheel-less", "compile-gate", "dependency-audit"}
           if set(needs) != required:
               sys.exit("needs set drifted: %r" % sorted(needs))
           bad = {name: entry.get("result") for name, entry in needs.items()
@@ -152,9 +152,20 @@ jobs:
           pattern: selftest-*
           path: artifacts
           merge-multiple: true
-      - name: Both interpreters and the wheel-less tier must have produced their counts
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: compile-*
+          path: artifacts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: audit-*
+          path: artifacts
+          merge-multiple: true
+      - name: Every mandatory tier must have produced its counted artifacts
         run: |
           python3 - <<'PY'
+          import json
           import pathlib
           import sys
 
@@ -171,16 +182,47 @@ jobs:
                          if needle not in (root / name).read_text(errors="replace"))
           if wrong:
               sys.exit("artifact content does not carry the expected count: %r" % wrong)
-          print("artifacts verified for 3.9, 3.11 and the wheel-less tier")
+
+          # A compile leg that "passed" without compiling the whole tree is not
+          # a gate: the count in its artifact must clear the same floor the job
+          # enforced, on both interpreters.
+          for tier in ("3.9", "3.11"):
+              name = "compile-%s.txt" % tier
+              path = root / name
+              if not path.is_file():
+                  sys.exit("missing compile artifact: %s" % name)
+              text = path.read_text(errors="replace").strip()
+              parts = text.split()
+              if len(parts) < 2 or parts[0] != "compiled" or not parts[1].isdigit() \
+                      or int(parts[1]) < 50:
+                  sys.exit("compile artifact does not prove a full-tree compile: %r" % text)
+
+          # Each audit leg must hand the gate its raw report; an empty or
+          # dependency-less JSON is a broken audit, never a clean bill.
+          for tier in ("3.9", "3.11"):
+              name = "audit-%s.json" % tier
+              path = root / name
+              if not path.is_file() or path.stat().st_size == 0:
+                  sys.exit("missing or empty audit artifact: %s" % name)
+              try:
+                  report = json.loads(path.read_text())
+              except ValueError as exc:
+                  sys.exit("audit artifact %s is not JSON: %s" % (name, exc))
+              dependencies = report.get("dependencies")
+              if not isinstance(dependencies, list) or not dependencies:
+                  sys.exit("audit artifact %s has no dependencies list" % name)
+
+          print("artifacts verified for 3.9, 3.11, the wheel-less tier, "
+                "both compile legs and both audit legs")
           PY
 
-  # The two jobs below supplement the gates above; they do not feed CI Gate and
-  # do not change what the mandatory jobs require. compile-gate is a syntax
-  # oracle on both shipping interpreters. dependency-audit freezes the accepted
-  # advisory state per interpreter tier in scripts/ci/advisory-baseline-<py>.json
-  # and fails only on advisories *new* relative to that baseline; existing
-  # advisories are reported and pass, disappeared ones are reported as fixed so
-  # the baseline can be tightened with the change that fixes them.
+  # The two jobs below feed CI Gate: a failure in either makes the merge gate
+  # red. compile-gate is a syntax oracle on both shipping interpreters.
+  # dependency-audit freezes the accepted advisory state per interpreter tier in
+  # scripts/ci/advisory-baseline-<py>.json and fails only on advisories *new*
+  # relative to that baseline; existing advisories are reported and pass,
+  # disappeared ones are reported as fixed so the baseline can be tightened with
+  # the change that fixes them.
   compile-gate:
     name: py_compile (Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
@@ -204,6 +246,13 @@ jobs:
             exit 1
           fi
           python -m compileall -q gateway
+          printf 'compiled %s files with %s\n' "$count" "$(python --version 2>&1)" \
+            > "compile-${{ matrix.python }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compile-${{ matrix.python }}
+          path: compile-${{ matrix.python }}.txt
+          if-no-files-found: error
 
   dependency-audit:
     name: dependency audit (Python ${{ matrix.python }})
@@ -250,3 +299,10 @@ jobs:
           python scripts/ci/advisory_check.py \
             --audit /tmp/audit.json \
             --baseline "scripts/ci/advisory-baseline-${{ matrix.python }}.json"
+      - name: Keep the audit report for the merge gate
+        run: cp /tmp/audit.json "audit-${{ matrix.python }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audit-${{ matrix.python }}
+          path: audit-${{ matrix.python }}.json
+          if-no-files-found: error
