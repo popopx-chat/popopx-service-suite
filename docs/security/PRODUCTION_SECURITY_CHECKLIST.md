@@ -36,7 +36,7 @@ sudo -u popopx POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 
 ## 2. 网络与代理
 
-- [ ] 网关只监听回环或仅经 TLS 反代暴露：`POPOPX_GATEWAY_HOST=127.0.0.1`（默认）。
+- [ ] 网关只监听回环或仅经 TLS 反代暴露：生产必须显式设置 `POPOPX_GATEWAY_HOST=127.0.0.1`。注意代码与 `.env.example` 模板默认是 `0.0.0.0`（`config.py` 的 `gateway_host`），只有 macOS 安装器会改写为 `127.0.0.1`；裸跑模板或容器部署时须自行设置。
 - [ ] 反代是唯一入口；`POPOPX_TRUSTED_PROXIES` 精确列出反代地址/CIDR（例如
       `127.0.0.1/32`），绝不使用 `*`。未配置时 uvicorn 以 `proxy_headers=False` 启动，
       **任何** `X-Forwarded-For` 都不被采信（`main.py` 的 `proxy_configured` 门）。
