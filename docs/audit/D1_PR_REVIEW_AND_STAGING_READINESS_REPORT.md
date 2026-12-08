@@ -1,5 +1,10 @@
 # D1 签署、PR 审查、CI Required Checks 与预发准备 — 最终审计报告
 
+> **2026-12-08 状态补注：D1 已由项目所有者签署（`SIGNED_BY_OWNER` @ `5aa8308`），
+> PR #3/#2 已合并。** 本文的 `PENDING_OWNER_SIGNATURE` 与阻塞结论为签署前历史快照；
+> 当前发布门禁见 `docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`，签署一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
+
 - 报告日期：2026-12-08
 - 仓库：`popopx-chat/popopx-service-suite`
 - RC 分支：`release/rc-2026-12-07` @ `898720e`（7 个提交，基于 `main@e5c5395`）

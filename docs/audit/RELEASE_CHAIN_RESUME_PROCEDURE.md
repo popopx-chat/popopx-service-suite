@@ -9,7 +9,8 @@
 > **2026-12-08 更新：R1–R9 已完成。**
 > D1 已签署（`5aa8308`）；`rwadep` 已批准 PR #3@`5aa8308` 与 PR #2@`aeb4fda`；PR #3 合并为
 > `aeb4fda`（run `47947322129` 8/8），PR #2 合并为 `be15e0a`（run `47951627514` 8/8）；
-> `main` push run `47952717528` 8/8。当前最早未满足门禁为 R10 预发。
+> `main` push run `47952717528` 8/8。当前最早未满足门禁为 R10 预发。D1 签署一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
 
 ## 1. 不可变前提
 

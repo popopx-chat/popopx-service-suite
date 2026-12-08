@@ -3,12 +3,32 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
-## Unreleased — security hardening (2026-12-07)
+## v1.2.0 — 2026-12-08
 
-Audit plus remediation of the gateway's P0 security surface, on top of `e5c5395`. Not tagged;
-the engineering record (files, tests, decisions) is `docs/engineering/CHANGELOG.md`, the
-status table is `docs/audit/REMEDIATION_TRACKER.md`, and the 16-section report is
-`docs/audit/FINAL_REMEDIATION_REPORT.md`.
+Release preparation for the security-hardening and governance round that landed on `main`
+between `v1.1.0` (`e5c5395`) and `2fa3297`. The version is aligned at **1.2.0** in four files
+(`gateway/app/__init__.py:12`, `gateway/app/main.py:3781`, `console/package.json:4`, and the
+two root entries of `console/package-lock.json`), but **no tag or GitHub Release exists for
+this version**: the release chain is still blocked at R10 staging prerequisites. This entry is
+the release-to-be record, not a tag announcement.
+
+- **Release CI**: PR #5 (`release/v1.2.0` → `main`) is 8/8 at `d77a8aa` (run `47960654303`);
+  the merge commit `2fa3297` passed the post-merge main push CI 8/8 (run `47965745718`).
+- **Local verification**: self-test **3516 / 40** on Python 3.9.6 and 3.11.18; pytest **166
+  passed**; `git diff --check` clean. The wheel-less tier remains **3307 / 37** with the three
+  named SKIPPED groups.
+- **Production interpreter**: CPython 3.11 only (D1). Python 3.9 remains a CI compatibility
+  tier; AnyIO 4.12.1 keeps CVE-2026-63374 as a recorded, unaccepted residual risk.
+- **No default security switch was turned on**: H5 nonce remains off, card seal remains
+  disabled, and the plugin sandbox remains design-only.
+
+### Security hardening (2026-12-07)
+
+Audit plus remediation of the gateway's P0 security surface, on top of `e5c5395`. The
+engineering record (files, tests, decisions) is `docs/engineering/CHANGELOG.md`, the status
+table is `docs/audit/REMEDIATION_TRACKER.md`, and the 16-section report is
+`docs/audit/FINAL_REMEDIATION_REPORT.md`. This work is included in the `v1.2.0` preparation;
+the release entry does not assert that a tag or deployment exists.
 
 - **Production refuses to start unsafe**: `POPOPX_ENV=production` aggregates every fatal
   finding into one `ConfigError` — missing vault key, admin token under 24 chars, DEBUG
@@ -31,9 +51,9 @@ status table is `docs/audit/REMEDIATION_TRACKER.md`, and the 16-section report i
   an exhausted sender is abandoned instead of retried forever.
 - **Tests and gates**: round 1 raised self-test 3460→3490 checks / 40 groups, wheel-less
   3271→3281 / 37 and pytest 125→148; the RC review round landed at self-test **3516** / 40,
-  wheel-less **3307** / 37 and pytest **158** (40 adapter + 118 dedicated;
-  `gateway/tests/test_security_hardening.py` is 33 cases). CI pins and both READMEs updated in
-  the same change; `.env.example` grows to 70 active keys.
+  wheel-less **3307** / 37 and pytest **166**, including the 8 node-WS/IDNA regressions from
+  `a1bab0f`. CI pins and both READMEs updated in the same change; `.env.example` grows to
+  70 active keys.
 
 ### RC review round (2026-12-07)
 
@@ -54,7 +74,7 @@ status table is `docs/audit/REMEDIATION_TRACKER.md`, and the 16-section report i
   `migrate_secrets` counted a lost optimistic-lock race as success (rowcount 0 now fails as
   `changed_during_migration`).
 - **Dependencies**: `cryptography` 45.0.7 → `>=50.0,<51.0` (clears all seven advisories;
-  cp39-abi3 wheels kept; self-test 3516/40 and pytest 158 on 3.9.6 with 50.0.2).
+  cp39-abi3 wheels kept; self-test 3516/40 and pytest 166 on 3.9.6 with 50.0.2).
   starlette/anyio/python-dotenv fixes require Python ≥3.10 and were not forced on the 3.9 CI
   tier (per-advisory table in the RC report).
 - **Docs**: `docs/security/H5_AUTH_V2.md`, `docs/security/CARD_SEAL_DECISION.md` (seal stays
