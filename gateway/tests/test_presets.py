@@ -333,6 +333,7 @@ def test_official_rotation_package_hands_over_epoch_two_from_epoch_one():
         frame["update"]["env"],
         epoch_one_key,
         material["identity_public"],
+        expected_epoch=2,
     )
     assert json.loads(plaintext)["keyBase64URL"] == b64_url(epoch_two_key)
     opened = [

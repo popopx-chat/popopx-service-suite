@@ -132,8 +132,12 @@ def test_offer_tokens_refuse_tampering_wrong_kind_and_expiry(db):
             call()
         assert str(refused.value) == code
 
+    # Flip the MAC's first character: deterministic corruption, unlike a fixed
+    # suffix that can equal the minted tail and make the tamper a no-op.
+    prefix, body, mac = token.split(".")
+    tampered = prefix + "." + body + "." + ("A" if mac[0] != "A" else "B") + mac[1:]
     refusal("token_bad_signature",
-            lambda: verify_token(db, token[:-2] + "AA", expected_kind="s", now_ms_value=MONDAY))
+            lambda: verify_token(db, tampered, expected_kind="s", now_ms_value=MONDAY))
     refusal("token_wrong_kind",
             lambda: verify_token(db, token, expected_kind="r", now_ms_value=MONDAY))
     refusal("token_expired",

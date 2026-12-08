@@ -3577,7 +3577,15 @@ def create_router(deps: PluginDeps) -> "APIRouter":
         require_read_only(query_mapping(request.query_params))
 
     async def _json_body(request: "Request") -> Dict[str, Any]:
-        raw = await request.body()
+        from app.body_limits import BodyTooLarge, read_bounded
+
+        try:
+            raw = await read_bounded(request, MAX_REQUEST_BODY_BYTES)
+        except BodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413,
+                detail={"error": "body_too_large", "message": str(exc), "plugin": PLUGIN_ID},
+            ) from None
         content_type = ""
         try:
             content_type = request.headers.get("content-type", "") or ""

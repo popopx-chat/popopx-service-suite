@@ -105,6 +105,10 @@ H5_MAX_SKEW_SECONDS = 300          # replay window for verifyH5Auth
 H5_UID_PARAM = "popopx_uid"
 H5_TS_PARAM = "ts"
 H5_SIG_PARAM = "sig"
+#: V2 anti-replay parameter. Named `popopx_nonce`, not `nonce`, so a merchant
+#: page's own `nonce` query parameter can never be mistaken for ours.
+H5_NONCE_PARAM = "popopx_nonce"
+H5_NONCE_HEX_CHARS = 32            # 16 random bytes, lowercase hex
 
 
 class EcoError(Exception):
@@ -866,40 +870,76 @@ def frame_channel_key_update(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def h5_preimage(pairwise_uid: str, timestamp_seconds: int) -> bytes:
+def validate_h5_nonce(nonce: Any) -> str:
+    """V2 nonce: exactly 16 random bytes, lowercase hex.
+
+    Fixed length and alphabet keep the value out of the "is this a URL-encoded
+    blob" question entirely — it is a 32-character token, nothing else. Lowercase
+    is enforced rather than normalised so two spellings can never name the same
+    stored nonce.
+    """
+    text = nonce if isinstance(nonce, str) else ""
+    if len(text) != H5_NONCE_HEX_CHARS or any(ch not in "0123456789abcdef" for ch in text):
+        raise EcoValidationError(
+            "nonce", "expected %d lowercase hex characters, got %r" % (H5_NONCE_HEX_CHARS, nonce)
+        )
+    return text
+
+
+def h5_preimage(pairwise_uid: str, timestamp_seconds: int, nonce: Optional[str] = None) -> bytes:
     """`"uid=<pairwise_uid>&ts=<unix-seconds>"` as UTF-8 (PopopxH5Launcher.swift:128-132).
 
     Not `popopx_uid=` in the preimage even though the *query parameter* is
     `popopx_uid` — the two differ, and a server that "normalises" them starts
     rejecting every phone.
+
+    V2 appends `&nonce=<32 hex>`: the V1 layout is a byte-for-byte prefix and the
+    V1 path passes no nonce, so an existing client's signature verifies exactly
+    as before.
     """
-    return ("uid=%s&ts=%d" % (pairwise_uid, timestamp_seconds)).encode("utf-8")
+    base = "uid=%s&ts=%d" % (pairwise_uid, timestamp_seconds)
+    if nonce is not None:
+        base += "&nonce=%s" % nonce
+    return base.encode("utf-8")
 
 
-def h5_signature(secret_hex: str, pairwise_uid: str, timestamp_seconds: int) -> str:
+def h5_signature(secret_hex: str, pairwise_uid: str, timestamp_seconds: int, nonce: Optional[str] = None) -> str:
     """HMAC-SHA256 keyed on the raw session secret, lowercase hex (:134)."""
     key = bytes.fromhex(validate_secret_hex(secret_hex))
-    return hmac_hex(key, h5_preimage(pairwise_uid, timestamp_seconds))
+    return hmac_hex(key, h5_preimage(pairwise_uid, timestamp_seconds, nonce))
 
 
-def sign_h5_url(url: str, pairwise_uid: str, secret_hex: str, *, timestamp: Optional[int] = None) -> str:
+def sign_h5_url(
+    url: str,
+    pairwise_uid: str,
+    secret_hex: str,
+    *,
+    timestamp: Optional[int] = None,
+    nonce: Optional[str] = None,
+) -> str:
     """Produce the URL the client would produce, for console previews and for the
     urls the gateway embeds in cards.
 
     Parameter order `popopx_uid, ts, sig` is the client's, and any pre-existing
-    copy of those three names is dropped first (PopopxH5Launcher.swift:117-142) so
-    a card author cannot smuggle a `sig=` that survives signing.
+    copy of those names is dropped first (PopopxH5Launcher.swift:117-142) so
+    a card author cannot smuggle a `sig=` that survives signing. The V2
+    `popopx_nonce` parameter is dropped the same way and appended after `sig`
+    when one is supplied; no nonce keeps the V1 output byte-identical.
     """
     ts = timestamp if timestamp is not None else now_seconds()
     uid = validate_pairwise_uid(pairwise_uid)
-    signature = h5_signature(secret_hex, uid, ts)
+    if nonce is not None:
+        nonce = validate_h5_nonce(nonce)
+    signature = h5_signature(secret_hex, uid, ts, nonce)
     base, _, _query = url.partition("?")
     kept = [
         pair
         for pair in (_query.split("&") if _query else [])
-        if pair and pair.split("=", 1)[0] not in (H5_UID_PARAM, H5_TS_PARAM, H5_SIG_PARAM)
+        if pair and pair.split("=", 1)[0] not in (H5_UID_PARAM, H5_TS_PARAM, H5_SIG_PARAM, H5_NONCE_PARAM)
     ]
     kept.extend(["%s=%s" % (H5_UID_PARAM, uid), "%s=%d" % (H5_TS_PARAM, ts), "%s=%s" % (H5_SIG_PARAM, signature)])
+    if nonce is not None:
+        kept.append("%s=%s" % (H5_NONCE_PARAM, nonce))
     return "%s?%s" % (base, "&".join(kept))
 
 
@@ -909,6 +949,7 @@ def verify_h5_auth(
     signature: Any,
     secret_hex: str,
     *,
+    nonce: Optional[str] = None,
     window_seconds: int = H5_MAX_SKEW_SECONDS,
     now: Optional[int] = None,
 ) -> Tuple[bool, str]:
@@ -921,11 +962,22 @@ def verify_h5_auth(
     `hmac.compare_digest`, not `==`: this is a network-facing check on a value an
     attacker controls, and a byte-by-byte early-out turns the window into an
     oracle.
+
+    `nonce=None` (or "") is the V1 check, unchanged. A nonce switches the
+    preimage to the V2 layout; whether the nonce has been *seen before* is the
+    caller's question (it owns the store), not this function's — the signature
+    only proves the holder of the secret minted this uid+ts+nonce triple.
     """
     try:
         uid = validate_pairwise_uid(pairwise_uid)
     except EcoError as exc:
         return False, "uid: %s" % exc.detail
+    text_nonce: Optional[str] = None
+    if nonce is not None and str(nonce) != "":
+        try:
+            text_nonce = validate_h5_nonce(nonce)
+        except EcoError as exc:
+            return False, "nonce: %s" % exc.detail
     if not isinstance(signature, str) or len(signature) != 64:
         return False, "signature: expected 64 hex characters"
     try:
@@ -941,7 +993,9 @@ def verify_h5_auth(
         # Both directions on purpose: a client with a clock 20 minutes ahead would
         # otherwise hand out a signature that stays valid for twice the window.
         return False, "timestamp: outside the %d second window" % window_seconds
-    expected = hmac_sha256(bytes.fromhex(validate_secret_hex(secret_hex)), h5_preimage(uid, ts))
+    expected = hmac_sha256(
+        bytes.fromhex(validate_secret_hex(secret_hex)), h5_preimage(uid, ts, text_nonce)
+    )
     if not hmac.compare_digest(expected, provided):
         return False, "signature: mismatch"
     return True, "ok"
@@ -952,9 +1006,24 @@ def verify_h5_auth(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _seal_field(value: str) -> str:
+    """Escape the separator out of one free-text field.
+
+    Without this, ``id="a|b", title="c"`` and ``id="a", title="b|c"`` produce
+    the same preimage, so a seal could be moved between different cards. No
+    production writer emits seals (``cards.sig_hex`` is NULL today), so the
+    escaped layout has no stored values to stay compatible with.
+    """
+    return value.replace("\\", "\\\\").replace("|", "\\|")
+
+
 def card_seal_preimage(card_id: str, title: str, credits_amount: int, timestamp_ms: int) -> bytes:
-    """The brief's `cardId|title|creditsAmount|timestamp` layout, kept verbatim."""
-    return ("%s|%s|%d|%d" % (card_id, title, credits_amount, timestamp_ms)).encode("utf-8")
+    """The brief's `cardId|title|creditsAmount|timestamp` layout, with the two
+    free-text fields escaped so the four fields parse unambiguously."""
+    return (
+        "%s|%s|%d|%d"
+        % (_seal_field(card_id), _seal_field(title), credits_amount, timestamp_ms)
+    ).encode("utf-8")
 
 
 def seal_card(
@@ -981,8 +1050,19 @@ def seal_card(
 
 
 def verify_card_seal(
-    card: Mapping[str, Any], secret_hex: str, signature: str, timestamp_ms: int, credits_amount: int = 0
+    card: Mapping[str, Any],
+    secret_hex: str,
+    signature: str,
+    timestamp_ms: int,
+    credits_amount: int = 0,
+    max_age_ms: Optional[int] = None,
 ) -> bool:
+    if max_age_ms is not None:
+        # Both directions: a timestamp far in the future is as suspicious as an
+        # old one for a value that acts as a freshness proof.
+        age = now_ms() - int(timestamp_ms)
+        if age < -int(max_age_ms) or age > int(max_age_ms):
+            return False
     key = bytes.fromhex(validate_secret_hex(secret_hex))
     expected = hmac_sha256(
         key, card_seal_preimage(str(card.get("id") or ""), str(card.get("title") or ""), credits_amount, int(timestamp_ms))
@@ -1123,14 +1203,35 @@ def open_envelope(
     envelope: Mapping[str, Any],
     epoch_key: bytes,
     identity_public_key: bytes,
+    expected_epoch: Optional[int] = None,
 ) -> bytes:
     """Verify then decrypt — the same order as `apply` (:623-694), which checks the
     signature before spending any work on decryption, so a forged envelope is
-    rejected without touching the cipher."""
+    rejected without touching the cipher.
+
+    ``expected_epoch`` binds the envelope to the epoch the caller believes the
+    key belongs to. Without it a caller holding an old epoch key accepts an old
+    envelope forever — the signature and the AAD both name the envelope's own
+    epoch, so neither can notice that the key is stale. Callers that know the
+    current epoch (the presets and the rotation paths do) should pass it.
+    """
     lib = _require_crypto()
     if envelope.get("protocol") != ChannelEnvelope.PROTOCOL:
         raise EcoError("envelope_protocol", "expected %r" % ChannelEnvelope.PROTOCOL)
-    epoch = int(envelope["epoch"])
+    epoch_raw = envelope.get("epoch")
+    if isinstance(epoch_raw, bool) or not isinstance(epoch_raw, (int, str)):
+        raise EcoError("epoch_invalid", "envelope.epoch must be an integer")
+    try:
+        epoch = int(epoch_raw)
+    except (TypeError, ValueError) as exc:
+        raise EcoError("epoch_invalid", "envelope.epoch must be an integer") from exc
+    if not 1 <= epoch <= 2**31 - 1:
+        raise EcoError("epoch_invalid", "epoch must be in 1..2**31-1, got %d" % epoch)
+    if expected_epoch is not None and epoch != int(expected_epoch):
+        raise EcoError(
+            "epoch_mismatch",
+            "envelope is for epoch %d but the caller holds epoch %d" % (epoch, int(expected_epoch)),
+        )
     nonce = b64_decode_lenient(envelope["nonce"])
     ciphertext_with_tag = b64_decode_lenient(envelope["ciphertext"])
     signature = b64_decode_lenient(envelope["signature"])
@@ -1382,6 +1483,39 @@ def self_test() -> List[str]:
     )
     check("h5_rejects_uid_swap", not verify_h5_auth("other-uid", ts, signed.rsplit("sig=", 1)[1], secret, now=ts)[0])
 
+    # V2: the nonce extends the preimage and nowhere else. The V1 layout must
+    # stay byte-identical — an existing phone's signature has to keep verifying.
+    nonce = "0123456789abcdef0123456789abcdef"
+    check(
+        "h5_v2_preimage_appends_nonce",
+        h5_preimage(uid, ts, nonce) == b"uid=U-abc_123&ts=1767225600&nonce=0123456789abcdef0123456789abcdef",
+    )
+    check("h5_v2_preimage_leaves_v1_untouched", h5_preimage(uid, ts) == b"uid=U-abc_123&ts=1767225600")
+    v2_sig = h5_signature(secret, uid, ts, nonce)
+    check("h5_v2_signature_differs_from_v1", v2_sig != h5_signature(secret, uid, ts))
+    check("h5_v2_roundtrip", verify_h5_auth(uid, ts, v2_sig, secret, nonce=nonce, now=ts)[0])
+    check(
+        "h5_v2_binds_the_nonce",
+        not verify_h5_auth(uid, ts, v2_sig, secret, nonce=nonce[:-1] + "0", now=ts)[0],
+    )
+    check("h5_v2_rejects_malformed_nonce", not verify_h5_auth(uid, ts, v2_sig, secret, nonce="xyz", now=ts)[0])
+    v2_url = sign_h5_url(
+        "https://s.example.com/redeem?popopx_nonce=%s&id=7" % ("f" * 32),
+        uid,
+        secret,
+        timestamp=ts,
+        nonce=nonce,
+    )
+    check(
+        "h5_v2_url_drops_a_forged_nonce",
+        v2_url.count("popopx_nonce=") == 1 and v2_url.endswith("popopx_nonce=" + nonce),
+    )
+    check(
+        "h5_v1_url_is_byte_identical",
+        sign_h5_url("https://s.example.com/redeem?x=1", uid, secret, timestamp=ts)
+        == "https://s.example.com/redeem?x=1&popopx_uid=%s&ts=%d&sig=%s" % (uid, ts, h5_signature(secret, uid, ts)),
+    )
+
     # Session-secret hex: the client's decoder rule and nothing looser
     # (PopopxEcoModels.swift:891-907). The odd-length case is the one worth a test:
     # `{2,64}` accepts 61 hex characters, the phone's `isMultiple(of: 2)` guard does
@@ -1527,6 +1661,29 @@ def self_test() -> List[str]:
         "card_seal_detects_edit",
         not verify_card_seal({"id": "c-1", "title": "退款", "ut": 1767225600123}, secret, sig, ts_ms, 10),
     )
+    check(
+        "card_seal_fields_cannot_shift_between_id_and_title",
+        card_seal_preimage("a|b", "c", 1, 2) != card_seal_preimage("a", "b|c", 1, 2),
+    )
+    check(
+        "card_seal_backslashes_are_escaped_too",
+        card_seal_preimage("a\\", "b", 1, 2) != card_seal_preimage("a", "\\b", 1, 2),
+    )
+    check(
+        "card_seal_without_a_window_still_accepts_the_old_roundtrip",
+        verify_card_seal({"id": "c-1", "title": "订单", "ut": 1767225600123}, secret, sig, ts_ms, 10),
+    )
+    check(
+        "card_seal_freshness_refuses_a_stale_timestamp",
+        not verify_card_seal(
+            {"id": "c-1", "title": "订单", "ut": 1767225600123}, secret, sig, ts_ms, 10, max_age_ms=60000
+        ),
+    )
+    fresh_sig, fresh_ts = seal_card({"id": "c-2", "title": "新", "ut": now_ms()}, secret, credits_amount=0)
+    check(
+        "card_seal_freshness_accepts_a_fresh_timestamp",
+        verify_card_seal({"id": "c-2", "title": "新", "ut": fresh_ts}, secret, fresh_sig, fresh_ts, 0, max_age_ms=60000),
+    )
 
     return checks
 
@@ -1554,6 +1711,37 @@ def crypto_self_test() -> List[str]:
     if opened != plaintext:
         raise AssertionError("round-trip changed the plaintext")
     checks.append("envelope_roundtrip")
+    if open_envelope(check_channel, envelope, epoch_key, public, expected_epoch=2) != plaintext:
+        raise AssertionError("expected_epoch=2 changed the plaintext")
+    checks.append("envelope_expected_epoch_accepts_the_matching_epoch")
+    try:
+        open_envelope(check_channel, envelope, epoch_key, public, expected_epoch=3)
+        raise AssertionError("a stale epoch key was accepted")
+    except EcoError as exc:
+        if exc.rule != "epoch_mismatch":
+            raise
+        checks.append("rejected_epoch_mismatch")
+    bad_epoch = dict(envelope, epoch=0)
+    try:
+        open_envelope(check_channel, bad_epoch, epoch_key, public)
+        raise AssertionError("epoch 0 was accepted")
+    except EcoError as exc:
+        if exc.rule != "epoch_invalid":
+            raise
+        checks.append("rejected_epoch_out_of_range")
+    fixture = build_fixture()
+    if not open_fixture(dict(fixture)).startswith("opened"):
+        raise AssertionError("the emitted fixture did not round-trip")
+    checks.append("fixture_roundtrip")
+    incomplete = dict(fixture)
+    incomplete.pop("aad")
+    try:
+        open_fixture(incomplete)
+        raise AssertionError("a fixture without aad was accepted")
+    except EcoError as exc:
+        if exc.rule != "fixture_incomplete":
+            raise
+        checks.append("fixture_missing_aad_is_incomplete")
 
     for name, mutation in {
         "wrong_channel": lambda: open_envelope("other-channel", envelope, epoch_key, public),
@@ -1725,7 +1913,13 @@ def open_fixture(fixture: Dict[str, Any], tamper: str = "none") -> str:
     )
     for name, ours, theirs in derived:
         if theirs is None:
-            continue
+            # Skipping the comparison would silently weaken this tool to "the
+            # ciphertext opened", which cannot prove that both implementations
+            # bind the same AAD/preimage. A fixture without them is incomplete.
+            raise EcoError(
+                "fixture_incomplete",
+                "the fixture has no %s to compare against this module's derivation" % name,
+            )
         if b64_std(ours) != b64_std(b64_decode_lenient(theirs)):
             raise EcoError("%s_disagreement" % name, "this module and the fixture derive different bytes")
     return "opened %d bytes; aad and preimage agree" % len(got)

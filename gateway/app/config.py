@@ -20,9 +20,11 @@ echoed back in an error message: :class:`ConfigError` names the *key*.
 
 import base64
 import binascii
+import ipaddress
 import os
 import re
 import stat
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -230,6 +232,162 @@ def _as_host_list(source: Dict[str, str], key: str) -> List[str]:
     return out
 
 
+#: The deployment modes. ``production`` turns the P0-07 checks on; the other
+#: two exist so a laptop, a test suite and a CI runner never have to pretend to
+#: be a production host in order to boot.
+_ENVIRONMENTS = ("development", "production", "test")
+
+#: Cloud metadata endpoints refuse to be reachable from any scheme, even when
+#: an operator explicitly allowed private destinations. Kept in sync with the
+#: runtime SSRF guard in ``app.connectors`` by intent, not by import: this module
+#: is the layer everything imports, so it cannot depend on a connector module.
+_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "192.0.0.192",
+        "168.63.129.16",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "metadata.goog",
+    }
+)
+
+
+def _host_is_loopback(host: str) -> bool:
+    """``localhost`` or a literal loopback address — no DNS, deliberately."""
+    text = (host or "").strip().strip("[]").lower()
+    if not text:
+        return False
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _as_environment(source: Dict[str, str]) -> str:
+    raw = _as_str(source, _ENV_PREFIX + "ENV", "development").lower()
+    if raw not in _ENVIRONMENTS:
+        raise ConfigError("%s must be one of %s" % (_ENV_PREFIX + "ENV", "|".join(_ENVIRONMENTS)))
+    return raw
+
+
+def _as_trusted_proxies(source: Dict[str, str], production: bool) -> List[str]:
+    """The reverse proxies whose ``X-Forwarded-*`` headers uvicorn may believe.
+
+    An empty list is the safe default: no header is trusted, so
+    ``request.client.host`` is the socket peer. ``*`` is refused in every mode
+    (it re-opens the P0-03 spoof), and a default route (prefix length 0) is
+    refused in production because trusting "everything" there is the same bug
+    spelled as a CIDR.
+    """
+    key = _ENV_PREFIX + "TRUSTED_PROXIES"
+    raw = _as_str(source, key)
+    if not raw:
+        return []
+    out: List[str] = []
+    for part in re.split(r"[,\s]+", raw):
+        token = part.strip()
+        if not token:
+            continue
+        if token == "*":
+            raise ConfigError(
+                "%s=* trusts every client's X-Forwarded-For and is refused; list the proxy IPs/CIDRs instead" % key
+            )
+        try:
+            if "/" in token:
+                network = ipaddress.ip_network(token, strict=False)
+                if production and network.prefixlen == 0:
+                    raise ConfigError(
+                        "%s entry %r is the whole internet; list the proxy addresses instead" % (key, token[:40])
+                    )
+                canonical = str(network)
+            else:
+                canonical = str(ipaddress.ip_address(token))
+        except ValueError:
+            raise ConfigError("%s entry %r is not an IP address or CIDR" % (key, token[:40])) from None
+        if canonical not in out:
+            out.append(canonical)
+    if len(out) > 32:
+        raise ConfigError("%s allows at most 32 entries" % key)
+    return out
+
+
+def _as_allowed_hosts(source: Dict[str, str]) -> List[str]:
+    """An allowlist of ``Host:`` header values, ``host`` or ``host:port``.
+
+    A scheme, path, wildcard or query is refused rather than normalised: an
+    operator who believes ``*.example.com`` is enforced and later learns the
+    header was compared as a literal would be relying on a guard that does not
+    guard.
+    """
+    key = _ENV_PREFIX + "ALLOWED_HOSTS"
+    raw = _as_str(source, key)
+    if not raw:
+        return []
+    out: List[str] = []
+    for part in re.split(r"[,\s]+", raw):
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token == "*":
+            raise ConfigError("%s=* disables Host validation and is refused; list the hostnames instead" % key)
+        if "://" in token or "/" in token or "?" in token or "#" in token or "@" in token:
+            raise ConfigError("%s entry %r must be a bare host or host:port" % (key, token[:60]))
+        try:
+            parts = urllib.parse.urlsplit("//" + token)
+            host = parts.hostname or ""
+            port = parts.port  # raises ValueError on a non-numeric port
+        except ValueError:
+            raise ConfigError("%s entry %r has an invalid port" % (key, token[:60])) from None
+        if not host or parts.path:
+            raise ConfigError("%s entry %r must be a bare host or host:port" % (key, token[:60]))
+        if len(host) > 253:
+            raise ConfigError("%s entry %r is too long" % (key, token[:60]))
+        canonical = ("[%s]" % host) if ":" in host else host
+        if port is not None:
+            canonical = "%s:%d" % (canonical, port)
+        if canonical not in out:
+            out.append(canonical)
+    if len(out) > 32:
+        raise ConfigError("%s allows at most 32 entries" % key)
+    return out
+
+
+def _as_vault_keys_old(source: Dict[str, str], active: str) -> List[str]:
+    """Former vault keys, newest first, kept readable during a rotation.
+
+    Each entry must parse as a 32-byte key; the active key is dropped if it
+    appears here, and duplicates are collapsed. Rotation is only safe when the
+    old key stays configured until every row has been re-sealed — dropping it
+    early turns old ciphertext into a loud ``VaultError`` (never plaintext).
+    """
+    from app.vault import parse_vault_key
+
+    key = _ENV_PREFIX + "VAULT_KEYS_OLD"
+    raw = _as_str(source, key)
+    if not raw:
+        return []
+    out: List[str] = []
+    for token in raw.split(","):
+        candidate = token.strip()
+        if not candidate:
+            continue
+        try:
+            parse_vault_key(candidate)
+        except ValueError as exc:
+            raise ConfigError("%s entry is invalid: %s" % (key, exc)) from None
+        if candidate == active or candidate in out:
+            continue
+        out.append(candidate)
+    if len(out) > 4:
+        raise ConfigError("%s allows at most 4 old keys; rotate one at a time" % key)
+    return out
+
+
 def _as_ed25519_public_key(source: Dict[str, str], key: str) -> Optional[bytes]:
     """Decode the official voucher verification key: 32 raw bytes, base64 or hex.
 
@@ -274,6 +432,83 @@ def _as_ed25519_public_key(source: Dict[str, str], key: str) -> Optional[bytes]:
 
 def _as_port(source: Dict[str, str], key: str, default: int) -> int:
     return _as_int(source, key, default, minimum=1, maximum=65535)
+
+
+def _url_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _validate_node_endpoint(ws_url: str, allow_remote: bool, production: bool, warnings: List[str]) -> None:
+    """Refuse a node link that exposes the unauthenticated WS API to a network.
+
+    The chat node binds loopback and its WS API has no authentication at all
+    (documented in the node's own README and in ``agent_bridge``). A gateway
+    pointed at a non-loopback host is therefore the only way that API becomes
+    reachable from another machine, and ``ws://`` would carry it in cleartext.
+    ``wss://`` is accepted only with an explicit opt-in because TLS protects the
+    wire, not the peer: it does not turn an unauthenticated API into an
+    authenticated one.
+    """
+    host = _url_host(ws_url)
+    if not host:
+        return
+    if not host.isascii():
+        # The WebSocket client hands the name to TLS verbatim, and CPython's
+        # ssl applies the IDNA-2003 codec to it (faß.de becomes fass.de), so a
+        # certificate issued for that different name would pass verification.
+        # This is the node-link instance of the AnyIO TLSStream hostname class
+        # (CVE-2026-63374); refusing the raw name keeps the operator on the one
+        # spelling whose certificate check is the one they intend.
+        raise ConfigError(
+            "POPOPX_NODE_WS_URL names non-ASCII host %r: the WebSocket client passes the name to "
+            "TLS verbatim, where CPython applies IDNA-2003 (e.g. faß.de becomes fass.de) and a "
+            "certificate for that different name could validate. Use the ASCII A-label (xn--...) "
+            "form, which every client sends unchanged" % host
+        )
+    if _host_is_loopback(host):
+        return
+    scheme = ws_url.split("://", 1)[0].lower()
+    if scheme == "ws":
+        raise ConfigError(
+            "POPOPX_NODE_WS_URL uses plaintext ws:// to non-loopback host %r: the node API has no "
+            "authentication. Use wss:// behind a trusted TLS terminator and set "
+            "POPOPX_NODE_ALLOW_REMOTE=1, or keep the node on loopback" % host
+        )
+    if not allow_remote:
+        message = (
+            "POPOPX_NODE_WS_URL points at non-loopback host %r; the node API has no authentication and "
+            "wss:// only protects the wire. Set POPOPX_NODE_ALLOW_REMOTE=1 to confirm a trusted TLS "
+            "terminator, or keep the node on loopback" % host
+        )
+        if production:
+            raise ConfigError(message)
+        warnings.append(message)
+
+
+def _validate_rpc_endpoint(url: str, key: str, production: bool) -> None:
+    """Keep a misconfigured RPC URL from becoming a metadata-service fetcher.
+
+    The URL is operator configuration (not user input), so this is a
+    misconfiguration guard rather than an SSRF boundary: literal metadata
+    addresses are refused outright, and production refuses plaintext ``http://``
+    to anything but loopback. Runtime DNS is not pinned here — see P1-03-01.
+    """
+    host = _url_host(url)
+    if not host:
+        raise ConfigError("%s must name a host" % key)
+    if host in _METADATA_HOSTS:
+        raise ConfigError("%s must not point at a cloud metadata endpoint" % key)
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None and (literal.is_link_local or literal.is_multicast or literal.is_unspecified):
+        raise ConfigError("%s must not point at a link-local/multicast address" % key)
+    if production and urllib.parse.urlsplit(url).scheme == "http" and not _host_is_loopback(host):
+        raise ConfigError("%s uses plaintext http:// to a remote host in production; use https://" % key)
 
 
 # ─────────────────────────────────── the config ─────────────────────────────
@@ -325,6 +560,11 @@ class NodeConfig:
     command_timeout_seconds: float = 30.0
     service_requests: bool = True
     send_files: bool = False
+    #: Opt-in for a non-loopback node, which is only defensible as ``wss://``
+    #: behind a trusted TLS terminator: the node API itself has no
+    #: authentication, so TLS protects the wire but proves nothing about the
+    #: peer. Production refuses a remote node without this flag.
+    allow_remote: bool = False
 
 
 @dataclass
@@ -349,16 +589,32 @@ class BillingConfig:
 @dataclass
 class Config:
     node: NodeConfig
+    #: ``development`` | ``production`` | ``test``; ``production`` turns the
+    #: P0-07 startup refusals on (vault key, DEBUG logging, remote node, …).
+    environment: str
+    #: Reverse proxies whose ``X-Forwarded-For`` uvicorn may believe. Empty
+    #: means "trust nobody": uvicorn runs with ``proxy_headers=False``.
+    trusted_proxies: List[str]
+    #: ``Host:`` header allowlist. Empty disables Host validation in
+    #: development and is derived from ``PUBLIC_BASE_URL`` in production.
+    allowed_hosts: List[str]
     gateway_host: str
     gateway_port: int
     public_base_url: str
     admin_token: str
     h5_server_secret: str
+    #: V2 anti-replay rollout lever: when true, `/h5` refuses a signature with
+    #: no one-shot nonce. Off by default so shipped iOS clients (which never
+    #: send one) keep working until they are upgraded.
+    h5_require_nonce: bool
     db_path: Path
     service_name: str
     service_full_name: str
     service_id: str
     vault_key: str
+    #: Former vault keys, newest first; they keep old ciphertext readable while
+    #: a rotation re-seals it under ``vault_key``.
+    vault_keys_old: List[str]
     billing: BillingConfig
     plugins: PluginToggles
     ai_base_url: str
@@ -395,8 +651,9 @@ class Config:
     def redacted_summary(self) -> str:
         """One line for the boot banner. No secret appears in it, ever."""
         return (
-            "node=%s listen=%s:%d public=%s db=%s plugins=%s billing=%s"
+            "env=%s node=%s listen=%s:%d public=%s db=%s plugins=%s billing=%s proxied=%s"
             % (
+                self.environment,
                 self.node.ws_url,
                 self.gateway_host,
                 self.gateway_port,
@@ -404,6 +661,7 @@ class Config:
                 self.db_path,
                 ",".join(self.plugins.enabled) or "(none)",
                 "voucher-required" if self.billing.require_voucher else "open",
+                str(len(self.trusted_proxies)),
             )
         )
 
@@ -513,6 +771,11 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     keywords = _as_str(source, _ENV_PREFIX + "ALERT_RESOLVE_KEYWORDS", "确认,已处理,ack,resolve")
     resolve_keywords = [k.strip().lower() for k in keywords.split(",") if k.strip()]
 
+    environment = _as_environment(source)
+    production = environment == "production"
+    trusted_proxies = _as_trusted_proxies(source, production)
+    allowed_hosts = _as_allowed_hosts(source)
+
     vault_key = _as_str(source, _ENV_PREFIX + "VAULT_KEY")
     if vault_key:
         from app.vault import parse_vault_key
@@ -521,25 +784,42 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             parse_vault_key(vault_key)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
+    vault_keys_old = _as_vault_keys_old(source, vault_key)
+    if vault_keys_old and not vault_key:
+        raise ConfigError(
+            "POPOPX_VAULT_KEYS_OLD is set but POPOPX_VAULT_KEY is empty: old keys are "
+            "only readable through an active vault key. Set the active key, or remove "
+            "the old entries"
+        )
+
+    node_ws_url = _as_url(source, _ENV_PREFIX + "NODE_WS_URL", "ws://127.0.0.1:5225", ["ws", "wss"])
+    node_allow_remote = _as_bool(source, _ENV_PREFIX + "NODE_ALLOW_REMOTE", False)
+    _validate_node_endpoint(node_ws_url, node_allow_remote, production, warnings)
 
     config = Config(
         node=NodeConfig(
-            ws_url=_as_url(source, _ENV_PREFIX + "NODE_WS_URL", "ws://127.0.0.1:5225", ["ws", "wss"]),
+            ws_url=node_ws_url,
             reconnect_seconds=_as_float(source, _ENV_PREFIX + "NODE_RECONNECT_SECONDS", 3.0, minimum=0.2),
             command_timeout_seconds=_as_float(source, _ENV_PREFIX + "NODE_COMMAND_TIMEOUT_SECONDS", 30.0, minimum=1.0),
             service_requests=_as_bool(source, _ENV_PREFIX + "NODE_SERVICE_REQUESTS", True),
             send_files=_as_bool(source, _ENV_PREFIX + "NODE_SEND_FILES", False),
+            allow_remote=node_allow_remote,
         ),
+        environment=environment,
+        trusted_proxies=trusted_proxies,
+        allowed_hosts=allowed_hosts,
         gateway_host=_as_str(source, _ENV_PREFIX + "GATEWAY_HOST", "0.0.0.0"),
         gateway_port=_as_port(source, _ENV_PREFIX + "GATEWAY_PORT", 8080),
         public_base_url=public_base_url,
         admin_token=admin_token,
         h5_server_secret=_as_str(source, _ENV_PREFIX + "H5_SERVER_SECRET"),
+        h5_require_nonce=_as_bool(source, _ENV_PREFIX + "H5_REQUIRE_NONCE", False),
         db_path=db_path,
         service_name=_as_str(source, _ENV_PREFIX + "SERVICE_NAME", "POPOPX 服务号"),
         service_full_name=_as_str(source, _ENV_PREFIX + "SERVICE_FULL_NAME", "POPOPX Service Account"),
         service_id=_as_str(source, _ENV_PREFIX + "SERVICE_ID", "popopx.official"),
         vault_key=vault_key,
+        vault_keys_old=vault_keys_old,
         billing=billing,
         plugins=plugins,
         ai_base_url=_as_url(source, _ENV_PREFIX + "AI_BASE_URL", "https://api.openai.com/v1", ["http", "https"]),
@@ -572,6 +852,45 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         warnings=warnings,
     )
+
+    _validate_rpc_endpoint(config.web3_evm_rpc_url, "POPOPX_WEB3_EVM_RPC_URL", production)
+    _validate_rpc_endpoint(config.web3_solana_rpc_url, "POPOPX_WEB3_SOLANA_RPC_URL", production)
+
+    if production:
+        # P0-01/P0-07: production has no "vault off" state. Silent plaintext at
+        # rest is the failure this refusal exists to make impossible; the
+        # development default stays permissive so a laptop and CI still boot.
+        if not config.vault_key:
+            raise ConfigError(
+                "POPOPX_ENV=production requires POPOPX_VAULT_KEY (32 bytes, base64 or hex). "
+                "Without it secrets would be stored in plaintext; generate one with: "
+                "openssl rand -base64 32"
+            )
+        if config.log_level == "DEBUG":
+            raise ConfigError(
+                "POPOPX_LOG_LEVEL=DEBUG is refused in production: DEBUG logs message bodies, "
+                "which include pairwise uids and signatures"
+            )
+        if 0 < len(config.h5_server_secret.encode("utf-8")) < _MIN_FALLBACK_KEY_BYTES:
+            raise ConfigError(
+                "POPOPX_H5_SERVER_SECRET is %d bytes in production; privacy_sso refuses to mint from "
+                "a key under %d bytes. Set a longer secret or leave it empty"
+                % (len(config.h5_server_secret.encode("utf-8")), _MIN_FALLBACK_KEY_BYTES)
+            )
+        if config.public_base_url.lower().startswith("http://") and not _host_is_loopback(
+            _url_host(config.public_base_url)
+        ):
+            config.warnings.append(
+                "POPOPX_ENV=production serves POPOPX_PUBLIC_BASE_URL over plaintext http://; "
+                "H5 signatures and links are exposed to the network. Use https:// for anything "
+                "beyond a loopback pairing"
+            )
+        if not config.trusted_proxies:
+            config.warnings.append(
+                "POPOPX_ENV=production with POPOPX_TRUSTED_PROXIES empty: X-Forwarded-* headers are "
+                "ignored and rate limits see the proxy's socket address. Set the proxy IPs/CIDRs "
+                "when one is in front"
+            )
 
     # A webhook URL without the HMAC secret means the merchant cannot tell a
     # real booking request from a forged one, and a secret without a URL means
@@ -811,6 +1130,8 @@ def self_test() -> List[str]:
     check("an_http_origin_is_allowed_for_loopback_pairing", load({"POPOPX_PUBLIC_BASE_URL": "http://127.0.0.1:8080"}).public_base_url == "http://127.0.0.1:8080")
     check("the_h5_origin_never_keeps_a_trailing_slash", load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test/"}).h5_origin == "https://eco.example.test")
     check("the_h5_server_secret_is_stripped_not_resized", load({"POPOPX_H5_SERVER_SECRET": "  s3cret  "}).h5_server_secret == "s3cret")
+    check("h5_require_nonce_defaults_off", load({}).h5_require_nonce is False)
+    check("h5_require_nonce_reads_the_flag", load({"POPOPX_H5_REQUIRE_NONCE": "1"}).h5_require_nonce is True)
 
     # ── 2b. the vault key: optional, but never a half-valid one ─────────────
     check("the_vault_is_off_by_default", load({"POPOPX_VAULT_KEY": None}).vault_key == "")

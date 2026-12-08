@@ -483,7 +483,9 @@ class PluginDeps:
         `vault_for`, so calling it per request does not rebuild the cipher."""
         from app.vault import vault_for
 
-        return vault_for(self.config.vault_key)
+        return vault_for(
+            self.config.vault_key, getattr(self.config, "vault_keys_old", ())
+        )
 
     def require(self) -> GateDecision:
         """The one-line guard a route body starts with."""

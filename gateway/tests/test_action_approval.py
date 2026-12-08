@@ -87,7 +87,11 @@ def test_forged_or_unsigned_receipts_execute_nothing_and_keep_the_card_pending(d
 
     real = issued["receipt"]
     body_part, _, signature_part = real[len(approval.RECEIPT_PREFIX):].partition(".")
-    tampered = approval.RECEIPT_PREFIX + body_part[:-2] + "AA" + "." + signature_part
+    tampered = (
+        approval.RECEIPT_PREFIX
+        + ("A" if body_part[0] != "A" else "B") + body_part[1:]
+        + "." + signature_part
+    )
     with pytest.raises(approval.ApprovalError):
         gate.confirm(tampered, execute=lambda: calls.append(1), now_ms_value=NOW)
 

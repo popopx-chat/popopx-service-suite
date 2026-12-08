@@ -2168,7 +2168,7 @@ async def handle_inbound(deps: PluginDeps, message: "InboundMessage") -> bool:
         # Ours by prefix, unknown by verb. Claimed anyway: falling through to the
         # merchant's handler would turn a typo in this module into an AI reply that
         # quotes an internal payload back at someone.
-        LOG.warning("alert callback with unknown verb: %r", truncate_for_card(payload, 60, marker="…"))
+        LOG.warning("alert callback with unknown verb (%d bytes)", len(payload))
         return True
     verb, argument = parsed
     contact_id = int(getattr(message, "contact_id", 0) or 0)
@@ -2266,8 +2266,12 @@ def create_router(deps: PluginDeps) -> "APIRouter":
         Starlette caches the body after the first read, so the JSON parse below
         sees the same bytes the HMAC did — not a second read that could differ.
         """
+        from app.body_limits import BodyTooLarge, read_bounded
+
         try:
-            raw = await request.body()
+            raw = await read_bounded(request, MAX_WEBHOOK_BYTES)
+        except BodyTooLarge:
+            return b"", json_response(413, {"ok": False, "detail": "body over %d bytes" % MAX_WEBHOOK_BYTES})
         except Exception as exc:  # noqa: BLE001 - a broken body read is a client error
             return b"", json_response(400, {"ok": False, "detail": "body could not be read: %s" % type(exc).__name__})
         if len(raw) > MAX_WEBHOOK_BYTES:

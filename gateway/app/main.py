@@ -120,9 +120,21 @@ from app.agent_bridge import (
     parse_inbound_text,
 )
 from app.billing_service import BillingError, BillingService
+# Module-level, unlike http_security/security_checks: these names appear in the
+# exception-handler annotations of create_app, and FastAPI resolves annotations
+# against the module globals (see `unresolvable_route_annotations`). This module
+# is stdlib-only, so the wheel-less self-test can still import it.
+from app.body_limits import (
+    BODY_LIMIT_JSON,
+    BODY_LIMIT_WEBHOOK,
+    BodyReadError,
+    BodyTooLarge,
+    read_bounded,
+)
 from app.config import Config, ConfigError, load_config
 from app.crypto_service import (
     ECO_MARKER,
+    H5_NONCE_PARAM,
     H5_SIG_PARAM,
     H5_TS_PARAM,
     H5_UID_PARAM,
@@ -237,6 +249,13 @@ OUTBOX_MAX_ATTEMPTS = 8
 #: backlog drained after an outage cannot starve the inbound handler of the
 #: event loop for longer than a second or two.
 OUTBOX_BATCH = 25
+
+#: An `in_flight` claim older than this is treated as lost to a crash and the
+#: row is put back on the queue (attempts are preserved, so a row that keeps
+#: killing the process still reaches OUTBOX_MAX_ATTEMPTS and is abandoned).
+#: Ten minutes is far above one command timeout (30 s default), so a live
+#: delivery is never requeued under the worker's feet.
+OUTBOX_IN_FLIGHT_STALE_MS = 10 * 60 * 1000
 
 #: Worker cadence, in seconds.
 OUTBOX_INTERVAL_SECONDS = 1.0
@@ -595,7 +614,7 @@ class EcoService:
         self.db = db
         self.billing = billing
         self.bridge = bridge
-        self.vault: SecretBox = vault_for(config.vault_key)
+        self.vault: SecretBox = vault_for(config.vault_key, config.vault_keys_old)
         self.service_id = str(config.service_id or "popopx.service")
         self.public_base = normalize_base_url(config.public_base_url)
         self.outbox_interval = max(0.05, float(outbox_interval))
@@ -1471,6 +1490,41 @@ class EcoService:
         )
         return [row_dict(row) for row in rows]
 
+    def requeue_stale_outbox(self, *, stale_after_ms: int = OUTBOX_IN_FLIGHT_STALE_MS) -> int:
+        """Recover claims left behind by a crash; returns the rows touched.
+
+        A drain claims a row (`queued` → `in_flight`) before awaiting the node.
+        A process that dies in that window used to leave the row `in_flight`
+        forever: no drain would ever look at it again. The claim timestamp tells
+        a lost claim apart from one being worked on RIGHT NOW, which no
+        time-since-insert could. Attempts are preserved so a row that reliably
+        crashes the sender is abandoned after the same cap as a failing send;
+        a NULL timestamp means the row was claimed by pre-v4 code, and after
+        the upgrade restart any such row is stale by definition.
+        """
+        cutoff = now_ms() - int(stale_after_ms)
+        abandoned = self.db.execute(
+            "UPDATE outbox SET status = 'abandoned', claimed_at_ms = NULL, last_error = ?"
+            " WHERE status = 'in_flight'"
+            " AND (claimed_at_ms IS NULL OR claimed_at_ms <= ?)"
+            " AND attempts >= ?",
+            ("claim lost to a crash; attempts exhausted", cutoff, OUTBOX_MAX_ATTEMPTS),
+        )
+        requeued = self.db.execute(
+            "UPDATE outbox SET status = 'queued', claimed_at_ms = NULL"
+            " WHERE status = 'in_flight'"
+            " AND (claimed_at_ms IS NULL OR claimed_at_ms <= ?)"
+            " AND attempts < ?",
+            (cutoff, OUTBOX_MAX_ATTEMPTS),
+        )
+        if requeued or abandoned:
+            LOG.warning(
+                "outbox: recovered %d stale in_flight row(s), abandoned %d",
+                int(requeued or 0),
+                int(abandoned or 0),
+            )
+        return int(requeued or 0) + int(abandoned or 0)
+
     def outbox_stats(self) -> Dict[str, Any]:
         rows = self.db.query("SELECT status, COUNT(*) AS n, MIN(ts_ms) AS oldest FROM outbox GROUP BY status")
         out = {"queued": 0, "in_flight": 0, "sent": 0, "failed": 0, "abandoned": 0, "oldest_queued_ms": 0}
@@ -1492,6 +1546,9 @@ class EcoService:
         abandoned rather than retried forever.
         """
         tally = {"sent": 0, "queued": 0, "failed": 0, "skipped": 0}
+        # Before anything else, and even while the node is down: a crash-orphaned
+        # claim must return to `queued` so the row is visible to the next drain.
+        self.requeue_stale_outbox()
         if not self.bridge_connected():
             return tally
         for row in self.queued_frames(limit):
@@ -1505,8 +1562,9 @@ class EcoService:
                 tally["failed"] += 1
                 continue
             claimed = self.db.execute(
-                "UPDATE outbox SET status = 'in_flight', attempts = attempts + 1 WHERE id = ? AND status = 'queued'",
-                (outbox_id,),
+                "UPDATE outbox SET status = 'in_flight', attempts = attempts + 1, claimed_at_ms = ?"
+                " WHERE id = ? AND status = 'queued'",
+                (now_ms(), outbox_id),
             )
             if int(claimed or 0) != 1:
                 tally["skipped"] += 1
@@ -1527,14 +1585,17 @@ class EcoService:
                 )
                 tally["sent"] += 1
             elif result.error == "node_unreachable":
-                self.db.execute("UPDATE outbox SET status = 'queued' WHERE id = ?", (outbox_id,))
+                self.db.execute(
+                    "UPDATE outbox SET status = 'queued', claimed_at_ms = NULL WHERE id = ?",
+                    (outbox_id,),
+                )
                 tally["queued"] += 1
             else:
                 again = self.db.query_one("SELECT attempts FROM outbox WHERE id = ?", (outbox_id,))
                 attempts = int(row_dict(again or {}).get("attempts") or 1)
                 status = "abandoned" if attempts >= OUTBOX_MAX_ATTEMPTS else "queued"
                 self.db.execute(
-                    "UPDATE outbox SET status = ?, last_error = ? WHERE id = ?",
+                    "UPDATE outbox SET status = ?, last_error = ?, claimed_at_ms = NULL WHERE id = ?",
                     (status, str(result.error or "failed")[:400], outbox_id),
                 )
                 tally["failed"] += 1
@@ -2355,8 +2416,16 @@ class EcoService:
         authorise two different pages with one signature *or* to protect a path
         from tampering. A merchant who needs per-page authorisation must check the
         page's own entitlement after `verifyH5Auth` returns.
+
+        When `POPOPX_H5_REQUIRE_NONCE` is on, the minted URL also carries a
+        one-shot `popopx_nonce`; the URL is then single-use, which is the point
+        of turning the flag on. With the flag off the output is the V1 URL,
+        byte-identical to the one shipped clients already verify.
         """
-        return sign_h5_url(self.public_url(path), session.pairwise_uid, session.secret_hex)
+        nonce = secrets.token_hex(16) if self.config.h5_require_nonce else None
+        return sign_h5_url(
+            self.public_url(path), session.pairwise_uid, session.secret_hex, nonce=nonce
+        )
 
     def h5_url_for_contact(self, contact_id: int, path: str) -> str:
         """`h5_url` by contact id, for the console and for a plugin's webhook body.
@@ -2377,7 +2446,37 @@ class EcoService:
         pairs = dict(pair.split("=", 1) for pair in query.split("&") if "=" in pair)
         return h5_query_params(pairs)
 
-    def verify_h5_request(self, uid: Any, timestamp: Any, signature: Any) -> Dict[str, Any]:
+    #: Nonces older than this are pruned on the next successful consume. One
+    #: hour is 12× the ±300 s signature window: no nonce within the window can
+    #: have been pruned yet, so the store can never forget a nonce early.
+    _H5_NONCE_RETENTION_MS = 3_600_000
+
+    def _consume_h5_nonce(self, pairwise_uid: str, nonce: str) -> bool:
+        """Atomically record `nonce`; False when it was already used.
+
+        The primary key is the concurrency guard: `BEGIN IMMEDIATE` serialises
+        writers, the first INSERT wins, and the second raises IntegrityError
+        instead of overwriting. The prune runs in the same transaction so an
+        aborted consume leaves no trace.
+        """
+        now = now_ms()
+        try:
+            with self.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "INSERT INTO h5_auth_nonces (nonce, pairwise_uid, created_at_ms) VALUES (?, ?, ?)",
+                    (nonce, pairwise_uid, now),
+                )
+                conn.execute(
+                    "DELETE FROM h5_auth_nonces WHERE created_at_ms < ?",
+                    (now - self._H5_NONCE_RETENTION_MS,),
+                )
+        except sqlite3.IntegrityError:
+            return False
+        return True
+
+    def verify_h5_request(
+        self, uid: Any, timestamp: Any, signature: Any, nonce: Any = ""
+    ) -> Dict[str, Any]:
         """`POST /api/v1/verifyH5Auth` — the shared-secret check for an H5 page.
 
         Looks the session up *by uid* rather than by contact: the whole point of
@@ -2390,7 +2489,16 @@ class EcoService:
         difference matters to the operator debugging why one phone stopped working,
         and it cannot be forged by an attacker because the reason string names no
         secret.
+
+        A `popopx_nonce` switches the check to V2: the signature must cover it
+        and it is consumed exactly once. Empty keeps the V1 check, which is what
+        every shipped iOS client sends; `POPOPX_H5_REQUIRE_NONCE=1` refuses the
+        empty case instead ("nonce: required") so the operator controls when
+        V1 support retires.
         """
+        text_nonce = str(nonce or "").strip()
+        if not text_nonce and self.config.h5_require_nonce:
+            return {"ok": True, "valid": False, "reason": "nonce: required"}
         row = self.db.query_one(
             "SELECT pairwise_uid, contact_id, service_id, secret_hex, revoked FROM eco_sessions WHERE pairwise_uid = ?",
             (str(uid or ""),),
@@ -2400,7 +2508,11 @@ class EcoService:
         session = self._session_from_row(row)
         if session.revoked:
             return {"ok": True, "valid": False, "reason": "revoked", "contact_id": session.contact_id}
-        valid, reason = verify_h5_auth(uid, timestamp, signature, session.secret_hex)
+        valid, reason = verify_h5_auth(
+            uid, timestamp, signature, session.secret_hex, nonce=text_nonce or None
+        )
+        if valid and text_nonce and not self._consume_h5_nonce(session.pairwise_uid, text_nonce):
+            valid, reason = False, "nonce: replay"
         body: Dict[str, Any] = {
             "ok": True,
             "valid": bool(valid),
@@ -2569,7 +2681,12 @@ class InboundRouter:
             request_id = int(request.get("contact_request_id") or request.get("contactRequestId") or 0)
             display = str(request.get("display_name") or request.get("displayName") or "")
         if request_id <= 0:
-            LOG.warning("contact request without an id: %r", dict(body or {}))
+            # Keys only: the frame can carry a display name and a message body,
+            # both of which are user data the log must not retain.
+            LOG.warning(
+                "contact request without an id (top-level keys: %s)",
+                ",".join(sorted(str(key) for key in (body or {}).keys())) or "none",
+            )
             return
         if not self.auto_accept():
             LOG.info("contact request %d (%s) left for the console", request_id, display)
@@ -3153,7 +3270,7 @@ class Gateway:
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
-            vault=vault_for(config.vault_key),
+            vault=vault_for(config.vault_key, config.vault_keys_old),
             menu_sink=self.eco.store_menu,
         )
         self.gate = PluginGate(config, self.billing, self.eco.bridge_connected)
@@ -3636,7 +3753,13 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             "FastAPI is not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first (%s)" % exc
         ) from None
 
+    from app.http_security import H5_CSP, HostOriginMiddleware, console_csp
+    from app.security_checks import assert_production_ready
+
     cfg = config if config is not None else load_config()
+    # The aggregate production pass runs before the database is opened: a
+    # misconfigured production boot should not have touched the file first.
+    assert_production_ready(cfg)
     gw = gateway if gateway is not None else Gateway(cfg)
     gw.mount_plugins()
 
@@ -3698,7 +3821,16 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         `EcoLimits.card_title_chars` would be two sources of truth about the same
         limit.
         """
-        raw = await request.body()
+        try:
+            raw = await read_bounded(request, BODY_LIMIT_JSON)
+        except BodyTooLarge:
+            raise GatewayError(
+                413,
+                "body_too_large",
+                "a JSON request body may not exceed %d bytes" % BODY_LIMIT_JSON,
+            ) from None
+        except BodyReadError as exc:
+            raise bad_request("body_unreadable", str(exc)) from None
         if not raw:
             return {}
         try:
@@ -3881,6 +4013,18 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         LOG.exception("database error")
         return JSONResponse({"ok": False, "error": "database_error", "detail": str(exc)}, status_code=500)
 
+    @app.exception_handler(BodyTooLarge)
+    async def _body_too_large(_request: Request, exc: BodyTooLarge) -> JSONResponse:
+        return JSONResponse(
+            {"ok": False, "error": "body_too_large", "detail": str(exc)}, status_code=413
+        )
+
+    @app.exception_handler(BodyReadError)
+    async def _body_unreadable(_request: Request, exc: BodyReadError) -> JSONResponse:
+        return JSONResponse(
+            {"ok": False, "error": "body_unreadable", "detail": str(exc)}, status_code=400
+        )
+
     # ── auth ────────────────────────────────────────────────────────────────
 
     @app.middleware("http")
@@ -3996,6 +4140,11 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             )
         return response
 
+    # Added last so Starlette inserts it outside `admin_gate`: Host and Origin
+    # are checked before any credential is looked at, and every response gets
+    # the security headers, including the 401/403 bodies the gate writes.
+    app.add_middleware(HostOriginMiddleware, config=cfg)
+
     # ── public surface ──────────────────────────────────────────────────────
 
     @app.get("/healthz")
@@ -4035,7 +4184,8 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         uid = body.get("popopx_uid") or body.get("uid") or query.get(H5_UID_PARAM) or ""
         timestamp = body.get("ts") or query.get(H5_TS_PARAM) or ""
         signature = body.get("sig") or body.get("signature") or query.get(H5_SIG_PARAM) or ""
-        result = gw.eco.verify_h5_request(uid, timestamp, signature)
+        nonce = body.get(H5_NONCE_PARAM) or query.get(H5_NONCE_PARAM) or ""
+        result = gw.eco.verify_h5_request(uid, timestamp, signature, nonce)
         return JSONResponse(result, status_code=200 if result.get("valid") else 401)
 
     @app.post("/api/v1/workflows/trigger")
@@ -4083,7 +4233,11 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 " installed (gateway/app/static/index.html is missing). The API is live at /api/v1/.</p>",
                 status_code=200,
             )
-        return FileResponse(index, media_type="text/html; charset=utf-8")
+        response = FileResponse(index, media_type="text/html; charset=utf-8")
+        # Hash-based CSP over the shipped bytes: the two inline scripts keep
+        # working, anything injected later does not, and `eval` is never needed.
+        response.headers["Content-Security-Policy"] = console_csp(index)
+        return response
 
     @app.get("/h5/{article_id}", include_in_schema=False)
     async def h5_page(article_id: str, request: Request) -> HTMLResponse:
@@ -4106,15 +4260,24 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         (`POST /api/v1/contacts/{id}/handshake` with `rotate`).
         """
         uid, timestamp, signature = h5_query_params(dict(request.query_params))
-        verdict = gw.eco.verify_h5_request(uid, timestamp, signature)
+        nonce = request.query_params.get(H5_NONCE_PARAM, "")
+        verdict = gw.eco.verify_h5_request(uid, timestamp, signature, nonce)
         article = gw.eco.get_article(article_id)
+
+        def h5_response(content: str, status_code: int = 200) -> Any:
+            response = HTMLResponse(content, status_code=status_code)
+            # The shell is script-free, so the strict policy costs it nothing;
+            # a merchant page that adds its own script must send its own CSP.
+            response.headers["Content-Security-Policy"] = H5_CSP
+            return response
+
         if not verdict.get("valid"):
-            return HTMLResponse(_h5_shell(article_id, "", "签名无效或已过期", error=str(verdict.get("reason") or "invalid")), status_code=401)
+            return h5_response(_h5_shell(article_id, "", "签名无效或已过期", error=str(verdict.get("reason") or "invalid")), 401)
         if article is None:
-            return HTMLResponse(_h5_shell(article_id, "", "内容不存在", error="article_not_found"), status_code=404)
+            return h5_response(_h5_shell(article_id, "", "内容不存在", error="article_not_found"), 404)
         title = str(article.get("title") or article_id)
         body = str(article.get("body") or "")
-        return HTMLResponse(_h5_shell(article_id, body, title))
+        return h5_response(_h5_shell(article_id, body, title))
 
     # ── status and node ─────────────────────────────────────────────────────
 
@@ -4927,7 +5090,8 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def outbox_retry(outbox_id: int, request: Request) -> Dict[str, Any]:
         admin_required(request)
         changed = gw.db.execute(
-            "UPDATE outbox SET status = 'queued', attempts = 0, last_error = NULL WHERE id = ? AND status IN ('failed','abandoned')",
+            "UPDATE outbox SET status = 'queued', attempts = 0, last_error = NULL, claimed_at_ms = NULL"
+            " WHERE id = ? AND status IN ('failed','abandoned')",
             int(outbox_id),
         )
         return {"ok": int(changed or 0) > 0, "outbox_id": int(outbox_id)}
@@ -5334,7 +5498,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def connector_payment_webhook(request: Request) -> Dict[str, Any]:
         """A provider's settlement event: HMAC over the exact bytes, no admin token."""
 
-        raw = await request.body()
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
         return gw.payment.handle_webhook(raw, request.headers)
 
     @app.post("/api/v1/admin/connectors/payment/refund")
@@ -5346,7 +5510,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         """
 
         admin_required(request, root_only=True)
-        raw = await request.body()
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
         return gw.payment.handle_refund(raw, request.headers)
 
     @app.post("/api/v1/connectors/commerce/skus")
@@ -5413,7 +5577,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def connector_commerce_webhook(request: Request) -> Dict[str, Any]:
         """Shopify / WooCommerce status sync: provider HMAC, one-way transitions."""
 
-        raw = await request.body()
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
         return gw.commerce.handle_provider_webhook(raw, request.headers)
 
     @app.post("/api/v1/connectors/docs/receivers")
@@ -6086,6 +6250,7 @@ def self_test() -> List[str]:
     """Returns the list of passed check names; raises `AssertionError` on the first failure."""
     import importlib.util
     import tempfile
+    from dataclasses import replace as _replace
 
     # Opaque invite links are the one protocol surface that cannot be faked here:
     # `invite_link` seals with the real ChaCha20-Poly1305. On an interpreter
@@ -6632,6 +6797,35 @@ def self_test() -> List[str]:
         stale = eco.verify_h5_request(params[0], int(params[1]) - 10_000, params[2])
         check("verify_h5_rejects_a_stale_timestamp",
               not stale["valid"] and "window" in str(stale["reason"]))
+
+        # H5 V2 (schema v5): a nonce is bound by the signature and consumed
+        # exactly once; the V1 triple keeps verifying while the require flag is
+        # off, which is what keeps shipped iOS clients working.
+        nonce = "0123456789abcdef0123456789abcdef"
+        nonce_url = sign_h5_url(
+            eco.public_url("/h5/intro"), rotated.pairwise_uid, rotated.secret_hex, nonce=nonce
+        )
+        check("a_v2_url_carries_the_nonce", ("%s=%s" % (H5_NONCE_PARAM, nonce)) in nonce_url)
+        v2_params = eco.h5_params_from_url(nonce_url)
+        first = eco.verify_h5_request(*v2_params, nonce)
+        check("a_v2_signature_verifies_once", first["valid"])
+        replay = eco.verify_h5_request(*v2_params, nonce)
+        check("a_replayed_nonce_is_refused",
+              not replay["valid"] and replay["reason"] == "nonce: replay")
+        check("a_v2_signature_does_not_verify_as_v1",
+              not eco.verify_h5_request(*v2_params)["valid"])
+        check("a_v1_signature_still_verifies_with_the_flag_off", eco.verify_h5_request(*params)["valid"])
+        flagged = EcoService(
+            _replace(config, h5_require_nonce=True), db, billing, bridge,
+            identity_factory=_fake_identity, sealer=_fake_seal,
+        )
+        check("the_require_flag_refuses_a_v1_request",
+              flagged.verify_h5_request(*params)["reason"] == "nonce: required")
+        flagged_url = flagged.h5_url(rotated, "/h5/intro")
+        check("the_require_flag_mints_a_nonce", ("%s=" % H5_NONCE_PARAM) in flagged_url)
+        flagged_nonce = flagged_url.rsplit("%s=" % H5_NONCE_PARAM, 1)[1]
+        check("a_minted_nonce_verifies_under_the_flag",
+              flagged.verify_h5_request(*flagged.h5_params_from_url(flagged_url), flagged_nonce)["valid"])
         check("public_url_is_absolute_and_unsigned",
               eco.public_url("/x") == "https://eco.example.test/x" and "sig=" not in eco.public_url("/x"))
         raises("h5_url_for_contact_needs_a_session", GatewayError, lambda: eco.h5_url_for_contact(9999, "/h5/x"))
@@ -8094,6 +8288,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--check-routes", action="store_true", help="verify every admin route is token-guarded, then exit")
     parser.add_argument("--print-routes", action="store_true", help="print the route table and exit")
     parser.add_argument("--migrate-secrets", action="store_true", help="seal every plaintext secret with POPOPX_VAULT_KEY and exit")
+    parser.add_argument("--migrate-dry-run", action="store_true", help="with --migrate-secrets: report what would change, write nothing")
     args = parser.parse_args(argv)
 
     if args.migrate_secrets:
@@ -8111,20 +8306,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 3
         database = Database(config.db_path)
+        dry_run = bool(args.migrate_dry_run)
+        backup_path = None
+        if not dry_run:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            backup_path = database.backup_to(
+                Path("%s.pre-vault-migration-%s-%06d.bak" % (config.db_path, stamp, time.time_ns() // 1000 % 1000000))
+            )
         try:
-            report = migrate_secrets(database, SecretBox(config.vault_key))
+            report = migrate_secrets(
+                database,
+                SecretBox(config.vault_key, config.vault_keys_old),
+                dry_run=dry_run,
+            )
         except VaultError as exc:
             sys.stderr.write("migration refused: %s\n" % exc)
             return 1
         for row in report["tables"]:
             sys.stdout.write(
-                "%-24s %-22s sealed=%-4d already-sealed-or-empty=%-4d errors=%d\n"
-                % (row["table"], row["column"], row["sealed"], row["skipped"], row["errors"])
+                "%-24s %-22s sealed=%-4d rotated=%-4d already-sealed-or-empty=%-4d errors=%d\n"
+                % (row["table"], row["column"], row["sealed"], row["rotated"], row["skipped"], row["errors"])
             )
         sys.stdout.write(
-            "secrets: %d sealed, %d already sealed or empty, %d errors\n"
-            % (report["sealed"], report["skipped"], report["errors"])
+            "secrets%s: %d sealed, %d rotated, %d already sealed or empty, %d errors\n"
+            % (" (dry run, nothing written)" if dry_run else "", report["sealed"], report["rotated"], report["skipped"], report["errors"])
         )
+        for failure in report["failures"]:
+            sys.stdout.write(
+                "failure: %s.%s %s\n" % (failure["table"], failure["column"], failure["reason"])
+            )
+        if backup_path is not None:
+            sys.stdout.write("backup: %s\n" % backup_path)
         return 0 if report["errors"] == 0 else 1
 
     if args.self_test:
@@ -8188,6 +8400,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # No `workers=`: a worker count above one needs an import string, and this
     # process must not fork — the node link and its pending-correlation table are
     # per-process state, so a second worker would be a second, conflicting link.
+    # Proxy trust is opt-in: with POPOPX_TRUSTED_PROXIES empty, uvicorn must not
+    # read X-Forwarded-For at all, or any client could claim to be 127.0.0.1 and
+    # pass every loopback-only check. Only the configured IPs/CIDRs are believed.
+    proxy_configured = bool(config.trusted_proxies)
     uvicorn.run(
         app,
         host=config.gateway_host,
@@ -8195,8 +8411,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         log_level=config.log_level.lower(),
         loop="asyncio",
         access_log=False,
-        proxy_headers=True,
-        forwarded_allow_ips="*",
+        proxy_headers=proxy_configured,
+        forwarded_allow_ips=",".join(config.trusted_proxies) if proxy_configured else None,
     )
     return 0
 

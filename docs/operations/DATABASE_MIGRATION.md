@@ -1,0 +1,103 @@
+# DATABASE MIGRATION — POPOPX Service Suite
+
+- 数据库：单文件 SQLite（WAL，`isolation_level=None`，显式 `BEGIN IMMEDIATE`）。
+- 当前 schema 版本：`SCHEMA_VERSION = 5`（`gateway/app/database.py`）。
+- 原则：**升级自动、密封显式、回滚靠备份**。任何写操作前先有已验证备份。
+
+## 1. Schema 版本
+
+| user_version | 变更 | 迁移方式 |
+|---|---|---|
+| 1 | 初始回调/会话/计费表 | 全新文件直接 `executescript(_DDL)` |
+| 2 | `callbacks` 重建（状态/处理器/去重列） | 重建表 + 数据搬迁，一步一个事务 |
+| 3 | `catalog_services` 状态词汇扩展（`status_reason`） | 重建表（SQLite 不能原地改 CHECK） |
+| 4 | `outbox.claimed_at_ms`（崩溃认领恢复） | `ALTER TABLE ... ADD COLUMN`，用 `PRAGMA table_info` 守卫 |
+| 5 | `h5_auth_nonces`（H5 V2 一次性 nonce 消费） | `CREATE TABLE/INDEX IF NOT EXISTS`，无数据搬迁 |
+
+每一步在**本步完成时**才写 `PRAGMA user_version=<本步版本>`，中途崩溃会从该步重入；
+v4 的列检测与 v5 的 `IF NOT EXISTS` 保证重启不会重复建对象。v4 步骤现在明确写
+`PRAGMA user_version=4`（此前直接跳到 `SCHEMA_VERSION`，跨多级升级会跳步）。
+
+## 2. 启动时的自动迁移（代码行为）
+
+`Database._ensure_bootstrapped()`：
+
+1. 全新文件：执行 DDL，直接标记为当前版本（无备份需求）。
+2. 已有文件且 `0 < user_version < SCHEMA_VERSION`：先调用
+   `_backup_before_migration()` 生成
+   `<db>.pre-migration-v<旧版本>-<UTC>.bak`，再逐步迁移。
+3. 备份要求：SQLite backup API 在线复制 → `PRAGMA integrity_check` 必须为 `ok` →
+   文件 `0600`（`O_CREAT|O_EXCL`）→ 任何失败删除半成品并**拒绝迁移**（fail-closed）。
+4. 迁移本身在事务内；失败回滚并保留备份。
+
+操作者不需要手工跑 schema 迁移，但**必须**在升级前确认磁盘空间足够放一份完整备份。
+
+## 3. Vault 密封迁移（显式 CLI）
+
+schema 迁移不会加密既有明文秘密。首次启用 vault 或轮换密钥时：
+
+```bash
+# 在网关代码目录，使用部署 venv，指向同一个 env 文件
+cd gateway
+
+# 1) 只读演练：报告将做什么，不写任何东西
+POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
+  ../venv/bin/python -m app.main --migrate-secrets --migrate-dry-run
+
+# 输出形如：
+#   channels               identity_sec_b64url   sealed=0  rotated=0  already-sealed-or-empty=3  errors=0
+#   ...
+#   secrets (dry run, nothing written): 2 sealed, 0 rotated, 3 already sealed or empty, 0 errors
+
+# 2) 真执行：自动创建 <db>.pre-vault-migration-<UTC>.bak 并打印备份路径
+POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
+  ../venv/bin/python -m app.main --migrate-secrets
+```
+
+要点：
+
+- 迁移前**停服务**（或至少停止写入）是最稳妥的；代码用"旧值相等才 UPDATE"的乐观锁
+  避免覆盖在线写入，但备份是在线备份，不是一致性快照。
+- `errors > 0` 时退出码为 1：说明有密文没有任何配置钥匙能打开。**不要**删改这些行，
+  先找回对应的 `POPOPX_VAULT_KEYS_OLD`。
+- 报告只含表/列名、计数与失败原因，不含秘密值。
+- 退出码：0 = 成功（或演练）；1 = 有行打不开；3 = 配置缺失（如无 vault key）。
+
+轮换顺序（安全）：
+
+1. 生成新钥 → `POPOPX_VAULT_KEY=<新>`，旧钥移入 `POPOPX_VAULT_KEYS_OLD=<旧>`；
+2. 重启（旧密文仍可读）→ dry-run → 真迁移（重封，计入 `rotated`）；
+3. 确认 `errors=0` 且抽查业务正常 → 从 `VAULT_KEYS_OLD` 移除旧钥 → 再重启。
+
+## 4. 回滚
+
+- schema 迁移失败：进程不会启动；把 `.pre-migration-v<N>-*.bak` 复制回数据库路径
+  （先停服务、移走 `-wal`/`-shm`），再把 `user_version` 留给下一次启动重新迁移。
+- vault 迁移失败/不理想：恢复 `.pre-vault-migration-*.bak`，并保持原 env（旧钥仍在
+  ring 中，密文可读）。
+- 回滚后必须验证：`PRAGMA integrity_check` = ok、`PRAGMA user_version` 符合预期、
+  `/healthz` 200、`--self-test` 的 `app.database` 组通过。
+
+## 5. 验证命令
+
+```bash
+DB=/var/lib/popopx-service-suite/gateway.db
+sqlite3 "$DB" 'PRAGMA user_version;'                 # 5
+sqlite3 "$DB" 'PRAGMA integrity_check;'              # ok
+sqlite3 "$DB" 'PRAGMA table_info(outbox);' | grep -c claimed_at_ms   # 1
+sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='h5_auth_nonces';"  # 1
+sqlite3 "$DB" 'PRAGMA journal_mode;'                 # wal
+```
+
+自检的 `app.database` 组（129 项）覆盖：v2/v3 升级写一个预迁移备份、备份存在且
+`integrity_check` ok、备份 `0600`、v4 列存在、v5 表与索引存在、重复 nonce 主键拒绝、
+外键/检查约束行为。pytest 侧
+`test_security_hardening.py` 另有 `backup_to` 的权限/覆盖拒绝断言。
+
+## 6. 禁止事项
+
+- 不要对生产库执行未备份的 `ALTER`/`DELETE`，也不要手改 `user_version` 跳过步骤。
+- 不要把 vault 迁移与 schema 升级合并成"一步到位"的脚本；两者失败模式不同，备份
+  命名也不同，混在一起会让回滚目标不明确。
+- 不要在未确认客户端兼容性的情况下更改 `vault2:` 线格式或信封格式——属于协议破坏性
+  变更，需人工确认。

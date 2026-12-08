@@ -1,0 +1,6 @@
+{
+  "generated_at": "2026-12-07T16:33:12Z",
+  "generated_from": "RC release/rc-2026-12-07 @ a1bab0f (Python 3.11.18, pip-audit 2.9.0), local venv audit 2026-12-08",
+  "note": "Accepted advisory state for the Python 3.11 dependency tier. A matching live report passes; only new advisories fail the gate. Regenerate with scripts/ci/advisory_check.py --write --tier-label 3.11 together with the change that alters this state.",
+  "packages": {}
+}

@@ -453,8 +453,12 @@ def create_router(deps: PluginDeps) -> "APIRouter":
         return json_response(401, {"ok": False, "plugin": PLUGIN_ID, "reason": "unauthorized", "detail": reason})
 
     async def read_json(request: "Request") -> Tuple[Any, Optional[Any]]:
+        from app.body_limits import BodyTooLarge, read_bounded
+
         try:
-            raw = await request.body()
+            raw = await read_bounded(request, MAX_BODY_BYTES)
+        except BodyTooLarge:
+            return None, json_response(413, {"ok": False, "error": "body_too_large"})
         except Exception:  # noqa: BLE001
             return None, json_response(400, {"ok": False, "error": "body_unreadable"})
         if len(raw) > MAX_BODY_BYTES:
