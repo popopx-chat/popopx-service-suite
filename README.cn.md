@@ -67,6 +67,10 @@ popopx-service-suite/
   `gateway/app/main.py:3752`）。这种机器能做的是跑 40 组自检里的 37 组——运行器会把依赖那两个
   wheel 的组点名 `SKIPPED`。下面「自检」里的 **3307 条 / 37 组** 就是这么来的，它不是一台正在
   应答的网关。
+- Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
+  `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
+  不提供生产支持、不出具安全修复，其依赖层保留已记录的 advisory（含 CVE-2026-63374），
+  直至该层退役。
 - 需要一个正在运行的 `popopx-agent` / `popopx-chat` 节点，它的 WebSocket 控制口在
   `127.0.0.1:5225`。没有节点也能起服务，见下面「启动行为与插件开关」。
 

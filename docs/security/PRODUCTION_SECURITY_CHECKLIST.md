@@ -36,7 +36,7 @@ sudo -u popopx POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 
 ## 2. 网络与代理
 
-- [ ] 网关只监听回环或仅经 TLS 反代暴露：`POPOPX_GATEWAY_HOST=127.0.0.1`（默认）。
+- [ ] 网关只监听回环或仅经 TLS 反代暴露：生产必须显式设置 `POPOPX_GATEWAY_HOST=127.0.0.1`。注意代码与 `.env.example` 模板默认是 `0.0.0.0`（`config.py` 的 `gateway_host`），只有 macOS 安装器会改写为 `127.0.0.1`；裸跑模板或容器部署时须自行设置。
 - [ ] 反代是唯一入口；`POPOPX_TRUSTED_PROXIES` 精确列出反代地址/CIDR（例如
       `127.0.0.1/32`），绝不使用 `*`。未配置时 uvicorn 以 `proxy_headers=False` 启动，
       **任何** `X-Forwarded-For` 都不被采信（`main.py` 的 `proxy_configured` 门）。
@@ -72,6 +72,8 @@ server {
 
 ## 3. 主机与文件系统
 
+- [ ] 服务解释器为 **CPython 3.11**（D1：3.9 仅为 CI 兼容层，不支持生产；安装器与
+      Dockerfile 已强制 3.11）。
 - [ ] 数据库目录 `0700`、数据库文件 `0600`，属主为服务账户（启动检查会拒绝 0o022）。
 - [ ] env 文件 `0600`，位于工作副本之外（Ubuntu `/etc/popopx-service-suite/env`，
       macOS `/usr/local/etc/popopx-service-suite/env`）；`load_config` 对组/世界可读
@@ -106,6 +108,8 @@ server {
 
 - [ ] Node WS API **无认证**：只允许 loopback；远程部署必须 wss + `NODE_ALLOW_REMOTE=1`
       并自证"TLS 终止点可信"。网关不提供、也不假装提供 node 侧认证。
+- [ ] `POPOPX_NODE_WS_URL` 的主机名必须是 ASCII/A-label（`xn--…`）：非 ASCII 主机在
+      config 加载即被拒绝（CVE-2026-63374 第一方路径约束，见 D1 文件）。
 - [ ] H5 签名链接是 bearer 语义，±300 s 窗口内可重放（已接受残余风险，协议无 nonce）。
       依赖：反代限流 + 不把链接放进公开页面/日志。
 - [ ] 支付 webhook 有 300 s 时间窗 + 主键幂等；商务 webhook 无时间窗，靠事件 ID +

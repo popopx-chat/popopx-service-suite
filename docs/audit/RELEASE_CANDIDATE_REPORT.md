@@ -285,3 +285,15 @@ pytest 158、wheel-less 3307/37、3.9 语法门与 pip-audit 均按实测通过�
 成功，计数门禁实测 3516/40（3.9 + 3.11）、3307/37（wheel-less）、158 passed；run 1 的
 唯一失败为既有 flake，已按根因修复并重跑通过。`py_compile` 与 `pip-audit` 为本地门禁
 （远端 CI 未定义对应步骤），如实记录于 §9。
+
+---
+
+## 2026-12-08 补充注记（不改动上文原始记录）
+
+- Python 3.9 的定位由决策文件 D1 正式化：CPython 3.11 = 唯一生产支持层；3.9 = CI
+  兼容层（`docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`，
+  `STATUS: PENDING_OWNER_SIGNATURE`）。
+- CVE-2026-63374 专项核验与第一方路径加固见
+  `docs/audit/RELEASE_REVIEW_REPORT.md` §2.5；该 CVE 未被标记为已修复或已接受。
+- 上文 "pytest 158" 为当时实测值；补充轮新增 8 条出站 IDNA 回归测试后门禁为 166
+  （提交 `a1bab0f`）。

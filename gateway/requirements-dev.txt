@@ -8,5 +8,8 @@
 #
 # `pytest` is an adapter over the same suites `python -m app.main --self-test`
 # runs; it adds reporting, not assertions.
+#
+# The Python 3.9 matrix leg installs this file only to run CI compatibility
+# checks (decision D1); passing on 3.9 is not a production support statement.
 -r requirements.txt
 pytest>=8,<10

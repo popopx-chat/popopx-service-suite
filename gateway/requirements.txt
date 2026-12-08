@@ -4,6 +4,11 @@
 # Target interpreter: CPython 3.11 (Ubuntu 22.04 via deadsnakes, macOS via
 # Homebrew python@3.11 or a python.org 3.11/3.12 framework).
 #
+# Python 3.9 is a CI compatibility tier only, not a supported production
+# runtime (decision D1, docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md):
+# this range is kept parseable on 3.9 so the CI leg can catch regressions, but
+# the 3.9 tier receives no production support and no security fixes.
+#
 # Version ranges rather than exact pins: this suite is shipped to merchant
 # servers that install it months after it was written, and a pin on a wheel
 # that has since been yanked turns a fresh `pip install` into an outage.
@@ -21,7 +26,7 @@ pydantic>=2.7,<3.0
 # 50.x is the first line that clears all seven advisories pip-audit reports
 # against 45.0.7 (the last, PYSEC-2026-3552, is fixed in 50.0.0); it still
 # ships cp39-abi3 wheels, so the 3.9 CI tier keeps working. Verified here:
-# self-test 3516/40 and pytest 158 pass on 3.9.6 with cryptography 50.0.2.
+# self-test 3516/40 and pytest 166 pass on 3.9.6 with cryptography 50.0.2.
 cryptography>=50.0,<51.0
 httpx>=0.27,<1.0
 qrcode>=7.4,<9.0
