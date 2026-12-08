@@ -7,7 +7,7 @@
 - 当前允许推进的阶段：阶段 0 已完成；2026-12-08 更新后 R1–R9 已完成，R10 预发仍阻塞。
 
 > **2026-12-08 更新（本文件 §1–§8 为 2026-12-07 历史快照）**
-> - 本地审计分支已 rebase 到 `main@be15e0a`；远端 `origin/audit/readiness-2026-12-08` 仍为 `0866b95`，尚未推送。
+> - 本地审计分支已 rebase 到 `main@be15e0a`；远端 `origin/audit/readiness-2026-12-08` 已同步到本分支 tip（`be87d8c` 起）。
 > - D1 已签署：`SIGNED_BY_OWNER`，签署人 `POPOPX`，日期 `2026-12-08`，签署提交 `5aa8308`。
 > - `rwadep`（非作者，Write）已批准 PR #3@`5aa8308` 与 PR #2@`aeb4fda`。
 > - PR #3 合并为 `aeb4fda`（CI run `47947322129` 8/8）；PR #2 合并为 `be15e0a`（CI run `47951627514` 8/8）；`main` push run `47952717528` 8/8。
