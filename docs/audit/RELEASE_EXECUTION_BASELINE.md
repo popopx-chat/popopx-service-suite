@@ -4,7 +4,16 @@
 - 仓库：`popopx-chat/popopx-service-suite`
 - 本文件位于 `audit/readiness-2026-12-08`，为 docs-only 追加；不移动 PR #3 head，不触发 CI。
 - 本轮任务书声称 D1 已由用户确认签署；仓库实际文件与提交证据不支持该声明（见 §3）。
-- 当前允许推进的阶段：**阶段 0 已完成；阶段 1 及以后不得开始。**
+- 当前允许推进的阶段：阶段 0 已完成；2026-12-08 更新后 R1–R9 已完成，R10 预发仍阻塞。
+
+> **2026-12-08 更新（本文件 §1–§8 为 2026-12-07 历史快照）**
+> - 本地审计分支已 rebase 到 `main@be15e0a`；远端 `origin/audit/readiness-2026-12-08` 仍为 `0866b95`，尚未推送。
+> - D1 已签署：`SIGNED_BY_OWNER`，签署人 `POPOPX`，日期 `2026-12-08`，签署提交 `5aa8308`。
+> - `rwadep`（非作者，Write）已批准 PR #3@`5aa8308` 与 PR #2@`aeb4fda`。
+> - PR #3 合并为 `aeb4fda`（CI run `47947322129` 8/8）；PR #2 合并为 `be15e0a`（CI run `47951627514` 8/8）；`main` push run `47952717528` 8/8。
+> - 无 open PR；PR #1 已关闭未合并；治理分支已删除；两个 CI 分支已归档为 annotated tag 后删除。
+> - 预发/生产仍未就绪：Environments `total_count=0`、secrets/variables 为空、仅 `.github/workflows/ci.yml`。
+> - 本轮未创建新 tag/Release，未部署预发/生产。
 
 ## 1. 分支实时 SHA
 
@@ -128,23 +137,23 @@ PR #2 head `898720e`：
 - 本轮未创建新 tag/Release。
 - 无 release workflow；只有既有 `v1.1.0`。
 
-## 9. 当前状态机
+## 9. 当前状态机（2026-12-08 更新）
 
 | 阶段 | 状态 |
 |---|---|
-| 阶段 0 基线 | 已完成（本文件） |
-| D1 | **`BLOCKED_PENDING_D1_VERIFICATION`**（最早阻塞） |
-| PR #3 CI | `PR3_CI_8_OF_8_PASSED`（证据有效，未重跑） |
-| PR #3 review | **`BLOCKED_PENDING_NON_AUTHOR_APPROVAL`** |
-| PR #3 merge | 未执行（`BLOCKED_PR3_MERGE`，因 D1/审查未满足） |
-| PR #2 CI | **`BLOCKED_PR2_CI`**（4/8，旧 head 工作流） |
-| PR #2 review/merge | 未执行 |
-| 合并后验证 | 未执行 |
-| 预发 | **`BLOCKED_STAGING_PREREQUISITES`** |
-| Release | **`BLOCKED_RELEASE_GATES`** |
-| 生产 | **`BLOCKED_PRODUCTION_PREREQUISITES`** |
+| 阶段 0 基线 | 已完成（本文件；§1–§8 为 2026-12-07 快照） |
+| D1 | 已完成：`SIGNED_BY_OWNER` @ `5aa8308`（签署人 `POPOPX`，日期 `2026-12-08`，残余风险 `YES`） |
+| PR #3 CI | 已完成：run `47947322129`，真实 `pull_request` 8/8 |
+| PR #3 review | 已完成：`rwadep` `APPROVED` @ `5aa8308` |
+| PR #3 merge | 已完成：`aeb4fda` |
+| PR #2 CI | 已完成：run `47951627514`，真实 `pull_request` 8/8 |
+| PR #2 review/merge | 已完成：`rwadep` `APPROVED` @ `aeb4fda`；合并 `be15e0a` |
+| 合并后验证 | 已完成：`main` push run `47952717528` 8/8 |
+| 预发 | **`BLOCKED_STAGING_PREREQUISITES`**（R10 未开始） |
+| Release | **`BLOCKED_RELEASE_GATES`**（R11 未开始） |
+| 生产 | **`BLOCKED_PRODUCTION_PREREQUISITES`**（R12 未开始） |
 
-## 10. 本轮未执行
+## 10. 2026-12-07 本轮未执行（历史）
 
 - 未合并 PR #3/#2，未创建 tag/Release，未部署预发/生产。
 - 未修改保护规则、未删除 contexts、未启用管理员旁路。
@@ -152,9 +161,16 @@ PR #2 head `898720e`：
 - 未创建 Environment/secrets，未把本地环境当作预发。
 - 未触发 CI（审计分支 docs-only 推送不在 `push.branches=[main]` 内）。
 
+2026-12-08 更新：PR #3/#2 已在真实 `pull_request` 8/8 与非作者批准后正常合并；仍无 tag/Release/预发/生产部署。
+
 ## 11. 解除阻塞所需的最小输入
 
-1. 项目所有者把真实签署人、签署日期、残余风险确认写入 D1 文件并提交到治理分支；该提交会产生新 PR #3 head。
-2. 新 head 上真实 `pull_request` 8/8；非作者 Write 审查者对新 head 提交 `APPROVE`。
+已完成：
+
+1. 项目所有者已把签署人、日期、残余风险确认写入 D1 并提交（`5aa8308`）；PR #3 新 head 已跑出真实 `pull_request` 8/8。
+2. 非作者 Write 审查者 `rwadep` 已在 `5aa8308`（PR #3）与 `aeb4fda`（PR #2）提交 `APPROVE`；两 PR 已合并。
+
+仍需要：
+
 3. 所有者提供真实预发/生产资源、凭据来源、备份恢复、回滚、监控与审批证据；不得用占位符或本地环境代替。
-4. 上述门禁全部满足后，按 `RELEASE_CHAIN_RESUME_PROCEDURE.md` 从 R1 续跑。
+4. 上述门禁全部满足后，按 `RELEASE_CHAIN_RESUME_PROCEDURE.md` 从 R10 续跑。

@@ -6,21 +6,27 @@
 - 基线：PR #3 head `5a06914f0dbe63f805d87eb254d4d26c7e9f5380`（目标分支 `release/rc-2026-12-07`）
 - 本文件不邀请任何人、不创建账号、不伪造 review、不移动 PR #3 head。
 
-## 1. 当前审查状态
+> **2026-12-08 更新：审查已完成。**
+> `rwadep`（非作者，Write）已在 PR #3 head `5aa8308` 与 PR #2 head `aeb4fda` 提交正式
+> `APPROVE`；PR #3 已合并为 `aeb4fda`，PR #2 已合并为 `be15e0a`。以下 §1/§3 的审查前状态
+> 为历史快照，无需再邀请审查者。
+
+## 1. 审查状态（2026-12-08 更新）
 
 | 项目 | 实测 |
 |---|---|
 | 仓库可见性 | public |
-| 协作者 | 仅 `popopx-chat`（`admin`，且为 PR #1/#2/#3 作者） |
-| 待接受邀请 | 0 |
-| PR #3 reviews | `popopx-chat` 两条 `COMMENTED`（`a4a44b1`、`3664dd3`），无 `APPROVE` |
-| PR #3 reviewDecision | `REVIEW_REQUIRED` |
-| PR #3 mergeStateStatus | `BLOCKED` |
+| 协作者 | `popopx-chat`（`admin`，作者）+ `rwadep`（`write`，非作者） |
+| 待接受邀请 | 0（历史请求轮次；`rwadep` 已接受） |
+| PR #3 reviews | `rwadep` `APPROVED`（`5aa8308`）；作者 `COMMENTED` 为历史记录 |
+| PR #3 reviewDecision | `APPROVED` |
+| PR #3 状态 | `MERGED`（`aeb4fda`） |
 | PR #3 未解决 threads | 0 |
-| PR #3 required contexts | 8 个全部 `success`（app_id 15368） |
-| PR #2 reviews | `popopx-chat` 一条 `COMMENTED`（`898720e`），无 `APPROVE` |
+| PR #3 required contexts | 8/8 `success`（run `47947322129`，app_id 15368） |
+| PR #2 reviews | `rwadep` `APPROVED`（`aeb4fda`）；作者 `COMMENTED` 为历史记录 |
+| PR #2 状态 | `MERGED`（`be15e0a`） |
 
-作者 `COMMENTED` 不构成正式 `APPROVE`；GitHub 禁止作者批准自己的 PR。
+作者 `COMMENTED` 不构成正式 `APPROVE`；GitHub 禁止作者批准自己的 PR。`rwadep` 的批准是独立账号在对应 head 上的正式审查。
 
 ## 2. GitHub 规则（官方依据）
 
@@ -38,7 +44,7 @@
 - 审查者必须独立于 PR 作者；机器人、AI 代理、作者本人均不能替代。
 - 当前保护要求 `required_approving_review_count=1`、`dismiss_stale_reviews=true`。
 
-## 3. 需要所有者完成的最小操作
+## 3. 所有者已完成的最小操作（历史步骤）
 
 1. 邀请一个真实、独立、非作者的 GitHub 账号成为 collaborator，授予 **Write** 角色（不要授予 Admin/Maintain）。
 2. 该账号接受邀请。
@@ -85,12 +91,12 @@ gh api repos/popopx-chat/popopx-service-suite/pulls/3/reviews \
 - 8 个 required contexts 在该 head 上全部 `success`。
 - 0 个未解决 review threads。
 
-## 7. 完成后移交
+## 7. 完成后移交（已完成）
 
-非作者 `APPROVE` 达成后，按 `RELEASE_CHAIN_RESUME_PROCEDURE.md` 执行 PR #3 合并；PR #2 的审查与合并同理，不得复用 PR #3 的批准。
+非作者 `APPROVE` 已达成：PR #3 在 `5aa8308` 获 `rwadep` 批准并合并为 `aeb4fda`；PR #2 在 `aeb4fda` 获 `rwadep` 批准并合并为 `be15e0a`。两 PR 的批准分别针对各自 head，未复用 PR #3 的批准。
 
 ## 8. 状态
 
-**`BLOCKED_PENDING_NON_AUTHOR_APPROVAL`**
+**`SATISFIED`**
 
-本轮未创建账号、未邀请任何人、未伪造 review、未扩大权限。
+审查门禁已完成；当前剩余阻塞为预发/生产基础设施，不是审查者。

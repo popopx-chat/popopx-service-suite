@@ -4,7 +4,12 @@
 - 仓库：`popopx-chat/popopx-service-suite`
 - 基线 HEAD：`5a06914f0dbe63f805d87eb254d4d26c7e9f5380`（PR #3 最终 head）
 - 本文件位于独立审计分支 `audit/readiness-2026-12-08`，不改变 PR #3 head。
-- 结论：**`BLOCKED_PRODUCTION_PREREQUISITES`**
+- 结论：**`BLOCKED_PRODUCTION_PREREQUISITES`**（2026-12-08 更新；基础设施缺口仍有效）
+
+> **2026-12-08 更新：治理前置已完成；生产环境仍未就绪。**
+> D1 已签署，PR #3 合并为 `aeb4fda`，PR #2 合并为 `be15e0a`；但生产 Environments
+> `total_count=0`、secrets/variables 均为空、仅 `.github/workflows/ci.yml`。因此结论仍为
+> `BLOCKED_PRODUCTION_PREREQUISITES`，阻塞原因仅为生产基础设施、授权与验收证据。
 
 ## 1. 只读检查结果
 
@@ -55,4 +60,4 @@
 
 **`BLOCKED_PRODUCTION_PREREQUISITES`**
 
-当前更早的门禁仍是 D1 未签署与 PR #3/#2 未合并；生产环境核验在流程上尚未到达，但基础设施事实已记录为缺失。
+D1 签署、非作者批准与 PR #3/#2 合并均已完成；当前阻塞仅剩生产基础设施、发布授权与验收证据。生产环境核验仍不能以本地环境或空配置替代。

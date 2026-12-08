@@ -6,7 +6,13 @@
 - 本文件所在提交的父提交：`da56a84c6ef15849f41116344c36c92ca7d6fe69`；本提交 SHA 见分支 tip 与最终对话报告。
 - 本轮性质：只读核验 + docs-only 追加；不改变 PR #3 head、不触发 CI、不合并、不发布、不部署。
 
-## 1. 实时基线
+> **2026-12-08 更新：2026-12-07 的阻塞已部分解除。**
+> D1 已由所有者签署（`5aa8308`，`SIGNED_BY_OWNER`）；`rwadep`（非作者，Write）已批准
+> PR #3@`5aa8308` 与 PR #2@`aeb4fda`；PR #3 合并为 `aeb4fda`，PR #2 合并为 `be15e0a`；
+> `main` push run `47952717528` 8/8。R1–R9 已完成；当前剩余阻塞为 R10 预发、R11 Release、
+> R12 生产。以下 §1–§10 保留 2026-12-07 历史快照。
+
+## 1. 历史基线（2026-12-07）
 
 | 对象 | 实时值 |
 |---|---|
@@ -106,19 +112,25 @@
 | 生产接入 | 所有者 / 运维 / 安全 | 按 `PRODUCTION_INFRASTRUCTURE_ONBOARDING.md` 提供真实环境与证据 |
 | PR 合并/发布/部署 | 所有者（授权后由 Qoder 按规程执行） | 仅在门禁全部满足后按 `RELEASE_CHAIN_RESUME_PROCEDURE.md` 执行 |
 
-## 10. 续跑起点
+## 10. 续跑起点（2026-12-08 更新）
 
-- 最早未满足门禁：**D1 签署（R1）**。
-- 其后依次为：PR #3 新 head 的 `pull_request` 8/8（R2）→ 非作者 APPROVE（R3）→ 合并 PR #3（R5）→ PR #2 自动跟随 RC 并 8/8（R7）→ 非作者 APPROVE（R8）→ 合并 PR #2（R9）→ 预发（R10）→ Release（R11）→ 生产（R12）。
-- 本轮不重跑 PR #3 已成功的 8/8；仅当 head 变化（例如 D1 签署提交）后才需要在新 head 重新验证。
+- R1–R9 已完成（D1 签署、PR #3/#2 真实 `pull_request` 8/8、非作者批准、正常合并、合并后验证）。
+- 当前最早未满足门禁：**R10 预发（`BLOCKED_STAGING_PREREQUISITES`）**。
+- 其后依次为：R11 Release（`BLOCKED_RELEASE_GATES`）→ R12 生产（`BLOCKED_PRODUCTION_PREREQUISITES`）。
+- 本轮不重跑 PR #3/#2 已成功的 8/8；若后续 head 变化，才需在新 head 重新验证。
 
-## 11. 最终状态
+## 11. 最终状态（2026-12-08 更新）
 
-发布链路**未完成**，不得声称已发布。
+发布链路**仍未完成**，不得声称已发布。
 
-阻塞状态（并列）：
+已解除：
 
-- **`BLOCKED_PENDING_D1_SIGNATURE`**（最早门禁）
-- **`BLOCKED_PENDING_NON_AUTHOR_APPROVAL`**
-- **`BLOCKED_STAGING_PREREQUISITES`**
-- **`BLOCKED_PRODUCTION_PREREQUISITES`**
+- D1：`SIGNED_BY_OWNER` @ `5aa8308`。
+- 非作者审查：`rwadep` 已批准 PR #3@`5aa8308` 与 PR #2@`aeb4fda`。
+- PR #3/#2 合并：`aeb4fda` / `be15e0a`，合并后 `main` CI 8/8。
+
+仍阻塞（并列）：
+
+- **`BLOCKED_STAGING_PREREQUISITES`**（R10，最早）
+- **`BLOCKED_RELEASE_GATES`**（R11）
+- **`BLOCKED_PRODUCTION_PREREQUISITES`**（R12）

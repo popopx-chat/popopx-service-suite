@@ -4,25 +4,30 @@
 - 仓库：`popopx-chat/popopx-service-suite`
 - 基线 HEAD：`5a06914f0dbe63f805d87eb254d4d26c7e9f5380`（`governance/d1-required-checks-staging-gate`，PR #3 最终 head）
 - 本文件位于独立审计分支 `audit/readiness-2026-12-08`，不改变 PR #3 head。
-- 结论：**`BLOCKED_PENDING_NON_AUTHOR_APPROVAL`**
+- 结论：**`SATISFIED`**（2026-12-08 更新；以下 §1–§4 为 2026-12-07 历史快照）
 
-## 1. 当前协作者
+> **2026-12-08 更新：审查门禁已满足。**
+> `rwadep`（非作者，Write）已批准 PR #3@`5aa8308` 与 PR #2@`aeb4fda`；两 PR 均已合并
+> （`aeb4fda`、`be15e0a`）。审查不再是发布链路的阻塞项。
+
+## 1. 协作者（2026-12-08 更新）
 
 | 账号 | 角色 | 权限 | 是否 PR 作者 |
 |---|---|---|---|
 | `popopx-chat` | `admin` | admin / maintain / push / triage / pull | 是（PR #1/#2/#3 作者） |
+| `rwadep` | `write` | push / pull（最小必要权限） | 否 |
 
-- 仓库为 **public**，但协作者仅此一个。
-- 仓库 invitations：`[]`（无待接受邀请）。
+- 仓库为 **public**。
+- 仓库 invitations：`[]`（无待接受邀请）；`rwadep` 已接受并完成审查。
 
-## 2. 当前 review 状态
+## 2. 当前 review 状态（2026-12-08 更新）
 
-| PR | reviews | reviewDecision | mergeStateStatus | 未解决 threads |
+| PR | reviews | reviewDecision | 状态 | 未解决 threads |
 |---|---|---|---|---|
-| #3 | `popopx-chat` 两条 `COMMENTED`（`a4a44b1`、`3664dd3`），无 APPROVE | `REVIEW_REQUIRED` | `BLOCKED` | 0 |
-| #2 | `popopx-chat` 一条 `COMMENTED`（`898720e`），无 APPROVE | `REVIEW_REQUIRED` | `BLOCKED` | 未单独核验（合并前置未到） |
+| #3 | `rwadep` `APPROVED`（`5aa8308`）；作者 `COMMENTED` 为历史记录 | `APPROVED` | `MERGED`（`aeb4fda`） | 0 |
+| #2 | `rwadep` `APPROVED`（`aeb4fda`）；作者 `COMMENTED` 为历史记录 | `APPROVED` | `MERGED`（`be15e0a`） | 0 |
 
-作者 COMMENT 不构成 GitHub 正式 APPROVE；GitHub 禁止作者批准自己的 PR。
+作者 COMMENT 不构成 GitHub 正式 APPROVE；GitHub 禁止作者批准自己的 PR。`rwadep` 的批准是独立账号在对应 head 上的正式审查。
 
 ## 3. 权限规则（GitHub 官方文档）
 
@@ -39,7 +44,7 @@
 - 审查者必须是独立于 PR 作者的真实 GitHub 用户；机器人、AI 代理、作者本人均不能替代。
 - 仓库是 public，任何用户可查看与评论；但只有 Write/Admin 的 APPROVE 能满足当前 1 名 required approval。
 
-## 4. 需要项目所有者完成的最小操作
+## 4. 所有者已完成的最小操作（历史步骤）
 
 1. 邀请一个真实、独立、非作者的 GitHub 账号成为 collaborator，授予 **Write** 角色（最小必要权限；不要授予 Admin）。
 2. 该账号在 PR #3 当前 head `5a06914` 上提交正式 `APPROVE`（当前 8/8 check-runs、0 未解决 threads、strict/8 contexts/enforce_admins 已满足）。
@@ -50,6 +55,6 @@
 
 ## 5. 状态
 
-**`BLOCKED_PENDING_NON_AUTHOR_APPROVAL`**
+**`SATISFIED`**
 
-（PR 合并路径上更早的门禁仍是 D1 未签署：`BLOCKED_PENDING_D1_SIGNATURE`。）
+审查门禁已完成：`rwadep` 分别在 `5aa8308`（PR #3）和 `aeb4fda`（PR #2）提交正式 `APPROVE`，两 PR 已合并。当前剩余阻塞为预发/生产基础设施，不是 D1 或审查。

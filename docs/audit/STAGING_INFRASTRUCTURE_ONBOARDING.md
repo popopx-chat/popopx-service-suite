@@ -6,6 +6,11 @@
 - 本文件只定义接入项与验收证据，不创建 Environment、不生成凭据、不部署。
 - 当前结论：**`BLOCKED_STAGING_PREREQUISITES`**
 
+> **2026-12-08 更新：治理前置已完成；预发基础设施仍未就绪。**
+> D1 已签署、PR #3/#2 已合并；但 GitHub Environments `total_count=0`、secrets/variables
+> 均为空、仅 `.github/workflows/ci.yml`。因此本文件结论仍为
+> `BLOCKED_STAGING_PREREQUISITES`，阻塞原因仅为预发基础设施与验收项。
+
 ## 1. 接入清单
 
 | # | 接入项 | 当前实测 | 负责角色 | 配置位置（由所有者控制） | 验收证据 |
@@ -59,4 +64,4 @@
 
 **`BLOCKED_STAGING_PREREQUISITES`**
 
-即使预发环境补齐，PR #3/#2 仍需先满足 D1 签署与非作者 `APPROVE`。
+D1 签署、非作者批准与 PR #3/#2 合并均已完成；当前阻塞仅剩预发基础设施与验收项，不能以本地环境或空配置替代。

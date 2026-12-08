@@ -4,7 +4,12 @@
 - 仓库：`popopx-chat/popopx-service-suite`
 - 审计分支：`audit/readiness-2026-12-08`（父提交 `da56a84`）
 - 目的：在所有者补齐 D1/审查者/环境后，从**第一个未满足门禁**继续，不重做已完成阶段，不绕过任何门禁。
-- 当前状态：**`BLOCKED_PENDING_D1_SIGNATURE`**（并行：非作者审查、预发、生产均未就绪）
+- 当前状态：**R1–R9 已完成；`BLOCKED_STAGING_PREREQUISITES`（R10 未开始；R11/R12 未开始）**
+
+> **2026-12-08 更新：R1–R9 已完成。**
+> D1 已签署（`5aa8308`）；`rwadep` 已批准 PR #3@`5aa8308` 与 PR #2@`aeb4fda`；PR #3 合并为
+> `aeb4fda`（run `47947322129` 8/8），PR #2 合并为 `be15e0a`（run `47951627514` 8/8）；
+> `main` push run `47952717528` 8/8。当前最早未满足门禁为 R10 预发。
 
 ## 1. 不可变前提
 
@@ -35,14 +40,21 @@
 | R11 Release | R10 + 所有者授权 | 创建版本 tag/Release（按所有者确定的版本与方式） | tag/Release 指向已合并 SHA，发布说明与审批记录齐全 | 未授权/未验收 → 不创建 |
 | R12 生产 | R11 + 生产清单全部通过 + 生产授权 | 按生产流程部署固定 digest，执行健康检查与回滚准备 | 部署、监控、回调、回滚就绪证据 | 任一缺失 → `BLOCKED_PRODUCTION_PREREQUISITES` |
 
+阶段状态（2026-12-08 更新）：
+
+- R1–R9：已完成（D1 签署、PR #3/#2 真实 `pull_request` 8/8、非作者 `APPROVE`、正常合并）。
+- R10：未开始，`BLOCKED_STAGING_PREREQUISITES`。
+- R11：未开始，`BLOCKED_RELEASE_GATES`。
+- R12：未开始，`BLOCKED_PRODUCTION_PREREQUISITES`。
+
 ## 3. 只读测量命令
 
 ```bash
 # 远端分支实时 SHA（完整 40 位）
+# governance/d1-required-checks-staging-gate 已于 2026-12-08 合并后删除
 git ls-remote origin \
   refs/heads/main \
-  refs/heads/release/rc-2026-12-07 \
-  refs/heads/governance/d1-required-checks-staging-gate
+  refs/heads/release/rc-2026-12-07
 
 # PR 实时状态
 gh pr view 3 --repo popopx-chat/popopx-service-suite \
@@ -74,22 +86,24 @@ gh variable list --repo popopx-chat/popopx-service-suite --json name
 - check-runs 必须核对 `app.id=15368` 与名称逐字匹配 8 个 required contexts。
 - 只有 `event=pull_request` 且 head 与实时 head 相同的运行才算 PR CI 证据。
 
-## 4. PR #2 4/8 的已知结构与续跑含义
+## 4. PR #2 4/8 的历史结构与当前结果
 
-- 当前 PR #2 head `898720e` 的 `.github/workflows/ci.yml` 只有 `self-test`、`wheel-less`、`ci-gate` 三组 job，因此只产生 4 个 check-runs。
+- **历史（2026-12-07）**：PR #2 head `898720e` 的 `.github/workflows/ci.yml` 只有 `self-test`、`wheel-less`、`ci-gate` 三组 job，因此只产生 4 个 check-runs。
 - 治理分支 `5a06914` 新增 `compile-gate`（`py_compile (Python 3.9/3.11)`）与 `dependency-audit`（`dependency audit (Python 3.9/3.11)`），并扩展 `pull_request.branches` 到 `release/**`。
-- 因此 PR #2 的 4/8 是**旧 head 工作流**造成，不是当前工作流缺陷，也不是应通过删除 required contexts 来“修复”的问题。
-- 正确路径：合并 PR #3 → RC 前进 → PR #2 head 自动更新并触发真实 `pull_request` CI → 8/8 → 非作者 APPROVE → 合并 PR #2。
-- 本轮不更新 PR #2、不触发无意义 CI、不删除任何 required context。
+- 因此当时的 4/8 是**旧 head 工作流**造成，不是当前工作流缺陷，也不是应通过删除 required contexts 来“修复”的问题。
+- **当前结果（2026-12-08）**：PR #3 合并为 `aeb4fda` 后，PR #2 head 自动跟随到 `aeb4fda`，真实 `pull_request` 运行 `47951627514` 已 8/8；`rwadep` 在 `aeb4fda` 批准，PR #2 合并为 `be15e0a`。
+- 本轮未更新 PR #2 的旧正文、未触发无意义 CI、未删除任何 required context；合并事实以 GitHub 的 `state=closed`、`mergedAt` 与 merge commit 为准。
 
 ## 5. 续跑起点
 
-从 **R1（D1 签署）** 开始。R0 已完成（本文件读取时间点的基线见 `RELEASE_CHAIN_BLOCKER_HANDOFF_REPORT.md`）。R2–R12 均未开始。
+R1–R9 已完成。当前从 **R10（预发）** 开始，但预发仍为 `BLOCKED_STAGING_PREREQUISITES`：GitHub Environments `total_count=0`、secrets/variables 为空、仅 `ci.yml`，没有可部署的预发主机/DB/备份/测试商户/relay/node 对象。R11 Release 与 R12 生产均未开始。
 
-## 6. 本轮禁止事项
+## 6. 本轮禁止事项（2026-12-07 历史）
 
 - 不合并 PR #3/#2，不创建 tag/Release，不部署预发/生产。
 - 不修改保护规则、不删除 contexts、不启用管理员旁路。
 - 不代签 D1、不伪造 review、不把作者 COMMENT 当 APPROVE。
 - 不把 `workflow_dispatch` 当 PR CI，不重跑 PR #3 已成功的 8/8（除非 head 变化）。
 - 不创建假 Environment/secrets，不把本地/runner 当预发。
+
+2026-12-08：R1–R9 已完成（合并 PR #3/#2）；仍禁止创建 tag/Release、部署预发/生产、伪造签署/审查或绕过保护。

@@ -6,6 +6,11 @@
 - 本文件只定义接入项与验收证据，不创建 Environment、不推送镜像、不部署。
 - 当前结论：**`BLOCKED_PRODUCTION_PREREQUISITES`**
 
+> **2026-12-08 更新：治理前置已完成；生产环境仍未就绪。**
+> D1 已签署，PR #3/#2 已合并；但生产 Environments `total_count=0`、secrets/variables
+> 均为空、仅 `.github/workflows/ci.yml`。本文件结论仍为
+> `BLOCKED_PRODUCTION_PREREQUISITES`；以下基础设施缺口仍是当前有效清单。
+
 ## 1. 接入清单
 
 | # | 接入项 | 当前实测 | 负责角色 | 配置位置（由所有者控制） | 验收证据 |
@@ -69,4 +74,4 @@
 
 **`BLOCKED_PRODUCTION_PREREQUISITES`**
 
-发布链路更早的门禁仍是 D1 未签署与 PR #3/#2 未合并；生产接入不得提前执行。
+D1 签署、非作者批准与 PR #3/#2 合并均已完成；当前阻塞仅剩生产基础设施、发布授权与验收证据，生产接入不得提前执行。
