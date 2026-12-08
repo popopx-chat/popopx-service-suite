@@ -27,7 +27,7 @@ import stat
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, FrozenSet, List, Optional
 
 __all__ = [
     "Config",
@@ -37,6 +37,13 @@ __all__ = [
 ]
 
 _ENV_PREFIX = "POPOPX_"
+
+#: Bare node-environment names the gateway also reads, so an operator's existing
+#: ``/etc/default/popopx-node`` spelling works unchanged.  They deliberately do
+#: not take the ``POPOPX_`` prefix: an explicitly empty value tells the gateway
+#: to leave that protocol alone instead of letting the encrypted vault override
+#: an operator's decision.
+_NODE_POOL_ENV_KEYS = ("NODE_SMP_SERVERS", "NODE_XFTP_SERVERS")
 
 #: Shortest :envvar:`POPOPX_H5_SERVER_SECRET` that is worth booting with.
 #: The SSO plugin refuses to mint a credential from its pairwise-session fallback
@@ -640,7 +647,16 @@ class Config:
     connector_allowed_domains: List[str]
     payment_webhook_secret: str
     commerce_webhook_secret: str
+    #: Bare ``NODE_SMP_SERVERS`` / ``NODE_XFTP_SERVERS``. An explicit non-empty
+    #: value overrides the encrypted vault; an explicit empty value means "the
+    #: gateway does not manage this protocol"; an invalid value refuses boot.
+    node_smp_servers: str
+    node_xftp_servers: str
     log_level: str
+    #: Every key present in the merged env source (file plus process). The
+    #: runtime-config layer needs presence separately from value: an explicitly
+    #: empty ``NODE_*`` key must block the vault, not fall through to it.
+    explicit_keys: FrozenSet[str] = field(default_factory=frozenset)
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -697,6 +713,9 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     for key, value in os.environ.items():
         if key.startswith(_ENV_PREFIX):
             source[key] = value
+    for key in _NODE_POOL_ENV_KEYS:
+        if key in os.environ:
+            source[key] = os.environ[key]
 
     # ── required: authentication ────────────────────────────────────────────
     admin_token = _as_str(source, _ENV_PREFIX + "ADMIN_TOKEN")
@@ -792,6 +811,22 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             "the old entries"
         )
 
+    node_pools: Dict[str, str] = {}
+    if _NODE_POOL_ENV_KEYS[0] in source or _NODE_POOL_ENV_KEYS[1] in source:
+        from app.node_pool import NodePoolError, parse_pool
+
+        for key, protocol in ((_NODE_POOL_ENV_KEYS[0], "smp"), (_NODE_POOL_ENV_KEYS[1], "xftp")):
+            value = _as_str(source, key)
+            if value:
+                try:
+                    parse_pool(value, protocol)
+                except NodePoolError as exc:
+                    raise ConfigError(
+                        "%s is set but is not a valid %s pool: %s. Fix it or leave it empty; "
+                        "an invalid explicit value never falls back to the encrypted vault" % (key, protocol, exc)
+                    ) from None
+            node_pools[key] = value
+
     node_ws_url = _as_url(source, _ENV_PREFIX + "NODE_WS_URL", "ws://127.0.0.1:5225", ["ws", "wss"])
     node_allow_remote = _as_bool(source, _ENV_PREFIX + "NODE_ALLOW_REMOTE", False)
     _validate_node_endpoint(node_ws_url, node_allow_remote, production, warnings)
@@ -849,7 +884,10 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         connector_allowed_domains=_as_host_list(source, _ENV_PREFIX + "CONNECTOR_ALLOWED_DOMAINS"),
         payment_webhook_secret=_as_str(source, _ENV_PREFIX + "PAYMENT_WEBHOOK_SECRET"),
         commerce_webhook_secret=_as_str(source, _ENV_PREFIX + "COMMERCE_WEBHOOK_SECRET"),
+        node_smp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[0], ""),
+        node_xftp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[1], ""),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
+        explicit_keys=frozenset(source),
         warnings=warnings,
     )
 
@@ -1031,14 +1069,19 @@ def self_test() -> List[str]:
         path.chmod(mode)
         return path
 
+    def is_gateway_env(name: str) -> bool:
+        return name.startswith(_ENV_PREFIX) or name in _NODE_POOL_ENV_KEYS
+
     def isolate(path: Optional[Path], process: Optional[Dict[str, str]], explicit: bool):
         """Run :func:`load_config` with only the variables this case names.
 
         The save/restore in the ``finally`` is what makes the suite re-runnable
         and re-entrant from a gateway that is itself configured from the real
-        environment.
+        environment.  The bare node-pool names are cleared too: they are read
+        from the process environment exactly like ``POPOPX_*``, so a developer's
+        shell must not satisfy an assertion this suite is not making.
         """
-        saved = {key: value for key, value in os.environ.items() if key.startswith(_ENV_PREFIX)}
+        saved = {key: value for key, value in os.environ.items() if is_gateway_env(key)}
         for key in saved:
             del os.environ[key]
         for key, value in (process or {}).items():
@@ -1046,7 +1089,7 @@ def self_test() -> List[str]:
         try:
             return load_config(path if explicit else None)
         finally:
-            for key in [k for k in os.environ if k.startswith(_ENV_PREFIX)]:
+            for key in [k for k in os.environ if is_gateway_env(k)]:
                 del os.environ[key]
             os.environ.update(saved)
 
@@ -1336,6 +1379,27 @@ def self_test() -> List[str]:
     check("an_empty_h5_server_secret_is_a_choice_not_a_mistake", not any("H5_SERVER_SECRET" in w for w in load({"POPOPX_H5_SERVER_SECRET": None}).warnings))
     check("a_multibyte_secret_is_measured_in_bytes_not_characters", any("15 bytes" in w for w in load({"POPOPX_H5_SERVER_SECRET": "字" * 5}).warnings))
 
+    # ── 10b. the bare node-pool keys ────────────────────────────────────────
+    pool_key = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii").rstrip("=")
+    pool_value = "smp://%s@relay.example.com" % pool_key
+    explicit_pool = load({"NODE_SMP_SERVERS": pool_value})
+    check(
+        "a_valid_node_pool_env_is_loaded",
+        explicit_pool.node_smp_servers == pool_value and explicit_pool.node_xftp_servers == "",
+    )
+    check("the_node_pool_env_key_is_marked_explicit", "NODE_SMP_SERVERS" in explicit_pool.explicit_keys)
+    process_pool = load({}, process={"NODE_SMP_SERVERS": pool_value})
+    check("a_bare_node_pool_process_variable_reaches_the_config", process_pool.node_smp_servers == pool_value)
+    check(
+        "an_explicitly_empty_node_pool_key_is_still_explicit",
+        "NODE_SMP_SERVERS" in load({"NODE_SMP_SERVERS": ""}).explicit_keys,
+    )
+    refuses(
+        "an_invalid_node_pool_env_is_refused",
+        "NODE_SMP_SERVERS",
+        lambda: load({"NODE_SMP_SERVERS": "smp://nope"}),
+    )
+
     # ── 11. the shipped template, and the contract between the two files ────
     example = root / ".env.example"
     if not example.is_file():
@@ -1360,7 +1424,14 @@ def self_test() -> List[str]:
         name = "the_documented_default_for_%s_is_the_real_default" % key[len(_ENV_PREFIX) :].lower()
         with_key = isolate(write(dict(base_env, **{key: value})), None, True)
         without_key = isolate(write({k: v for k, v in dict(base_env).items() if k != key}), None, True)
-        if dataclasses.asdict(with_key) != dataclasses.asdict(without_key):
+        with_key_dict = dataclasses.asdict(with_key)
+        without_key_dict = dataclasses.asdict(without_key)
+        # Presence itself is the one thing a documented value is allowed to
+        # change: the runtime-config layer uses it to decide whether an
+        # explicitly empty NODE_* key blocks the encrypted vault.
+        with_key_dict.pop("explicit_keys", None)
+        without_key_dict.pop("explicit_keys", None)
+        if with_key_dict != without_key_dict:
             raise AssertionError("config self_test: %s is documented as %r in .env.example but omitting it changes the config" % (key, value))
         credit(name)
 

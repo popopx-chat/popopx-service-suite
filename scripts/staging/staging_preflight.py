@@ -23,6 +23,10 @@ Usage:
       --env-file /etc/popopx-service-suite/staging.env \
       --online --require-node --node-probe
 
+  # Fail unless at least one SMP/XFTP pool resolves from env, vault or preset:
+  python3 scripts/staging/staging_preflight.py \
+      --env-file /etc/popopx-service-suite/staging.env --require-node-pool
+
   # Check the checker without any host or secret:
   python3 scripts/staging/staging_preflight.py --self-test
 
@@ -40,6 +44,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import stat
 import sys
@@ -57,6 +62,19 @@ TEMPLATE_PATH = REPO_ROOT / "deploy" / "staging" / "staging.env.example"
 sys.path.insert(0, str(GATEWAY_ROOT))
 
 from app.config import Config, ConfigError, load_config, parse_dotenv  # noqa: E402
+from app.node_pool import (  # noqa: E402
+    NodePoolError,
+    PoolResolution,
+    parse_pool,
+    redact_node_uris,
+    resolve_pool,
+)
+from app.node_pool_preset import load_preset  # noqa: E402
+from app.runtime_config import (  # noqa: E402
+    RuntimeConfigCipher,
+    RuntimeConfigError,
+    RuntimeConfigUnavailable,
+)
 
 _PLACEHOLDER_RE = re.compile(
     r"(change[_-]?me|replace[_-]?me|placeholder|your[_-]|todo|example\.(com|org|net)|<[^>]+>)",
@@ -97,6 +115,9 @@ _SECRET_KEYS = (
     "POPOPX_COMMERCE_WEBHOOK_SECRET",
     "POPOPX_BOOKING_WEBHOOK_SECRET",
 )
+# Bare keys, not POPOPX_-prefixed: the node-pool seam reads the names the node
+# installer already uses in /etc/default/popopx-node.
+_NODE_POOL_KEYS = ("NODE_SMP_SERVERS", "NODE_XFTP_SERVERS")
 
 
 @dataclass
@@ -355,6 +376,172 @@ def _check_policy(values: Dict[str, str], findings: List[Finding]) -> None:
             )
 
 
+def _read_vault_node_pools(
+    db_path: Path, vault_key: str
+) -> Tuple[Dict[str, Dict[str, object]], str]:
+    """Read ``runtime_config`` node-pool rows through a read-only connection.
+
+    Returns ``({name: {"stored", "value", "error"}}, warning)``. The warning is
+    for a probe that could not run at all (an unreadable database); a stored row
+    that cannot be opened is reported per name because the gateway itself fails
+    closed on it. Neither the sealed text nor a URI is ever returned in a
+    finding.
+    """
+
+    rows: Dict[str, Dict[str, object]] = {}
+    if not db_path.is_file():
+        return rows, ""
+    uri = "file:%s?mode=ro" % urllib.parse.quote(db_path.resolve().as_posix(), safe="/")
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error as exc:
+        return rows, "cannot open POPOPX_DB_PATH read-only: %s" % exc
+    try:
+        try:
+            fetched = list(
+                connection.execute(
+                    "SELECT name, sealed FROM runtime_config WHERE scope = 'node_pool'"
+                )
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return rows, ""
+            return rows, "cannot read runtime_config: %s" % exc
+        except sqlite3.Error as exc:
+            return rows, "cannot read runtime_config: %s" % exc
+    finally:
+        connection.close()
+
+    fetched = [(str(name), sealed) for name, sealed in fetched if str(name) in _NODE_POOL_KEYS]
+    if not fetched:
+        return rows, ""
+    if not vault_key.strip():
+        for name, _sealed in fetched:
+            rows[name] = {
+                "stored": True,
+                "value": None,
+                "error": "the vault row exists but POPOPX_VAULT_KEY is empty",
+            }
+        return rows, ""
+    cipher = RuntimeConfigCipher(vault_key)
+    if not cipher.available:
+        for name, _sealed in fetched:
+            rows[name] = {
+                "stored": True,
+                "value": None,
+                "error": "the vault row exists but the 'cryptography' wheel is not installed on this interpreter",
+            }
+        return rows, ""
+    for name, sealed in fetched:
+        try:
+            opened = cipher.open(str(sealed), scope="node_pool", name=name)
+        except (RuntimeConfigError, RuntimeConfigUnavailable) as exc:
+            rows[name] = {"stored": True, "value": None, "error": str(exc)}
+            continue
+        rows[name] = {"stored": True, "value": opened, "error": ""}
+    return rows, ""
+
+
+def _pool_detail(resolution: PoolResolution) -> str:
+    bits: List[str] = []
+    if resolution.explicit_empty:
+        bits.append("explicitly empty")
+    if resolution.placeholder:
+        bits.append("placeholder only")
+    if resolution.pool is not None:
+        bits.append("%d node(s) / %d host(s)" % (len(resolution.pool.servers), resolution.pool.host_count))
+    return (": " + ", ".join(bits)) if bits else ""
+
+
+def _check_node_pools(
+    values: Dict[str, str],
+    config: Optional[Config],
+    findings: List[Finding],
+    *,
+    require_node_pool: bool,
+) -> None:
+    """Resolve both pools through the runtime's env > vault > preset chain.
+
+    Read-only and value-free: findings carry sources, counts and masked detail,
+    never a URI. An invalid explicit env value already failed the config load;
+    a placeholder explicit value is refused here because ``example.invalid`` is
+    the template's default, not a relay.
+    """
+
+    if config is None:
+        return
+    preset = load_preset()
+    preset_values = {"smp": preset.smp, "xftp": preset.xftp}
+
+    vault: Dict[str, Dict[str, object]] = {}
+    db_path = values.get("POPOPX_DB_PATH", "").strip()
+    if db_path:
+        try:
+            database_path = Path(db_path)
+        except (TypeError, ValueError):
+            database_path = None
+        if database_path is not None:
+            vault, vault_warning = _read_vault_node_pools(database_path, values.get("POPOPX_VAULT_KEY", ""))
+            if vault_warning:
+                _add(findings, "WARN", "node_pool.vault", vault_warning)
+
+    usable: List[str] = []
+    for key, protocol in (("NODE_SMP_SERVERS", "smp"), ("NODE_XFTP_SERVERS", "xftp")):
+        env_value = str(getattr(config, "node_%s_servers" % protocol) or "")
+        env_explicit = key in config.explicit_keys
+        if env_explicit and env_value.strip():
+            try:
+                if parse_pool(env_value, protocol).placeholder:
+                    _add(
+                        findings,
+                        "ERROR",
+                        key,
+                        "placeholder relay (example.invalid) is set explicitly; remove the key or name a real relay",
+                    )
+            except NodePoolError:
+                pass  # the config load already refused this value and named the key
+
+        row = vault.get(key) or {}
+        resolution = resolve_pool(
+            protocol,
+            env_value=env_value,
+            env_explicit=env_explicit,
+            vault_value=row.get("value"),  # type: ignore[arg-type]
+            vault_stored=bool(row.get("stored")),
+            preset_value=preset_values.get(protocol),
+            preset_error=preset.error,
+        )
+        if resolution.error:
+            detail = str(row.get("error") or resolution.error)
+            _add(
+                findings,
+                "ERROR",
+                key,
+                "unusable %s pool (source %s): %s"
+                % (protocol, resolution.source, redact_node_uris(detail)),
+            )
+            continue
+        if resolution.usable:
+            usable.append(protocol)
+            continue
+        _add(
+            findings,
+            "WARN",
+            key,
+            "no usable %s pool (source %s%s); the gateway will not manage this protocol"
+            % (protocol, resolution.source, _pool_detail(resolution)),
+        )
+
+    if require_node_pool and not usable:
+        _add(
+            findings,
+            "ERROR",
+            "node_pool",
+            "no usable SMP/XFTP pool from env, encrypted vault or the compiled preset; "
+            "set NODE_SMP_SERVERS/NODE_XFTP_SERVERS or save an encrypted pool in the console",
+        )
+
+
 def _load_gateway_config(env_file: Path) -> Tuple[Optional[Config], Optional[str]]:
     """Call the production loader without local POPOPX_* variables overriding it."""
     saved: Dict[str, str] = {}
@@ -370,7 +557,9 @@ def _load_gateway_config(env_file: Path) -> Tuple[Optional[Config], Optional[str
         os.environ.update(saved)
 
 
-def validate_static(path: Path) -> Tuple[List[Finding], Optional[Config]]:
+def validate_static(
+    path: Path, *, require_node_pool: bool = False
+) -> Tuple[List[Finding], Optional[Config]]:
     findings: List[Finding] = []
     values = _check_file(path, findings)
     if values is None:
@@ -385,6 +574,7 @@ def validate_static(path: Path) -> Tuple[List[Finding], Optional[Config]]:
     elif config is not None:
         for warning in config.warnings:
             _add(findings, "WARN", "gateway.config", warning)
+        _check_node_pools(values, config, findings, require_node_pool=require_node_pool)
     return findings, config
 
 
@@ -603,6 +793,79 @@ def _self_test() -> int:
         findings, _ = validate_static(readable)
         check("world-readable env file is refused", _has_error(findings))
 
+        # ── node pools: env > vault > preset, value-free findings ───────────
+        relay_key = "d" * 43
+        pool_env = root / "node-pool-env.env"
+        pool_values = dict(base)
+        pool_values["NODE_SMP_SERVERS"] = "smp://%s@relay1.example.com" % relay_key
+        pool_values["NODE_XFTP_SERVERS"] = "xftp://%s@files.example.com:5224" % relay_key
+        _write_fixture(pool_env, pool_values)
+        findings, _ = validate_static(pool_env)
+        check("an explicit node pool is admitted", not _has_error(findings))
+        check(
+            "a node pool finding never quotes the URI",
+            not any(
+                "relay1.example.com" in item.message or "smp://" in item.message for item in findings
+            ),
+        )
+        findings, _ = validate_static(pool_env, require_node_pool=True)
+        check("--require-node-pool admits an explicit pool", not _has_error(findings))
+        findings, _ = validate_static(good, require_node_pool=True)
+        check("--require-node-pool refuses a placeholder-only preset", _has_error(findings))
+
+        disabled = root / "node-pool-disabled.env"
+        disabled_values = dict(base)
+        disabled_values["NODE_SMP_SERVERS"] = ""
+        disabled_values["NODE_XFTP_SERVERS"] = ""
+        _write_fixture(disabled, disabled_values)
+        findings, _ = validate_static(disabled)
+        check("an empty explicit pool disables without error", not _has_error(findings))
+
+        placeholder_pool = root / "node-pool-placeholder.env"
+        placeholder_values = dict(base)
+        placeholder_values["NODE_SMP_SERVERS"] = "smp://%s@example.invalid" % relay_key
+        _write_fixture(placeholder_pool, placeholder_values)
+        findings, _ = validate_static(placeholder_pool)
+        check("an explicit placeholder relay is refused", _has_error(findings))
+
+        invalid_pool = root / "node-pool-invalid.env"
+        invalid_values = dict(base)
+        invalid_values["NODE_XFTP_SERVERS"] = "xftp://nope"
+        _write_fixture(invalid_pool, invalid_values)
+        findings, _ = validate_static(invalid_pool)
+        check("an invalid explicit pool is refused", _has_error(findings))
+
+        cipher = RuntimeConfigCipher("b" * 64)
+        if cipher.available:
+            from app.database import Database
+
+            vault_db = root / "vault-gateway.db"
+            database = Database(vault_db)
+            sealed = cipher.seal(
+                "smp://%s@relay-vault.example.com" % relay_key,
+                scope="node_pool",
+                name="NODE_SMP_SERVERS",
+            )
+            database.execute(
+                "INSERT INTO runtime_config (scope, name, sealed, meta_json, updated_at_ms, updated_by) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("node_pool", "NODE_SMP_SERVERS", sealed, "{}", 1, "self-test"),
+            )
+            database.close_all()
+            os.chmod(vault_db, 0o600)
+            vault_env = root / "node-pool-vault.env"
+            vault_values = dict(base)
+            vault_values["POPOPX_DB_PATH"] = str(vault_db)
+            _write_fixture(vault_env, vault_values)
+            findings, _ = validate_static(vault_env, require_node_pool=True)
+            check("a vault-provided node pool is admitted", not _has_error(findings))
+            check(
+                "the vault probe never quotes the URI",
+                not any("relay-vault" in item.message for item in findings),
+            )
+        else:
+            print("skip: the vault pool check needs the cryptography wheel", file=sys.stderr)
+
     failed = [name for name, ok in checks if not ok]
     if failed:
         for name in failed:
@@ -624,6 +887,11 @@ def main() -> int:
         help="fail when /healthz reports node_connected=false (use with --online)",
     )
     parser.add_argument("--node-probe", action="store_true", help="TCP/TLS reachability probe for POPOPX_NODE_WS_URL")
+    parser.add_argument(
+        "--require-node-pool",
+        action="store_true",
+        help="fail unless at least one of NODE_SMP_SERVERS/NODE_XFTP_SERVERS resolves from env, vault or preset",
+    )
     parser.add_argument("--json", action="store_true", help="print findings as JSON")
     parser.add_argument("--self-test", action="store_true", help="run the checker against temporary fixtures")
     args = parser.parse_args()
@@ -634,7 +902,7 @@ def main() -> int:
         parser.error("--env-file is required unless --self-test is used")
 
     path = Path(args.env_file).expanduser()
-    findings, _config = validate_static(path)
+    findings, _config = validate_static(path, require_node_pool=args.require_node_pool)
     values = parse_dotenv(path) if path.is_file() else {}
 
     if args.online:

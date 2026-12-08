@@ -59,6 +59,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
+from .node_pool import redact_node_uris
+
 LOG = logging.getLogger("popopx.agent_bridge")
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -96,8 +98,15 @@ class NodeCommandError(NodeError):
 
     def __init__(self, chat_error: Mapping[str, Any], command: str) -> None:
         self.chat_error = dict(chat_error)
-        self.command = command
-        super().__init__("%s -> %s" % (command, json.dumps(chat_error, ensure_ascii=False)[:400]))
+        # A refused `/smp <servers>` or `/xftp <servers>` carries node URIs in the
+        # command, and the node may echo one in its message. Every consumer
+        # renders this exception with `str()` or logs it, so redact here once
+        # rather than trusting each of them.
+        self.command = redact_node_uris(command)
+        super().__init__(
+            "%s -> %s"
+            % (self.command, redact_node_uris(json.dumps(chat_error, ensure_ascii=False)[:400]))
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -586,6 +595,32 @@ def cmd_create_address(user_id: int, *, pq_ratchet: Optional[bool] = None) -> st
 
 def cmd_show_address(user_id: int) -> str:
     return "/_show_address %d" % int(user_id)
+
+
+def cmd_get_smp_servers() -> str:
+    """`/smp` (Commands.hs:6849) — the active user's SMP server list."""
+    return "/smp"
+
+
+def cmd_set_smp_servers(servers: str) -> str:
+    """`/smp <servers>` (Commands.hs:6850) — replace the active user's SMP list.
+
+    Space-separated at this level; a single token may carry comma-separated
+    alternate hosts (Options.hs:539-540). ``node_pool.parse_pool`` already
+    validated the text, and the result is never logged: the command contains
+    host names and possibly basic-auth.
+    """
+    return "/smp " + str(servers)
+
+
+def cmd_get_xftp_servers() -> str:
+    """`/xftp` (Commands.hs:6851) — the active user's XFTP server list."""
+    return "/xftp"
+
+
+def cmd_set_xftp_servers(servers: str) -> str:
+    """`/xftp <servers>` (Commands.hs:6851) — replace the active user's XFTP list."""
+    return "/xftp " + str(servers)
 
 
 def cmd_connect(user_id: int, invitation_or_address: str, *, incognito: bool = False) -> str:
@@ -1464,6 +1499,10 @@ def self_test() -> List[str]:
         "/_start",                        # Commands.hs:6713-6715
         "/_user ",                        # Commands.hs:6690
         "/users",                         # Commands.hs:6689, COMMANDS.md:2689
+        "/smp",                           # Commands.hs:6849-6850
+        "/smp ",                          # the setter takes the list as its argument
+        "/xftp",                          # Commands.hs:6851
+        "/xftp ",                         # the setter takes the list as its argument
     )
     built_commands = (
         cmd_start(), cmd_list_users(), cmd_create_user("a", "b"), cmd_show_user(1),
@@ -1471,14 +1510,27 @@ def self_test() -> List[str]:
         cmd_show_address(1), cmd_connect(1, "popopx://invite/x"), cmd_accept_contact(1),
         cmd_list_contacts(1), cmd_service_response(1, 2, {"a": 1}),
         cmd_set_accept_member_contacts(1, True), cmd_send(1, composed_text("x")),
+        cmd_get_smp_servers(), cmd_set_smp_servers("smp://key@relay.example.com"),
+        cmd_get_xftp_servers(), cmd_set_xftp_servers("xftp://key@files.example.com:5224"),
     )
     check("every_built_command_uses_a_real_node_prefix",
           all(any(cmd.startswith(prefix) for prefix in node_commands) for cmd in built_commands))
-    check("the_prefix_census_is_not_empty", len(node_commands) == 14)
+    check("the_prefix_census_is_not_empty", len(node_commands) == 18)
     # Control for the line above: the phantom spelling that caused this must be the
     # one thing the census refuses.
     check("the_prefix_census_refuses_the_phantom_form",
           not any("/_users".startswith(prefix) for prefix in node_commands))
+
+    # A refused pool write must not surface a node URI through str() or a log
+    # line; `NodeCommandError` is what every caller renders.
+    leaked = NodeCommandError(
+        {"type": "error", "errorType": {"type": "commandError",
+                                        "message": "cannot read smp://secret@relay.example.com"}},
+        "smp smp://secret@relay.example.com",
+    )
+    check("a_node_command_error_redacts_the_command_uri", "relay.example.com" not in str(leaked))
+    check("a_node_command_error_redacts_the_message_uri", "relay.example.com" not in str(leaked))
+    check("the_redacted_error_still_names_the_command_form", "commandError" in str(leaked))
 
     # Payloads captured from `popopx-chat` 7.1.2.0 over its WebSocket API on
     # 2026-11-21 (`/users`, `/_contacts 1`) and pasted verbatim. They hold the

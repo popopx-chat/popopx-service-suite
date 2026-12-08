@@ -147,6 +147,27 @@ gh api repos/popopx-chat/popopx-service-suite/deployments --jq 'length'
 说明：3.9 审计中的 8 条接受项仍是 D1 已签署的 3.9 CI 兼容层残余风险；3.11 审计无已知漏洞。
 这些数字来自当前未提交工作树，提交后若文件变化应以重新运行结果为准。
 
+### 5.1 复测（2026-12-09，`feat/runtime-config-node-pool` 工作树）
+
+新增加密运行时配置与节点池机制（`app.node_pool`、`app.node_pool_preset`、`app.runtime_config`
+三组自检 + 两个 pytest 文件 + 预检脚本 `--require-node-pool` 扩展）后，本节表格全部重测；
+上表 2026-12-08 的记录作为历史证据保留，不覆盖。
+
+| 门禁 | 命令/环境 | 实测结果 |
+|---|---|---|
+| 全量 self-test（3.9） | `.venv` 3.9.6 + requirements-dev | `3622 checks passed across 43 groups`，rc=0 |
+| 全量 self-test（3.11） | CPython 3.11.18 + requirements-dev | `3622 checks passed across 43 groups`，rc=0 |
+| pytest（3.9） | 同上环境 | `194 passed`，rc=0 |
+| pytest（3.11） | 同上环境 | `194 passed`，rc=0 |
+| 无 wheel 兼容（3.9） | `venv --without-pip`，仅标准库 | `3381 checks passed across 40 groups`，rc=0；同一组 3 个具名 SKIPPED |
+| `py_compile`（3.9 / 3.11） | `python -m compileall -q gateway` | 71 个 `.py` 文件均通过（ci.yml 的 compile-gate 同口径） |
+| 依赖审计（3.9） | 独立 runtime venv + `pip-audit==2.9.0` | 20 条已知通告 / 5 个包；对照基线接受 8 条，新增 0，rc=0 |
+| 依赖审计（3.11） | 独立 runtime venv + `pip-audit==2.9.0` | `No known vulnerabilities found`；新增 0，rc=0 |
+| 预检脚本自检 | `staging_preflight.py --self-test`（3.9 与 3.11，均带 wheel） | 两种解释器均 `26 checks passed`，rc=0；缺 `cryptography` 的解释器为 24 条并具名跳过 vault 用例 |
+| 备份/恢复演练自检 | `backup_restore_drill.py --self-test` | `9 checks passed`，rc=0 |
+| 模板拒绝路径 | 对 `deploy/staging/staging.env.example` 运行预检 | `16 error(s), 1 warning(s)`，rc=1（预期：占位符必须被拒绝；A/B 复测 HEAD 脚本同为 16/1，非本分支改动） |
+| 节点池预检放行 | 构造 vault 行 + 合法 `smp://` 池，`--require-node-pool` | 无 ERROR、无 URI 泄漏（预检自检内覆盖） |
+
 ## 6. 当前仍需外部提供的最小集合
 
 1. GitHub `staging` Environment（或等价受控目标）及保护规则。

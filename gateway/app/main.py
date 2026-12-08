@@ -132,6 +132,7 @@ from app.body_limits import (
     read_bounded,
 )
 from app.config import Config, ConfigError, load_config
+from app.runtime_config import RuntimeConfigError, RuntimeConfigService, RuntimeConfigUnavailable
 from app.crypto_service import (
     ECO_MARKER,
     H5_NONCE_PARAM,
@@ -2587,12 +2588,17 @@ class InboundRouter:
         plugins: Dict[str, MountedPlugin],
         *,
         broker: Optional[Any] = None,
+        runtime: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.billing = billing
         self.eco = eco
         self.plugins = plugins
+        # The encrypted runtime config, when the router lives inside a Gateway.
+        # A standalone router (tests, embedders) keeps reading the static Config,
+        # which is the same precedence chain with an empty vault layer.
+        self.runtime = runtime
         # The zero-retention broker is owned by the gateway process; passing it
         # in keeps the utility preset's click path on the same in-memory buffer
         # the data-lifecycle API uses. A router constructed on its own (tests,
@@ -2952,14 +2958,26 @@ class InboundRouter:
     def _booking_adapter(self) -> Any:
         """The merchant side of the booking preset: webhook when configured, demo otherwise.
 
-        Config refuses the half-configured pair at boot, so reaching here means
-        either both values are set or neither is; there is no third state.
+        The effective pair can now come from the encrypted runtime config, and a
+        stored row that cannot be decrypted must not silently demote a merchant
+        deployment to the demo adapter. That case is reported as a rejected tool
+        click (``ValueError`` is what ``_run_booking_preset`` catches) and logged.
         """
 
-        if self.config.booking_webhook_url and self.config.booking_webhook_secret:
-            return booking_adapter_module.WebhookBookingAdapter(
-                self.config.booking_webhook_url, self.config.booking_webhook_secret
+        if self.runtime is None:
+            url, secret = self.config.booking_webhook_url, self.config.booking_webhook_secret
+        else:
+            settings = self.runtime.connector_settings()
+            url, secret = settings.booking_webhook_url, settings.booking_webhook_secret
+            stored_booking = (
+                settings.sources.get("BOOKING_WEBHOOK_URL") == "vault"
+                or settings.sources.get("BOOKING_WEBHOOK_SECRET") == "vault"
             )
+            if settings.error and (url or secret or stored_booking):
+                LOG.error("booking runtime configuration is unusable: %s", settings.error)
+                raise ValueError("booking runtime configuration is unusable")
+        if url and secret:
+            return booking_adapter_module.WebhookBookingAdapter(url, secret)
         return booking_adapter_module.DemoBookingAdapter()
 
     async def _run_booking_preset(
@@ -3246,6 +3264,10 @@ class Gateway:
             send_files=config.node.send_files,
         )
         self.eco = EcoService(config, self.db, self.billing, self.bridge)
+        # Before the adapters: each one reads its secret through this service, so
+        # an update from the console takes effect on the next request without a
+        # restart. Construction also upgrades the schema to v6.
+        self.runtime = RuntimeConfigService(self.db, config, bridge=self.bridge)
         # The commercial connectors share one approval gate: an order is the only
         # high-risk action that also needs a place to park a pending verdict, and a
         # second in-memory registry would let two receipts for the same order
@@ -3256,12 +3278,14 @@ class Gateway:
             self.billing,
             service_id=self.eco.service_id,
             webhook_secret=config.payment_webhook_secret,
+            secret_provider=self.runtime.payment_webhook_secret,
         )
         self.commerce = commerce_connector.CommerceAdapter(
             self.db,
             self.approval_gate,
             service_id=self.eco.service_id,
             webhook_secret=config.commerce_webhook_secret,
+            secret_provider=self.runtime.commerce_webhook_secret,
         )
         # A paid checkout that names an order reconciles it without the payment
         # adapter importing the commerce one. A failure there is reported, not
@@ -3270,6 +3294,7 @@ class Gateway:
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
+            domains_provider=self.runtime.connector_allowed_domains,
             vault=vault_for(config.vault_key, config.vault_keys_old),
             menu_sink=self.eco.store_menu,
         )
@@ -3283,7 +3308,13 @@ class Gateway:
         # admits into this exact broker.
         self.data_lifecycle_broker = lifecycle_engine.ZeroRetentionBroker()
         self.router = InboundRouter(
-            config, self.db, self.billing, self.eco, self.plugins, broker=self.data_lifecycle_broker
+            config,
+            self.db,
+            self.billing,
+            self.eco,
+            self.plugins,
+            broker=self.data_lifecycle_broker,
+            runtime=self.runtime,
         )
         self.data_lifecycle_temp = lifecycle_cleanup.TempArea()
         # The bridge takes its callbacks as constructor arguments, and its handler
@@ -3293,7 +3324,17 @@ class Gateway:
         # engine exist.
         self.bridge._on_message = self.router.on_message
         self.bridge._on_event = self.router.on_event
-        self.bridge._on_state = self.router.on_state
+        self._router_on_state = self.router.on_state
+
+        async def _on_node_state(up: bool, detail: str) -> None:
+            await self._router_on_state(up, detail)
+            if up:
+                try:
+                    await self.runtime.apply_node_pools(actor="bridge")
+                except Exception:  # noqa: BLE001 - a pool switch must not take the link down
+                    LOG.exception("node pool re-apply after connect failed")
+
+        self.bridge._on_state = _on_node_state
         # Created by :meth:`start`, inside the loop: on Python 3.9 `asyncio.Event()`
         # binds the current event loop at construction and raises when there is none,
         # which is exactly the state a gateway object is in between `create_app` and
@@ -3333,6 +3374,7 @@ class Gateway:
                     billing=self.billing,
                     eco=self.eco,
                     gate=self.gate,
+                    runtime=self.runtime,
                     spec=spec,
                 )
                 router = module.create_router(deps)
@@ -3944,6 +3986,15 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             status_code=exc.status,
         )
 
+    @app.exception_handler(RuntimeConfigError)
+    async def _runtime_config_error(_request: Request, exc: RuntimeConfigError) -> JSONResponse:
+        # `str(exc)` names fields and reasons, never values: the service validates
+        # before it seals, and the node switch redacts URIs before it reports.
+        return JSONResponse(
+            {"ok": False, "error": "runtime_config_refused", "detail": str(exc)},
+            status_code=int(getattr(exc, "status_code", 400)),
+        )
+
     @app.exception_handler(NodeCommandError)
     async def _node_command_error(_request: Request, exc: NodeCommandError) -> JSONResponse:
         # A command error means the socket worked: the node read the command and
@@ -4384,6 +4435,22 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             raise not_found("token_not_found", "no service token with that id")
         changed = scoped_acl.revoke_token(gw.db, token_id)
         return {"ok": True, "id": token_id, "revoked": changed}
+
+    # ── encrypted runtime configuration ─────────────────────────────────────
+    # Root-only, and write-only by contract: the response never carries a
+    # secret, a webhook URL or a node URI. A node-pool update also runs the
+    # probe -> set -> read-back switch before the PUT answers.
+
+    @app.get("/api/v1/admin/runtime-config")
+    async def admin_runtime_config_get(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        return gw.runtime.status()
+
+    @app.put("/api/v1/admin/runtime-config")
+    async def admin_runtime_config_put(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        return await gw.runtime.update(body, actor=request_principal(request))
 
     @app.post("/api/v1/node/address")
     async def node_address(request: Request) -> Dict[str, Any]:
@@ -8092,6 +8159,9 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.compute.registry",
     "app.compute.authorizer",
     "app.vault",
+    "app.node_pool",
+    "app.node_pool_preset",
+    "app.runtime_config",
     "app.crypto_service",
     "app.billing_service",
     "app.agent_bridge",

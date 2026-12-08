@@ -61,6 +61,7 @@ __all__ = [
     "VaultError",
     "VaultUnavailable",
     "is_sealed",
+    "key_id_of",
     "migrate_secrets",
     "parse_vault_key",
     "vault_for",
@@ -136,6 +137,11 @@ def parse_vault_key(raw: Any) -> bytes:
 
 def _key_id_of(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()[:_KEY_ID_CHARS]
+
+
+def key_id_of(raw: bytes) -> str:
+    """Public key-id helper for envelopes that share the vault key but not the format."""
+    return _key_id_of(raw)
 
 
 def is_sealed(value: Any) -> bool:

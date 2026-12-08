@@ -165,15 +165,30 @@ class PaymentAdapter:
         service_id: str = "",
         webhook_secret: str = "",
         refund_secret: str = "",
+        secret_provider: Optional[Callable[[], str]] = None,
         now_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self.db = db
         self.billing = billing
         self.service_id = clean_text(service_id, 64)
-        self.webhook_secret = str(webhook_secret or "")
-        self.refund_secret = str(refund_secret or self.webhook_secret)
+        self._webhook_secret_static = str(webhook_secret or "")
+        self._secret_provider = secret_provider
+        self._refund_secret_static = str(refund_secret or "")
         self.now_fn = now_fn or (lambda: int(time.time() * 1000))
         self._order_reconciler: Optional[Callable[..., Any]] = None
+
+    @property
+    def webhook_secret(self) -> str:
+        """The effective settlement secret: the vault-backed provider when one is
+        wired, else the value passed at mount time. An unreadable vault row
+        yields "", which fails signature verification closed."""
+        if self._secret_provider is not None:
+            return str(self._secret_provider() or "")
+        return self._webhook_secret_static
+
+    @property
+    def refund_secret(self) -> str:
+        return self._refund_secret_static or self.webhook_secret
 
     # ── checkout ────────────────────────────────────────────────────────────
     def create_session(

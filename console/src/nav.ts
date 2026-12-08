@@ -59,6 +59,7 @@ export const NAV: NavGroup[] = [
       { k: "callbacks", n: "回调" },
       { k: "tokens", n: "API 令牌" },
       { k: "settings", n: "设置" },
+      { k: "runtimeConfig", n: "加密配置" },
       { k: "diagnostics", n: "诊断" },
     ],
   },

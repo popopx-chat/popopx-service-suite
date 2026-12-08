@@ -57,7 +57,10 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: drain claims it, and without a claim timestamp an `in_flight` row left by a
 #: crashed process could never be told apart from one being worked on, so it
 #: stayed orphaned forever. A v3 file gets the column added in place.
-SCHEMA_VERSION = 5
+#: v6 adds ``runtime_config``: the sealed rows the admin console writes for
+#: connector, alert and node-pool settings, plus a value-free audit trail. The
+#: table is additive; no existing row is rewritten.
+SCHEMA_VERSION = 6
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -520,6 +523,34 @@ CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
 -- Anything the console can toggle at runtime, as JSON. A key/value table
 -- rather than one column per knob so a plugin can store its own settings
 -- without a migration.
+-- Runtime configuration written from the admin console. `sealed` is always an
+-- `rc1:` AES-256-GCM envelope; plaintext is never stored here. `meta_json`
+-- carries counts and masked fingerprints only (never a secret or a node URI).
+CREATE TABLE IF NOT EXISTS runtime_config (
+    scope               TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    sealed              TEXT NOT NULL,
+    meta_json           TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms       INTEGER NOT NULL,
+    updated_by          TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (scope, name)
+);
+
+-- One row per admin mutation or node-pool apply. `detail_json` may carry a
+-- state name, counts and masked fingerprints, never a value or URI.
+CREATE TABLE IF NOT EXISTS runtime_config_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    actor               TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    scope               TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_runtime_config_audit_ts
+    ON runtime_config_audit(ts_ms DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
     key                 TEXT PRIMARY KEY,
     value_json          TEXT NOT NULL,
@@ -1337,6 +1368,41 @@ class Database:
                     " ON h5_auth_nonces (created_at_ms)"
                 )
                 conn.execute("PRAGMA user_version=5")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 6:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` created the v6 tables; this step is the
+                # honest bookmark for a file that only reached v5.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS runtime_config ("
+                    " scope TEXT NOT NULL,"
+                    " name TEXT NOT NULL,"
+                    " sealed TEXT NOT NULL,"
+                    " meta_json TEXT NOT NULL DEFAULT '{}',"
+                    " updated_at_ms INTEGER NOT NULL,"
+                    " updated_by TEXT NOT NULL DEFAULT '',"
+                    " PRIMARY KEY (scope, name))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS runtime_config_audit ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " ts_ms INTEGER NOT NULL,"
+                    " actor TEXT NOT NULL,"
+                    " action TEXT NOT NULL,"
+                    " scope TEXT NOT NULL,"
+                    " name TEXT NOT NULL,"
+                    " detail_json TEXT NOT NULL DEFAULT '{}')"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runtime_config_audit_ts"
+                    " ON runtime_config_audit(ts_ms DESC)"
+                )
+                conn.execute("PRAGMA user_version=6")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
