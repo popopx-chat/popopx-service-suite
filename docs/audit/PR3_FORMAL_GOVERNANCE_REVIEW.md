@@ -1,5 +1,10 @@
 # PR #3 正式治理审查记录
 
+> **2026-12-08 状态补注：D1 已由项目所有者签署（`SIGNED_BY_OWNER` @ `5aa8308`），
+> PR #3 后续已由 `rwadep` 批准并合并为 `aeb4fda`。** 本文的
+> `PENDING_OWNER_SIGNATURE` / `BLOCKED` 表述为历史审查快照；当前一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
+
 - 审查日期：2026-12-08
 - 审查者：Qoder（自动化代理），GitHub 账号 `popopx-chat`（即 PR 作者；**不是**非作者人工审查者，不构成 GitHub APPROVE）
 - PR：https://github.com/popopx-chat/popopx-service-suite/pull/3

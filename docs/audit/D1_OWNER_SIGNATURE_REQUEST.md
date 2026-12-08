@@ -10,6 +10,7 @@
 > D1 已由所有者签署：`STATUS: SIGNED_BY_OWNER`，签署人 `POPOPX`，日期 `2026-12-08`，
 > CVE-2026-63374 残余风险确认 `YES`；签署提交 `5aa8308`。PR #3 已合并为 `aeb4fda`，
 > PR #2 已合并为 `be15e0a`。以下 §1/§6 保留签署前历史值，当前状态以本更新为准。
+> 签署一致性独立记录：`docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
 
 ## 1. 签署前状态（历史快照）
 

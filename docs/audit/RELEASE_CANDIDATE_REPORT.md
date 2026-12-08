@@ -1,5 +1,9 @@
 # RELEASE CANDIDATE REPORT — POPOPX Service Suite
 
+> **2026-12-08 状态补注：D1 已由项目所有者签署（`SIGNED_BY_OWNER` @ `5aa8308`），
+> PR #3/#2 已合并。** 本文中的 `PENDING_OWNER_SIGNATURE` 为历史快照；当前一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
+
 > 后续阶段：正式发布审查材料见 `RELEASE_REVIEW_REPORT.md`（2026-12-07，任务书
 > §二–§九：CI 补充门禁、8 条 advisory 逐条复核、发布决策记录、预发清单、PR 准备）。
 > 本文件保持 RC 阶段验收记录不变。

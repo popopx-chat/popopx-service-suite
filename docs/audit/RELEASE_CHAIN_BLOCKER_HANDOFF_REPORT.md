@@ -10,7 +10,8 @@
 > D1 已由所有者签署（`5aa8308`，`SIGNED_BY_OWNER`）；`rwadep`（非作者，Write）已批准
 > PR #3@`5aa8308` 与 PR #2@`aeb4fda`；PR #3 合并为 `aeb4fda`，PR #2 合并为 `be15e0a`；
 > `main` push run `47952717528` 8/8。R1–R9 已完成；当前剩余阻塞为 R10 预发、R11 Release、
-> R12 生产。以下 §1–§10 保留 2026-12-07 历史快照。
+> R12 生产。以下 §1–§10 保留 2026-12-07 历史快照。签署一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
 
 ## 1. 历史基线（2026-12-07）
 

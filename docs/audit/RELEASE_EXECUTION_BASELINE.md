@@ -14,6 +14,7 @@
 > - 无 open PR；PR #1 已关闭未合并；治理分支已删除；两个 CI 分支已归档为 annotated tag 后删除。
 > - 预发/生产仍未就绪：Environments `total_count=0`、secrets/variables 为空、仅 `.github/workflows/ci.yml`。
 > - 本轮未创建新 tag/Release，未部署预发/生产。
+> - 签署一致性记录：`docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
 
 ## 1. 分支实时 SHA
 
