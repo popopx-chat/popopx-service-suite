@@ -14,13 +14,49 @@ the release-to-be record, not a tag announcement.
 
 - **Release CI**: PR #5 (`release/v1.2.0` → `main`) is 8/8 at `d77a8aa` (run `47960654303`);
   the merge commit `2fa3297` passed the post-merge main push CI 8/8 (run `47965745718`).
-- **Local verification**: self-test **3516 / 40** on Python 3.9.6 and 3.11.18; pytest **166
-  passed**; `git diff --check` clean. The wheel-less tier remains **3307 / 37** with the three
-  named SKIPPED groups.
+- **Local verification**: self-test **3622 / 43** on Python 3.9.6 and 3.11.18; pytest **194
+  passed**; `git diff --check` clean. The wheel-less tier is **3381 / 40** with the three
+  named SKIPPED groups (re-measured 2026-12-09; the 2026-12-08 figures were 3516/40,
+  166 and 3307/37 before the runtime-config delivery below).
 - **Production interpreter**: CPython 3.11 only (D1). Python 3.9 remains a CI compatibility
   tier; AnyIO 4.12.1 keeps CVE-2026-63374 as a recorded, unaccepted residual risk.
 - **No default security switch was turned on**: H5 nonce remains off, card seal remains
   disabled, and the plugin sandbox remains design-only.
+
+### Encrypted runtime config + node pools (2026-12-09)
+
+Operator-editable payment/commerce/booking/alert settings and the SMP/XFTP relay pool move
+into an encrypted runtime-config vault behind a root-only admin API, with a build-time preset
+fallback for the public-key relay addresses. No tag, Release or deployment accompanies this
+entry.
+
+- **Storage (`gateway/app/runtime_config.py` + schema v6)**: a separate `rc1:` envelope
+  (AES-256-GCM, key-id-prefixed, HKDF domain-separated from the field vault, AAD bound to
+  `scope|name`) seals `runtime_config` rows; `runtime_config_audit` records actor/action/name
+  and never a value. Clearing a field deletes its row. The admin token, vault key, DB path,
+  public base URL and proxy/host trust stay in the `0600` env file and are refused by name.
+- **Precedence (`gateway/app/node_pool.py`)**: per protocol, an explicit `0600`
+  `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` value wins, then the encrypted vault row, then the
+  compiled preset. Explicit empty means "the gateway does not manage this protocol"; an
+  invalid explicit value fails the boot instead of silently falling through; a stored but
+  unopenable vault row fails closed and never falls back to the preset.
+- **Node hot switch (`agent_bridge`)**: `cmd_get/set_smp_servers` and
+  `cmd_get/set_xftp_servers` run a probe → set → read-back-compare state machine over the
+  node's ws seam; the applied/pending/failed/unsupported_* state is reported honestly, and
+  `NodeCommandError` messages are redacted so no node URI reaches a log or the console.
+- **Console (运维 → 加密配置)**: a write-only panel saves secrets and pools through
+  `PUT /api/v1/admin/runtime-config` (root-only); the status view returns field names,
+  per-field source (`env`/`vault`/`preset`), node/host counts and masked `sha256:` key
+  fingerprints — never a secret, URI, host or auth token.
+- **Build preset (`scripts/build/inject_node_pool_preset.py`)**: renders the XOR+base64
+  preset blob from `--smp/--xftp` values (obfuscation, not secrecy); the public default is
+  the `example.invalid` placeholder, so the open-source build carries no real relay address.
+- **Staging preflight (`--require-node-pool`)**: reads the vault read-only, honors the same
+  three-layer precedence, fails on placeholder/invalid pools and passes when any layer
+  supplies a usable one; findings never quote a node URI.
+- **Counts and gates**: self-test 3516→**3622** / 40→**43** groups, wheel-less 3307→**3381** /
+  37→**40**, pytest 166→**194** (node pool 14, runtime config 11, +3 parametrized module
+  suites); ci.yml pins, both READMEs and the audit gate tables updated in the same change.
 
 ### Security hardening (2026-12-07)
 

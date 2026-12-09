@@ -72,9 +72,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3752`). What a standard-library-only machine *can* do is
-  run 37 of the 40 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3307 checks across 37 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3795`). What a standard-library-only machine *can* do is
+  run 40 of the 43 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3381 checks across 40 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -669,6 +669,69 @@ path beside the root token. The root token stays unstored and behaves exactly as
   signature is mandatory: with the secret configured, an unsigned request is 401 and never
   falls back to "shared token only".
 
+## Encrypted runtime config and the node pool
+
+Operator-editable settings — the payment/commerce/booking webhook URL+secret, the connector
+domain allowlist, the alert token/secret/severity/keywords and the SMP/XFTP relay pool — can
+be sealed into the database and changed from the console without editing the env file or
+restarting the process. Six keys are deliberately **not** in this surface and stay in the
+`0600` env file only: `POPOPX_VAULT_KEY`, `POPOPX_ADMIN_TOKEN`, `POPOPX_DB_PATH`,
+`POPOPX_PUBLIC_BASE_URL`, `POPOPX_ALLOWED_HOSTS` and `POPOPX_TRUSTED_PROXIES`; the writer
+refuses them by name (`runtime_config_refused`).
+
+**Storage (`gateway/app/runtime_config.py`, schema v6)**
+- Values are sealed with AES-256-GCM in a separate `rc1:<key-id>:<b64url(nonce||ct||tag)>`
+  envelope: its own HKDF salt/info, AAD bound to `scope|name` with length prefixes, and the
+  same operator key. The field vault's `vault1:`/`vault2:` rows are untouched; old vault keys
+  stay readable through `POPOPX_VAULT_KEYS_OLD`. Without the key the PUT route answers 503 and
+  `write_enabled` is false — it never falls back to plaintext.
+- `runtime_config_audit` records actor, action (`set`/`clear`), scope and name plus a
+  count-shaped detail — never a value. Clearing a field deletes its row rather than storing an
+  empty string.
+
+**Precedence (`gateway/app/node_pool.py`)**
+- Per protocol: an explicit `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` value in the `0600` env
+  file wins, then the encrypted vault row, then the compile-time preset. An explicit **empty**
+  value means "the gateway does not manage this protocol" and never falls through; an invalid
+  explicit value fails the boot; a stored vault row that cannot be opened fails closed and
+  never falls back to the preset (the status view then reports `source=vault` with an error).
+- `smp://<key>=@host[:port]` entries are space-separated; commas within one entry list
+  alternate hosts. Duplicates are refused, and no error message ever echoes a URI. Public
+  status shows node/host counts and a masked `sha256:ab12…ef90` key fingerprint — never a
+  host, key or auth token.
+
+**Hot switch (`agent_bridge`)**
+- `cmd_get/set_smp_servers` and `cmd_get/set_xftp_servers` run probe → set → read-back
+  compare over the node's ws seam. The comparison is on parsed fields (key fingerprint, host
+  tuple, port, auth presence/hash), not raw spelling, and the result is one of `applied`,
+  `pending` (node not connected), `partial`, `failed` or an honest
+  `unsupported_protocol` / `unsupported_operator_managed` / `unsupported_no_servers` /
+  `unsupported_active_user_mismatch`. A connect event re-applies a pending pool.
+- `NodeCommandError` messages pass through `redact_node_uris`, which replaces every
+  `smp://`/`xftp://`/`ntf://` token with `<redacted-node-uri>` before it can reach a log,
+  an HTTP error body or the console.
+
+**Console (运维 → 加密配置) and API**
+- `GET /api/v1/admin/runtime-config` describes fields by name with per-field `source`
+  (`env`/`vault`/`preset`/`none`), `configured`/`stored` flags, node/host counts, masked
+  fingerprints and the apply state; `PUT` accepts `{"values": {NAME: "…"}}`. Both are
+  root-only; a scoped token gets 403.
+- The panel is write-only: inputs are never populated from the server (a saved secret shows
+  only a "stored" chip), saving trims the draft and sends `""` only for a field already
+  stored (which clears it).
+
+**Build preset (`scripts/build/inject_node_pool_preset.py`)**
+- `--smp/--xftp` values render the XOR+base64 blob committed in
+  `gateway/app/node_pool_preset.py` (`--format blob` or `python`). This is obfuscation, not
+  secrecy; the public repository's default build carries only the
+  `smp://AAAA…@example.invalid` placeholder, which is reported as `placeholder` and never
+  dialed.
+
+**Staging preflight**
+- `scripts/staging/staging_preflight.py --require-node-pool` reads the vault read-only,
+  applies the same three-layer precedence, and fails unless at least one protocol resolves to
+  a usable pool; placeholder and invalid pools are errors and findings never quote a URI.
+
 ## Typical operations
 
 Every `/api/v1/` call takes a credential: the root admin token in a header (a `?token=`
@@ -793,7 +856,7 @@ the plugin/node layer.
 
 ## API overview
 
-168 routes. The 98 declared in this file's tree are printed by
+170 routes. The 100 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -811,7 +874,10 @@ and `…/review` (root-only verdict), plus the four `/api/v1/admin/service-token
 (list, mint, audit, revoke). This batch adds nineteen: six payment (session create/list/detail,
 refund list, the public signed webhook, the root-only two-credential refund), eight commerce
 (SKU upsert/list, order create/list/confirm/fulfill/refund, the public shop webhook) and five
-docs (receiver register/list/toggle, push, pull). Nine routes are public: the two catalog
+docs (receiver register/list/toggle, push, pull). The latest batch adds two: the root-only
+`GET /api/v1/admin/runtime-config` status view (field names, per-source state, node counts and
+masked fingerprints — never a value) and its `PUT` writer behind the same root token. Nine
+routes are public: the two catalog
 `GET`s remain the only token-free data reads, this batch's two webhooks authenticate with the
 provider's HMAC (no admin token), and the other five are pages, health, and the device-signed
 and workflow-token entries.
@@ -827,7 +893,7 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3889`, `:4055`) instead of each assembling its own header test;
+(`gateway/app/main.py:3902`, `:4082`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
@@ -872,13 +938,13 @@ Both production paths keep that file outside the working copy and **readable onl
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
 line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
-pointing at it (`config.py:672` honours it), and never a port or an address — process env
-outranks the file's values (`config.py:684`), so a second copy in the plist would be a
+pointing at it (`config.py:696` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:707-713`), so a second copy in the plist would be a
 source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
 code-level rule rather than documentation style: `_warn_if_world_readable()`
-(`gateway/app/config.py:120-139`) counts **any** bit outside the owner, so a group-readable
+(`gateway/app/config.py:127-144`) counts **any** bit outside the owner, so a group-readable
 `0640` earns the same warning as a world-readable `0644`, because any group that can read the
-file can read the bearer token inside it — `config.py:1312`
+file can read the bearer token inside it — `config.py:1370`
 (`a_group_readable_env_file_warns_too`) is the assertion that pins that.
 
 `load_config()` refuses to start with a sentence rather than a traceback when
@@ -903,30 +969,31 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-07
+The authoritative count is the last line that command prints. On this machine on 2026-12-09
 `/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
-measured result was **3307 checks across 37 groups**: `app.crypto_service.crypto_self_test` (needs
+measured result was **3381 checks across 40 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running on the same machine inside a venv that has
-`gateway/requirements.txt` installed measured **3516 checks across 40 groups**, and the
-difference is exactly those three groups, the vault's real-cryptography branch, the official
-channel's 18 wheel-only checks, and the 4+2 real-signature checks in
-`marketplace.manifest`/`marketplace.store`: the runner prints `crypto_self_test 11 checks`,
-`http_self_test 93 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
-group, while `app.vault` reports 44 checks with `cryptography` present and only 13 without it
-(31 real seal/open/rotation checks are replaced by named `VaultUnavailable` assertions),
-`presets.official_channel` is 45-versus-27 (18 decrypt/tamper/rotation checks that only run
-with the wheel), and `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
-52-versus-50, so `3307 + 11 + 50 + 93 + 31 + 18 + 4 + 2 = 3516`. The protocol layer is the same
+`gateway/requirements.txt` installed measured **3622 checks across 43 groups**, and the
+difference is exactly those three groups, the vault's real-cryptography branch, the
+runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, and
+the 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`: the runner
+prints `crypto_self_test 11 checks`, `http_self_test 93 checks` and
+`opaque_invite_codec.opaque_invite_self_test 50 checks` per group, while `app.vault` reports
+44 checks with `cryptography` present and only 13 without it (31 real seal/open/rotation checks
+are replaced by named `VaultUnavailable` assertions), `app.runtime_config` is 37-versus-5
+(32 real encrypt/decrypt/AAD checks need the wheel), `presets.official_channel` is
+45-versus-27 (18 decrypt/tamper/rotation checks that only run with the wheel), and
+`marketplace.manifest` is 34-versus-30 while `marketplace.store` is 52-versus-50, so
+`3381 + 11 + 50 + 93 + 31 + 32 + 18 + 4 + 2 = 3622`. The protocol layer is the same
 317 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-07 in the repository `.venv`'s 3.9.6
-(fastapi 0.128.8): **3516 checks across 40 groups, exit 0** with the wheels installed, while
-a wheel-less venv from the same 3.9.6 measures **3307 / 37**. An earlier 2026-11-30 run
-measured a brew Python 3.11.18 venv group-for-group identical to 3.9.6, and CI re-measures
-both 3.9 and 3.11 on every push.
+being skipped. Every figure above was re-measured on 2026-12-09 in the repository `.venv`'s 3.9.6
+(fastapi 0.128.8): **3622 checks across 43 groups, exit 0** with the wheels installed, while
+a wheel-less venv from the same 3.9.6 measures **3381 / 40**, and a 3.11.18 venv with the same
+requirements measured **3622 / 43** identically; CI re-measures both 3.9 and 3.11 on every push.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
 refusal, token expiry and revocation, vCard stripping, zero CalDAV title leakage, per-workspace
@@ -1075,27 +1142,34 @@ carries no body or URL.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 groups green, no SKIPPED (3516 here)
-../.venv/bin/python -m pytest                                # 166 passed: 40 adapter + 126 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 35, outbound-IDNA 6)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 43 groups green, no SKIPPED (3622 here)
+../.venv/bin/python -m pytest                                # 194 passed: 43 adapter + 151 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 35, outbound-IDNA 6, node pool 14, runtime config 11)
 ```
 
 ### Remote CI (GitHub Actions)
 
 `.github/workflows/ci.yml` moves the gates above into the cloud. It runs on push / PR to
-`main` and on `workflow_dispatch`; a newer push to the same ref cancels the older run. Three
+`main` and on `workflow_dispatch`; a newer push to the same ref cancels the older run. Five
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3516 checks passed across 40 groups` with no
-  `group(s) skipped`, and pytest `166 passed`.
+  requires the self-test line `3622 checks passed across 43 groups` with no
+  `group(s) skipped`, and pytest `194 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3307 checks passed across 37 groups` with exactly 3 named SKIPPED groups
+  `3381 checks passed across 40 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
-- **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
-  `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly
-  `success`, then downloads each leg's result artifact and re-checks the counts. A skipped
-  matrix leg, a missing artifact or a drifted count turns it red instead of false-green.
+- `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
+  file in the tree (refusing to pass on fewer than 50 files).
+- `dependency-audit` matrix on 3.9 and 3.11: installs `gateway/requirements.txt` into a clean
+  venv, runs `pip-audit` on it, and classifies the report against the recorded
+  `scripts/ci/advisory-baseline-<python>.json`; only advisories that are NEW relative to the
+  accepted baseline turn it red.
+- **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less, compile-gate,
+  dependency-audit]`, `if: always()`), parses `toJSON(needs)` and requires every mandatory job
+  to be exactly `success`, then downloads each leg's result artifact and re-checks the
+  counts. A skipped matrix leg, a missing artifact or a drifted count turns it red instead of
+  false-green.
 
 Every job pins `runs-on: ubuntu-24.04` rather than `ubuntu-latest`: measured on 2026-11-28,
 `ubuntu-latest` resolved to Ubuntu 26.04, and `actions/python-versions` has no CPython 3.9 x64

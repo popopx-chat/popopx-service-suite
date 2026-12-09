@@ -22,6 +22,7 @@ import { OutboxPanel } from "./panels/outbox";
 import { CallbacksPanel } from "./panels/callbacks";
 import { TokensPanel } from "./panels/tokens";
 import { SettingsPanel } from "./panels/settings";
+import { RuntimeConfigPanel } from "./panels/runtimeConfig";
 import { DiagnosticsPanel } from "./panels/diagnostics";
 
 export const VIEWS: Record<string, PanelComponent> = {
@@ -47,5 +48,6 @@ export const VIEWS: Record<string, PanelComponent> = {
   callbacks: CallbacksPanel,
   tokens: TokensPanel,
   settings: SettingsPanel,
+  runtimeConfig: RuntimeConfigPanel,
   diagnostics: DiagnosticsPanel,
 };

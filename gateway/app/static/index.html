@@ -19107,6 +19107,10 @@ var NAV = [
 				n: "设置"
 			},
 			{
+				k: "runtimeConfig",
+				n: "加密配置"
+			},
+			{
 				k: "diagnostics",
 				n: "诊断"
 			}
@@ -31495,6 +31499,439 @@ function PluginOverview() {
 		]
 	});
 }
+// src/panels/runtimeConfig.tsx
+var SECRET_FIELDS = [
+	{
+		name: "PAYMENT_WEBHOOK_SECRET",
+		label: "支付回调签名密钥",
+		note: "Stripe/自有收银台 whsec；≥16 字节"
+	},
+	{
+		name: "COMMERCE_WEBHOOK_SECRET",
+		label: "电商回调签名密钥",
+		note: "Shopify / WooCommerce webhook secret；≥16 字节"
+	},
+	{
+		name: "BOOKING_WEBHOOK_URL",
+		label: "预订商户 Webhook URL",
+		note: "https；与下一项必须同时设置或同时清除"
+	},
+	{
+		name: "BOOKING_WEBHOOK_SECRET",
+		label: "预订商户 HMAC 密钥",
+		note: "双向签名；≥16 字节"
+	},
+	{
+		name: "CONNECTOR_ALLOWED_DOMAINS",
+		label: "连接器白名单域名",
+		note: "精确裸主机名，逗号分隔；不允许 scheme/端口/通配符"
+	}
+];
+var ALERT_FIELDS = [
+	{
+		name: "ALERT_WEBHOOK_TOKEN",
+		label: "告警 Webhook Token",
+		note: "Grafana/Alertmanager 请求头令牌；≥8 字节"
+	},
+	{
+		name: "ALERT_WEBHOOK_SECRET",
+		label: "告警 HMAC 密钥",
+		note: "时间戳签名；≥16 字节"
+	},
+	{
+		name: "ALERT_MIN_SEVERITY",
+		label: "最低告警级别",
+		note: "debug | info | warning | critical（留空恢复默认 warning）"
+	},
+	{
+		name: "ALERT_RESOLVE_KEYWORDS",
+		label: "确认关键词",
+		note: "逗号分隔，例如 确认,已处理,ack,resolve"
+	}
+];
+var POOL_FIELDS = [{
+	name: "NODE_SMP_SERVERS",
+	label: "SMP 节点池",
+	note: "空格分隔多个 smp://…；逗号分隔同一节点的备用主机",
+	protocol: "smp"
+}, {
+	name: "NODE_XFTP_SERVERS",
+	label: "XFTP 节点池",
+	note: "空格分隔多个 xftp://…；逗号分隔同一节点的备用主机",
+	protocol: "xftp"
+}];
+var SOURCE_LABEL = {
+	env: "环境变量覆写",
+	vault: "加密 Vault",
+	preset: "编译期预置",
+	default: "默认",
+	none: "未配置"
+};
+var APPLY_LABEL = {
+	unknown: "尚未尝试",
+	applied: "已生效",
+	pending: "等待节点",
+	partial: "部分生效",
+	failed: "失败",
+	unsupported_protocol: "节点不支持该命令",
+	unsupported_operator_managed: "operator 托管用户，拒绝修改",
+	unsupported_no_servers: "用户无现有节点可替换",
+	unsupported_active_user_mismatch: "活动用户不匹配",
+	not_configured: "未由网关管理"
+};
+function tone(state) {
+	if (state === "applied") return "g";
+	if (state === "pending" || state === "partial") return "w";
+	if (state === "failed" || String(state || "").startsWith("unsupported")) return "b";
+	return "";
+}
+function RuntimeConfigPanel() {
+	const { toast } = useConsole();
+	const [status, setStatus] = (0, import_react.useState)(null);
+	const [error, setError] = (0, import_react.useState)(null);
+	const [draft, setDraft] = (0, import_react.useState)({});
+	const [busy, setBusy] = (0, import_react.useState)(false);
+	const byName = (0, import_react.useMemo)(() => {
+		const map = {};
+		for (const item of status?.fields || []) map[item.name] = item;
+		return map;
+	}, [status]);
+	async function load() {
+		try {
+			const r = await call("runtimeConfig");
+			setStatus(r);
+			setError(null);
+		} catch (e) {
+			setError(e);
+		}
+	}
+	(0, import_react.useEffect)(() => {
+		load();
+	}, []);
+	function setValue(name, value) {
+		setDraft((current) => ({
+			...current,
+			[name]: value
+		}));
+	}
+	function clearField(name) {
+		setDraft((current) => ({
+			...current,
+			[name]: ""
+		}));
+	}
+	async function save() {
+		const values = {};
+		for (const [name, value] of Object.entries(draft)) {
+			const text = String(value || "").trim();
+			if (text) values[name] = text;
+			else if (byName[name]?.stored) values[name] = "";
+		}
+		if (!Object.keys(values).length) {
+			toast("没有需要保存的改动", "bad");
+			return;
+		}
+		setBusy(true);
+		try {
+			const r = await call("runtimeConfigPut", { body: { values } });
+			setStatus(r);
+			setDraft({});
+			toast("已加密保存并刷新生效状态", "good");
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		} finally {
+			setBusy(false);
+		}
+	}
+	const writing = !!status?.write_enabled;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelHead, {
+			title: "加密配置",
+			note: "只写不回显 · AES-256-GCM Vault 落盘 · 密钥类与节点地址保存后只显示状态、数量与脱敏指纹"
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "Vault 状态",
+			note: `环境变量文件独占的服务器密钥（绝不在本页出现）：${(status?.server_only_keys || []).join("、") || "读取中"}`,
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				loading: busy,
+				onClick: load,
+				children: "重新读取"
+			}),
+			children: [
+				error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorNote, { error }) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: writing ? "g" : "b",
+							children: writing ? "可写入" : "不可写入"
+						}),
+						status?.vault?.key_id ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: "mono",
+							children: ["key-id ", status.vault.key_id]
+						}) : null,
+						status?.vault?.enabled ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "w",
+							children: "POPOPX_VAULT_KEY 未配置"
+						}),
+						status?.vault?.enabled && !status?.vault?.available ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "w",
+							children: "cryptography 轮子未安装"
+						}) : null
+					]
+				}),
+				status?.vault?.error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "warnline",
+					children: status.vault.error
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "写入必须配置 POPOPX_VAULT_KEY；未配置时后端拒绝把密钥以明文落盘。清空某个字段会删除对应 Vault 行， 回落到服务器环境变量或默认值。所有保存动作记入 runtime_config_audit（不含值）。"
+				}),
+				!writing ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "warnline",
+					children: "当前网关不可写：保存按钮会被后端拒绝（503 / vault_disabled）。"
+				}) : null
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "商户与连接器",
+			note: "支付 / 电商 / 预订回调与文档白名单",
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "grid2",
+				children: SECRET_FIELDS.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Field, {
+					label: item.label,
+					hint: item.note,
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+							className: "input grow",
+							type: item.name === "BOOKING_WEBHOOK_URL" || item.name === "CONNECTOR_ALLOWED_DOMAINS" ? "text" : "password",
+							autoComplete: "new-password",
+							placeholder: byName[item.name]?.configured ? "已配置 · 输入新值覆盖" : "未配置 · 输入后保存",
+							value: draft[item.name] ?? "",
+							onChange: (e) => setValue(item.name, e.target.value)
+						}), byName[item.name]?.stored ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => clearField(item.name),
+							children: "清除"
+						}) : null]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "field-hint",
+						children: [
+							SOURCE_LABEL[byName[item.name]?.source || "none"],
+							byName[item.name]?.count ? ` · ${byName[item.name]?.count} 项` : "",
+							byName[item.name]?.error ? ` · ${byName[item.name]?.error}` : ""
+						]
+					})]
+				}, item.name))
+			})
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "运维告警",
+			note: "Grafana / Alertmanager 入站认证与分级",
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "grid2",
+				children: ALERT_FIELDS.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Field, {
+					label: item.label,
+					hint: item.note,
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+							className: "input grow",
+							type: item.name === "ALERT_WEBHOOK_TOKEN" || item.name === "ALERT_WEBHOOK_SECRET" ? "password" : "text",
+							autoComplete: "new-password",
+							placeholder: byName[item.name]?.configured ? "已配置 · 输入新值覆盖" : "未配置 · 输入后保存",
+							value: draft[item.name] ?? "",
+							onChange: (e) => setValue(item.name, e.target.value)
+						}), byName[item.name]?.stored ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => clearField(item.name),
+							children: "清除"
+						}) : null]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "field-hint",
+						children: [SOURCE_LABEL[byName[item.name]?.source || "none"], byName[item.name]?.error ? ` · ${byName[item.name]?.error}` : ""]
+					})]
+				}, item.name))
+			})
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "SMP / XFTP 节点池",
+			note: "生效优先级：环境变量显式覆写 > 加密 Vault > 编译期预置。保存后立即探测、写入并读回比对；失败不会回退到旧池",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "grid2",
+				children: POOL_FIELDS.map((item) => {
+					const field = byName[item.name];
+					const fingerprints = field?.fingerprints || [];
+					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "field",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "field-label",
+								children: item.label
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+								rows: 4,
+								className: "mono",
+								placeholder: "smp://<公钥>=@relay.example.com smp://<公钥>=@relay2.example.com",
+								value: draft[item.name] ?? "",
+								onChange: (e) => setValue(item.name, e.target.value)
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "field-hint",
+								children: item.note
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								style: {
+									marginTop: 8,
+									flexWrap: "wrap"
+								},
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: field?.usable ? "g" : field?.placeholder ? "w" : "b",
+										children: SOURCE_LABEL[field?.source || "none"]
+									}),
+									field?.placeholder ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: "w",
+										children: "占位示例（不会生效）"
+									}) : null,
+									field?.explicit_empty ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: "b",
+										children: "环境变量显式禁用"
+									}) : null,
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "mono",
+										children: [
+											field?.node_count || 0,
+											" 节点 · ",
+											field?.host_count || 0,
+											" 主机"
+										]
+									}),
+									field?.apply ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: tone(field.apply.state),
+										children: APPLY_LABEL[field.apply.state || "unknown"] || field.apply.state
+									}) : null,
+									field?.stored ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+										size: "sm",
+										onClick: () => clearField(item.name),
+										children: "清除 Vault"
+									}) : null
+								]
+							}),
+							field?.error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "warnline",
+								children: field.error
+							}) : null,
+							fingerprints.length ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "field-hint mono",
+								children: ["脱敏公钥指纹：", fingerprints.join(" · ")]
+							}) : null,
+							field?.apply?.detail ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "field-hint",
+								children: field.apply.detail
+							}) : null
+						]
+					}, item.name);
+				})
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: "节点返回 operator 托管、无现有服务器、活动用户不匹配或不识别 /smp|/xftp 时，状态会如实标为 unsupported_*， 不会假装生效。完整 URI 只存在于服务进程内存与节点通信中，从不写入响应或日志。"
+			})]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "当前生效表",
+			note: "值一律不回显；env_override 表示服务器环境变量正在覆盖 Vault",
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+				rows: status?.fields || [],
+				empty: "尚未读取到运行时配置状态",
+				cols: [
+					{
+						label: "字段",
+						render: (row) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "mono",
+							children: row.name
+						})
+					},
+					{
+						label: "来源",
+						render: (row) => SOURCE_LABEL[row.source] || row.source
+					},
+					{
+						label: "已配置",
+						render: (row) => row.configured ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "g",
+							children: "是"
+						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "b",
+							children: "否"
+						})
+					},
+					{
+						label: "Vault 行",
+						render: (row) => row.stored ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "b",
+							children: "已加密存储"
+						}) : "—"
+					},
+					{
+						label: "备注",
+						render: (row) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hint",
+							children: row.error || row.apply?.detail || (row.explicit_empty ? "环境变量显式置空" : "")
+						})
+					}
+				]
+			})
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "最近写审计",
+			note: "只记录动作、字段与来源；不含任何值",
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+				rows: status?.recent || [],
+				empty: "暂无审计记录",
+				cols: [
+					{
+						label: "时间",
+						render: (row) => new Date(row.ts_ms).toLocaleString()
+					},
+					{
+						label: "操作者",
+						render: (row) => row.actor
+					},
+					{
+						label: "动作",
+						render: (row) => row.action
+					},
+					{
+						label: "字段",
+						render: (row) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "mono",
+							children: row.name
+						})
+					}
+				]
+			})
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "row",
+			style: { marginTop: 12 },
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				variant: "filled",
+				loading: busy,
+				disabled: !writing,
+				onClick: save,
+				children: "加密保存全部改动"
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				className: "hint",
+				children: "保存后立即刷新状态；节点池会执行探测 → 写入 → 读回比对。"
+			})]
+		})
+	] });
+}
 // src/panels/diagnostics.tsx
 function restPairs(obj, known) {
 	const pairs = [];
@@ -31686,6 +32123,7 @@ var VIEWS = {
 	callbacks: CallbacksPanel,
 	tokens: TokensPanel,
 	settings: SettingsPanel,
+	runtimeConfig: RuntimeConfigPanel,
 	diagnostics: DiagnosticsPanel
 };
 // src/app.tsx
@@ -33005,6 +33443,8 @@ var API = {
   serviceTokenRevoke:["DELETE", "/api/v1/admin/service-tokens/{token_id}"],
   settings:     ["GET", "/api/v1/settings"],
   settingPut:   ["PUT", "/api/v1/settings/{key}"],
+  runtimeConfig:["GET", "/api/v1/admin/runtime-config"],
+  runtimeConfigPut:["PUT", "/api/v1/admin/runtime-config"],
   diagnostics:  ["GET", "/api/v1/diagnostics"],
 
   /* —— 插件：AI 客服 —— */
