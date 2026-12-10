@@ -195,6 +195,7 @@ from marketplace import is_loopback_host
 from marketplace import metering as catalog_metering
 from marketplace import store as catalog_store
 from app.vault import SecretBox, VaultError, vault_for
+from app.pap import PapError, PapService
 from app.opaque_invite_codec import (
     LINK_PREFIX,
     InviteCodecError,
@@ -3266,8 +3267,12 @@ class Gateway:
         self.eco = EcoService(config, self.db, self.billing, self.bridge)
         # Before the adapters: each one reads its secret through this service, so
         # an update from the console takes effect on the next request without a
-        # restart. Construction also upgrades the schema to v6.
+        # restart. Construction also upgrades the schema to v7.
         self.runtime = RuntimeConfigService(self.db, config, bridge=self.bridge)
+        # The cross-product scheduler. It holds no state of its own — agents,
+        # tasks and accepted nonces are rows — and its delivery transport is
+        # replaced in tests, which is why construction needs no configuration.
+        self.pap = PapService(self.db)
         # The commercial connectors share one approval gate: an order is the only
         # high-risk action that also needs a place to park a pending verdict, and a
         # second in-memory registry would let two receipts for the same order
@@ -3994,6 +3999,14 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             {"ok": False, "error": "runtime_config_refused", "detail": str(exc)},
             status_code=int(getattr(exc, "status_code", 400)),
         )
+
+    @app.exception_handler(PapError)
+    async def _pap_error(_request: Request, exc: PapError) -> JSONResponse:
+        # The PAP code is the inter-product contract (`replayed_nonce`,
+        # `signature_invalid`, `no_healthy_agent`, …): the other two repos branch
+        # on it, so it travels verbatim. `PapCryptoUnavailable` is a subclass and
+        # arrives here as the honest 503 its own class declares.
+        return JSONResponse(exc.to_body(), status_code=int(exc.status_code))
 
     @app.exception_handler(NodeCommandError)
     async def _node_command_error(_request: Request, exc: NodeCommandError) -> JSONResponse:
@@ -5275,6 +5288,50 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         except ValueError as exc:
             raise bad_request("workspace_invalid", str(exc)) from exc
         return {"ok": True, "result": result}
+
+    # ── cross-product scheduler (PAP v1) ────────────────────────────────────
+    #
+    # The wire contract is docs/PAP-PROTOCOL-V1.md. All five routes sit behind
+    # the admin token: the token is what keeps the route table closed, and the
+    # envelope signature is what authorises an individual call, verifies who
+    # sent it and makes a replay detectable. Registration is the one write an
+    # operator makes; everything else is the protocol itself.
+
+    @app.post("/api/v1/pap/register")
+    async def pap_register(request: Request) -> Dict[str, Any]:
+        """Publish (or heartbeat) one agent: product, capabilities, endpoint, key."""
+        admin_required(request)
+        body = await json_body(request)
+        return gw.pap.register(body)
+
+    @app.get("/api/v1/pap/agents")
+    async def pap_agents(request: Request) -> Dict[str, Any]:
+        """The capability view: derived health, circuit state, per-capability routing."""
+        admin_required(request)
+        return gw.pap.capabilities()
+
+    @app.post("/api/v1/pap/dispatch")
+    async def pap_dispatch(request: Request) -> Dict[str, Any]:
+        """Accept one signed envelope, record its nonce and deliver it to a capable agent."""
+        admin_required(request)
+        body = await json_body(request)
+        # Delivery is bounded per candidate, but it is still a blocking socket
+        # call: off the event loop so one slow agent cannot stall every other
+        # request this gateway is answering.
+        return await asyncio.to_thread(gw.pap.dispatch, body)
+
+    @app.get("/api/v1/pap/tasks/{task_id}")
+    async def pap_task(task_id: str, request: Request) -> Dict[str, Any]:
+        """One task's state. Reading an expired task flips it to `timed_out`."""
+        admin_required(request)
+        return gw.pap.task(task_id)
+
+    @app.post("/api/v1/pap/callback")
+    async def pap_callback(request: Request) -> Dict[str, Any]:
+        """Record the target agent's signed verdict; completion happens once."""
+        admin_required(request)
+        body = await json_body(request)
+        return gw.pap.callback(body)
 
     # ── diagnostics ─────────────────────────────────────────────────────────
 
@@ -7788,6 +7845,90 @@ def http_self_test() -> List[str]:
         unknown_beat = client.post("/api/v1/compute/nodes/nobody/heartbeat", json={}, headers=headers)
         check("a_heartbeat_for_an_unknown_node_is_a_404", unknown_beat.status_code == 404)
 
+        # PAP: register one agent of each of two products, dispatch a signed
+        # envelope, read the task back, replay it idempotently, refuse a
+        # tampered payload and complete the task with a signed callback. The
+        # delivery transport is replaced so this proves the registry, routing
+        # and HTTP plumbing without a real agent process on the other end.
+        from app.pap import encode_public_key, sign_envelope
+
+        pap_source_key = Ed25519PrivateKey.generate()
+        pap_target_key = Ed25519PrivateKey.generate()
+        delivered_pap: List[Dict[str, Any]] = []
+
+        def pap_fetcher(method: str, url: str, headers: Any, body: bytes) -> Any:
+            delivered_pap.append({"url": url, "body": body})
+            return 200, b'{"accepted":true}'
+
+        gateway.pap.fetcher = pap_fetcher
+        pap_now = now_ms()
+        registered_source = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-bot-studio", "product": "bot-studio",
+                  "public_key": encode_public_key(pap_source_key.public_key().public_bytes_raw()),
+                  "capabilities": ["bot-studio.bot.execute"],
+                  "endpoint": "https://bot-studio.example/pap"},
+            headers=headers,
+        )
+        registered_target = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-mac-node", "product": "mac-node",
+                  "public_key": encode_public_key(pap_target_key.public_key().public_bytes_raw()),
+                  "capabilities": ["mac-node.llm.inference"],
+                  "endpoint": "https://mac-node.example/pap"},
+            headers=headers,
+        )
+        check("two_products_register_over_HTTP",
+              registered_source.status_code == 200 and registered_target.status_code == 200
+              and registered_target.json()["agent"]["health"] == "healthy")
+        pap_envelope = sign_envelope({
+            "pap_version": "1.0",
+            "task_id": "http-pap-task-1",
+            "source_product": "bot-studio",
+            "target_capability": "mac-node.llm.inference",
+            "payload": {"model": "popopx-small", "max_tokens": 32},
+            "issued_at": pap_now - 1_000,
+            "expires_at": pap_now + 120_000,
+            "nonce": "http_pap_nonce_0001",
+        }, pap_source_key.private_bytes_raw())
+        dispatched = client.post("/api/v1/pap/dispatch", json=pap_envelope, headers=headers)
+        check("a_signed_envelope_dispatches_over_HTTP",
+              dispatched.status_code == 200
+              and dispatched.json()["task"]["status"] == "dispatched"
+              and dispatched.json()["task"]["target_agent_id"] == "http-mac-node"
+              and len(delivered_pap) == 1)
+        read_back = client.get("/api/v1/pap/tasks/http-pap-task-1", headers=headers)
+        check("the_task_view_reports_state_without_the_envelope",
+              read_back.status_code == 200
+              and read_back.json()["task"]["status"] == "dispatched"
+              and "envelope" not in read_back.json()["task"])
+        replayed = client.post("/api/v1/pap/dispatch", json=pap_envelope, headers=headers)
+        check("an_identical_HTTP_dispatch_is_idempotent",
+              replayed.status_code == 200 and replayed.json()["idempotent"] is True
+              and len(delivered_pap) == 1)
+        tampered = dict(pap_envelope, payload={"model": "other"})
+        refused_tamper = client.post("/api/v1/pap/dispatch", json=tampered, headers=headers)
+        check("a_tampered_HTTP_envelope_is_refused",
+              refused_tamper.status_code == 401
+              and refused_tamper.json()["error"] == "signature_invalid")
+        pap_callback = sign_envelope({
+            "pap_version": "1.0",
+            "task_id": "http-pap-task-1",
+            "source_product": "mac-node",
+            "target_capability": "pap.callback",
+            "payload": {"status": "succeeded", "result": {"text": "ok"}},
+            "issued_at": pap_now - 1_000,
+            "expires_at": pap_now + 120_000,
+            "nonce": "http_pap_callback_01",
+        }, pap_target_key.private_bytes_raw())
+        completed = client.post("/api/v1/pap/callback", json=pap_callback, headers=headers)
+        check("a_signed_callback_completes_the_task_over_HTTP",
+              completed.status_code == 200
+              and completed.json()["task"]["status"] == "succeeded"
+              and completed.json()["task"]["result"]["result"] == {"text": "ok"})
+        unauthenticated_pap = client.get("/api/v1/pap/agents")
+        check("the_PAP_registry_needs_the_admin_token", unauthenticated_pap.status_code == 401)
+
         served = client.get("/")
         check("the_console_is_served_at_the_root",
               served.status_code == 200 and "text/html" in served.headers.get("content-type", ""))
@@ -8162,6 +8303,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.node_pool",
     "app.node_pool_preset",
     "app.runtime_config",
+    "app.pap",
     "app.crypto_service",
     "app.billing_service",
     "app.agent_bridge",

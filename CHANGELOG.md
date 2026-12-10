@@ -7,7 +7,7 @@ history and the READMEs.
 
 Release preparation for the security-hardening and governance round that landed on `main`
 between `v1.1.0` (`e5c5395`) and `2fa3297`. The version is aligned at **1.2.0** in four files
-(`gateway/app/__init__.py:12`, `gateway/app/main.py:3781`, `console/package.json:4`, and the
+(`gateway/app/__init__.py:12`, `gateway/app/main.py:3828`, `console/package.json:4`, and the
 two root entries of `console/package-lock.json`), but **no tag or GitHub Release exists for
 this version**: the release chain is still blocked at R10 staging prerequisites. This entry is
 the release-to-be record, not a tag announcement.
@@ -22,6 +22,39 @@ the release-to-be record, not a tag announcement.
   tier; AnyIO 4.12.1 keeps CVE-2026-63374 as a recorded, unaccepted residual risk.
 - **No default security switch was turned on**: H5 nonce remains off, card seal remains
   disabled, and the plugin sandbox remains design-only.
+
+### PAP v1 cross-product scheduler (2026-12-10)
+
+Signed cross-product dispatch behind a new protocol hub; no tag, Release or deployment
+accompanies this entry.
+
+- **Spec (`docs/PAP-PROTOCOL-V1.md` + `docs/PAP-PROTOCOL-V1.zh-CN.md`)**: the nine-key v1
+  envelope (`pap_version`, `task_id`, `source_product`, `target_capability`, `payload`,
+  `issued_at`, `expires_at`, `nonce`, `signature`); canonical JSON with sorted keys, `,`/`:`
+  separators and UTF-8; Ed25519 over `b"popopx.pap.v1\n"` + the unsigned canonical envelope;
+  base64url without padding; integer-only payloads ≤64 KiB and depth ≤12; 15-minute maximum
+  lifetime and 5-minute future skew. Includes a published byte-exact test vector.
+- **Scheduler (`gateway/app/pap/`)**: registry with immutable `product`/`public_key`
+  (re-registering an id is the heartbeat), capability routing across up to 3 candidates,
+  delivery of the complete signed envelope unmodified (`X-Popopx-Pap-Version` /
+  `X-Popopx-Pap-Task`), replay ledger keyed `(source_agent_id, nonce)` with byte-identical
+  idempotency and `409 replayed_nonce`, `task_id`+request-core idempotency and
+  `409 task_id_conflict`, `delivery_failed` retry with a fresh envelope (≤8 attempts), derived
+  health (90 s / 300 s), a 3-failure circuit closed by a success or a heartbeat, lazily
+  computed `timed_out`, and signed once-only callbacks (identical duplicate idempotent,
+  different verdict `409 task_state_conflict`, late verdict `409 task_expired`).
+- **API and storage**: five admin-gated routes (`POST register`, `GET agents`,
+  `POST dispatch`, `GET tasks/{task_id}`, `POST callback`) mapping `PapError` to
+  `{"ok": false, "error": …, "detail": …}`; three additive tables (`pap_agents`, `pap_tasks`,
+  `pap_replays`) under schema v7 (`PRAGMA user_version` 6 → 7).
+- **Console**: 开放生态 → 「PAP 调度」 panel (register/heartbeat form, capability tables,
+  dispatch and callback envelope textareas); all five routes declared in the console API
+  table, so the drift gate covers them (API 172 entries, 161 call keys, `check:tables` PASS).
+- **Counts and gates**: self-test 3622→**3695** / 43→**44** groups (`app.pap` 66 checks with
+  the wheel, 58 without; `http_self_test` 93→100), wheel-less 3381→**3439** / 40→**41** with
+  the same 3 named SKIPPED groups, pytest 194→**227** (`test_pap.py`, 33 cases), routes
+  170→**175** (105 declared, all gated). Re-measured on 3.9.6 and 3.11.18 (both 3695/44);
+  ci.yml pins and both READMEs updated in the same change.
 
 ### Encrypted runtime config + node pools (2026-12-09)
 

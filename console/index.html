@@ -123,6 +123,13 @@ var API = {
   docsPush:         ["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/push"],
   docsPull:         ["POST", "/api/v1/connectors/docs/receivers/{receiver_id}/pull"],
 
+  /* —— 跨产品调度（PAP v1） —— */
+  papAgents:    ["GET", "/api/v1/pap/agents"],
+  papRegister:  ["POST", "/api/v1/pap/register"],
+  papDispatch:  ["POST", "/api/v1/pap/dispatch"],
+  papTask:      ["GET", "/api/v1/pap/tasks/{task_id}"],
+  papCallback:  ["POST", "/api/v1/pap/callback"],
+
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],
   pluginStatus: ["GET", "/api/v1/plugins/{plugin_id}/status"],
