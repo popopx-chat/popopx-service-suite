@@ -24,6 +24,7 @@ import { TokensPanel } from "./panels/tokens";
 import { SettingsPanel } from "./panels/settings";
 import { RuntimeConfigPanel } from "./panels/runtimeConfig";
 import { DiagnosticsPanel } from "./panels/diagnostics";
+import { PapPanel } from "./panels/pap";
 
 export const VIEWS: Record<string, PanelComponent> = {
   overview: Overview,
@@ -50,4 +51,5 @@ export const VIEWS: Record<string, PanelComponent> = {
   settings: SettingsPanel,
   runtimeConfig: RuntimeConfigPanel,
   diagnostics: DiagnosticsPanel,
+  pap: PapPanel,
 };

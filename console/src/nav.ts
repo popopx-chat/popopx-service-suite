@@ -31,6 +31,7 @@ export const NAV: NavGroup[] = [
     items: [
       { k: "catalog", n: "服务目录与计量" },
       { k: "connectors", n: "商业连接器" },
+      { k: "pap", n: "PAP 调度" },
     ],
   },
   {

@@ -60,7 +60,10 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: v6 adds ``runtime_config``: the sealed rows the admin console writes for
 #: connector, alert and node-pool settings, plus a value-free audit trail. The
 #: table is additive; no existing row is rewritten.
-SCHEMA_VERSION = 6
+#: v7 adds the PAP v1 scheduler tables: ``pap_agents`` (the capability
+#: registry), ``pap_tasks`` (one row per dispatched envelope) and
+#: ``pap_replays`` (accepted nonces). All additive; no existing row changes.
+SCHEMA_VERSION = 7
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1093,6 +1096,72 @@ CREATE TABLE IF NOT EXISTS h5_auth_nonces (
 );
 CREATE INDEX IF NOT EXISTS idx_h5_auth_nonces_created
     ON h5_auth_nonces (created_at_ms);
+
+-- ───────────────────────── PAP v1 scheduler ──────────────────────────────
+-- One row per registered agent. `capabilities_json` is the closed list the
+-- agent published; the endpoint is where signed envelopes are POSTed. Health
+-- is derived from `last_heartbeat_ms`, never stored. `consecutive_failures`
+-- is the delivery circuit: it opens at the threshold and is reset by a
+-- success or a fresh registration (a heartbeat is evidence of recovery).
+CREATE TABLE IF NOT EXISTS pap_agents (
+    agent_id            TEXT PRIMARY KEY,
+    product             TEXT NOT NULL
+                        CHECK (product IN ('bot-studio','service-suite','mac-node','client')),
+    public_key          TEXT NOT NULL,
+    capabilities_json   TEXT NOT NULL,
+    endpoint            TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_ms   INTEGER NOT NULL,
+    last_failure_ms     INTEGER,
+    registered_at_ms    INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pap_agents_product ON pap_agents(product);
+
+-- One row per accepted dispatch, keyed by the envelope's `task_id`. The full
+-- signed envelope is kept (`envelope_json`) so a retry can be compared, but
+-- the GET response never returns it: only metadata, the result and a delivery
+-- error summary leave the scheduler. `status` is the task lifecycle:
+-- queued → dispatched → succeeded/failed, with delivery_failed (retryable by
+-- a fresh envelope, bounded by MAX_TASK_ATTEMPTS) and timed_out (the
+-- envelope's own expires_at passed) as the two failure states.
+CREATE TABLE IF NOT EXISTS pap_tasks (
+    task_id             TEXT PRIMARY KEY,
+    source_product      TEXT NOT NULL,
+    source_agent_id     TEXT NOT NULL,
+    target_capability   TEXT NOT NULL,
+    target_agent_id     TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued','dispatched','succeeded',
+                                          'failed','timed_out','delivery_failed')),
+    request_sha256      TEXT NOT NULL,
+    envelope_json       TEXT NOT NULL,
+    result_json         TEXT,
+    error_json          TEXT,
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    dispatched_at_ms    INTEGER,
+    completed_at_ms     INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pap_tasks_target ON pap_tasks(target_agent_id, status);
+CREATE INDEX IF NOT EXISTS pap_tasks_browse ON pap_tasks(status, updated_at_ms DESC);
+
+-- Accepted nonces, one per (signing agent, nonce). The composite primary key
+-- *is* the replay guard: a second INSERT of the same nonce fails, and the
+-- envelope hash stored here decides "identical bytes = idempotent" versus
+-- "different envelope = replayed_nonce". Rows are pruned past retention.
+CREATE TABLE IF NOT EXISTS pap_replays (
+    source_agent_id     TEXT NOT NULL,
+    nonce               TEXT NOT NULL,
+    task_id             TEXT NOT NULL,
+    envelope_sha256     TEXT NOT NULL,
+    seen_at_ms          INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (source_agent_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS pap_replays_expiry ON pap_replays(expires_at_ms);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -1403,6 +1472,73 @@ class Database:
                     " ON runtime_config_audit(ts_ms DESC)"
                 )
                 conn.execute("PRAGMA user_version=6")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 7:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` already created the v7 tables; this
+                # step is the honest bookmark for a file that only reached v6.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_agents ("
+                    " agent_id TEXT PRIMARY KEY,"
+                    " product TEXT NOT NULL"
+                    "  CHECK (product IN ('bot-studio','service-suite','mac-node','client')),"
+                    " public_key TEXT NOT NULL,"
+                    " capabilities_json TEXT NOT NULL,"
+                    " endpoint TEXT NOT NULL,"
+                    " consecutive_failures INTEGER NOT NULL DEFAULT 0,"
+                    " last_heartbeat_ms INTEGER NOT NULL,"
+                    " last_failure_ms INTEGER,"
+                    " registered_at_ms INTEGER NOT NULL,"
+                    " updated_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_tasks ("
+                    " task_id TEXT PRIMARY KEY,"
+                    " source_product TEXT NOT NULL,"
+                    " source_agent_id TEXT NOT NULL,"
+                    " target_capability TEXT NOT NULL,"
+                    " target_agent_id TEXT NOT NULL DEFAULT '',"
+                    " status TEXT NOT NULL DEFAULT 'queued'"
+                    "  CHECK (status IN ('queued','dispatched','succeeded','failed',"
+                    "                    'timed_out','delivery_failed')),"
+                    " request_sha256 TEXT NOT NULL,"
+                    " envelope_json TEXT NOT NULL,"
+                    " result_json TEXT,"
+                    " error_json TEXT,"
+                    " attempts INTEGER NOT NULL DEFAULT 0,"
+                    " issued_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL,"
+                    " dispatched_at_ms INTEGER,"
+                    " completed_at_ms INTEGER,"
+                    " updated_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_replays ("
+                    " source_agent_id TEXT NOT NULL,"
+                    " nonce TEXT NOT NULL,"
+                    " task_id TEXT NOT NULL,"
+                    " envelope_sha256 TEXT NOT NULL,"
+                    " seen_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL,"
+                    " PRIMARY KEY (source_agent_id, nonce))"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS pap_agents_product ON pap_agents(product)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_tasks_target ON pap_tasks(target_agent_id, status)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_tasks_browse"
+                    " ON pap_tasks(status, updated_at_ms DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_replays_expiry ON pap_replays(expires_at_ms)"
+                )
+                conn.execute("PRAGMA user_version=7")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
