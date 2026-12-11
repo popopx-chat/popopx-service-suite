@@ -2,6 +2,7 @@
 
 - 审计日期：2026-12-11
 - 审计基线：`main` @ `37b79e2`（工作树 clean，唯一未跟踪文件 `1207upprompt.md`，按项目约定不动）
+- 行号校订：2026-12-12 已在 `main` @ `f4cc4a4` 上逐条打印核对；被 P1 删除/替换的旧实现保留 `37b79e2` 基线行号并就地标注
 - 审计对象：`gateway/`（Python 3.9/3.11 · FastAPI · SQLite）
 - 审计方式：源码逐行阅读 + 仓库自带 AST 路由普查 + 本机全量自检/pytest + 三层令牌行为核对
 - 审计边界：**全部证据来自源码与本地 Host 测试**。未对任何真实 Stripe / Shopify / WooCommerce / Slack / Discord / CardDAV / CalDAV / 真实 Mac Node / 真实 SMP 中继发起联调；凡涉及"生产外部系统"的结论均已标注为未验证（见 §9）。
@@ -104,14 +105,14 @@ PAP 对端(未来 pxag_) ───────────┐ │
 
 ### 4.2 中间件顺序与门禁
 
-`app/main.py:4095` 的 `admin_gate` 在每个请求上：
+`app/main.py:4111` 的 `admin_gate` 在每个请求上：
 
 1. 分类 `catalog_path` / `plugin_path` / `core_path`（公开路由与公开插件后缀除外）；
 2. 先解析 `pxs_`：`scoped_acl.resolve_presented` → `scoped_acl.authorize`（纯函数封闭动作表）→ 审计（target 为净化后的标识符，绝不含路径/查询/正文）→ 拒绝即 403 `insufficient_scope`；
 3. 再解析 `pxa`/root：`admin_auth.resolve_presented` → `scope_allows(resource_for_path(...))`；写方法需要 `:rw`；
 4. 处理器内再次调用 `admin_required(request[, root_only=True])`，保证"路由被门禁覆盖"在声明处可审计。
 
-启动期 `assert_routes_are_gated`（`app/main.py:5905`）用 AST 解析 `create_app`，拒绝任何"非公开且未调用 `admin_required`"的声明式路由，也拒绝受保护处理器缺少 `request` 参数。`PUBLIC_ROUTE_KEYS`（`app/main.py:5766`）是唯一公开白名单，且有自检断言其内容（`app/main.py:6455`）。
+启动期 `assert_routes_are_gated`（`app/main.py:6110`）用 AST 解析 `create_app`，拒绝任何"非公开且未调用 `admin_required`"的声明式路由，也拒绝受保护处理器缺少 `request` 参数。`PUBLIC_ROUTE_KEYS`（`app/main.py:5971`）是唯一公开白名单，且有自检断言其内容（`app/main.py:6660`）。
 
 ### 4.3 `pxs_` 特权隔离（封闭动作表）
 
@@ -321,14 +322,14 @@ PAP 对端(未来 pxag_) ───────────┐ │
 
 | 保证 | 证据 |
 |---|---|
-| 所有声明式路由统一鉴权 | `app/main.py:5905` `assert_routes_are_gated`，启动即执行；`app/main.py:5918` 拒绝非公开未鉴权路由 |
-| 公开路由唯一白名单 | `app/main.py:5766` `PUBLIC_ROUTE_KEYS`；`app/main.py:6455` 自检断言 |
-| `pxs_` 封闭动作表 | `security/scoped_acl.py:346` `authorize`；`:445` `operator_only`；`:439` `foreign_service`；`:515` `unmapped_route` |
-| 只读令牌写阻断 | `admin_auth.scope_allows(..., write=...)`（`app/main.py:4187`），`pxa_` 与 `pxs_` 均在中间件层拦截 |
+| 所有声明式路由统一鉴权 | `app/main.py:6110` `assert_routes_are_gated`，启动即执行；`app/main.py:6123` 拒绝非公开未鉴权路由 |
+| 公开路由唯一白名单 | `app/main.py:5971` `PUBLIC_ROUTE_KEYS`；`app/main.py:6660` 自检断言 |
+| `pxs_` 封闭动作表 | `security/scoped_acl.py:346` `authorize`；`:423` `operator_only`；`:412` `foreign_service`；`:458` `unmapped_route` |
+| 只读令牌写阻断 | `admin_auth.scope_allows(..., write=...)`（`app/main.py:4240`），`pxa_` 与 `pxs_` 均在中间件层拦截 |
 | 服务令牌即时撤销 | `scoped_acl.resolve_presented` 每请求查 `revoked_at` |
 | 插件禁用/欠费区分 | `app/plugins/__init__.py:259` `PluginGate.status`；404/503/402 具名 reason |
 | 目录 `service_id` 绑定 | `catalog_register` 调 `scoped_acl.grant_owns`，外来 `service_id` 记 deny 审计；usage/lifecycle 同 |
-| 目录写仅 loopback | `app/main.py:5366` `catalog_local_only` |
+| 目录写仅 loopback | `app/main.py:5571` `catalog_local_only` |
 | 出站 SSRF 已有强实现（连接器） | `app/connectors.py:269` `normalize_endpoint_url`（解析全部 DNS、拒绝 metadata/link-local/私有地址）；`:351` `_pinned_connection`（钉 IP、保留 Host/SNI）；`:373` `request_pinned`（不跟随重定向、禁代理、限读） |
 | 信封签名规则 | `app/pap/envelope.py:139-258` canonical/Ed25519/域前缀/9 字段闭集/不允许 float |
 | PAP 重放账本 | `pap_replays` 表 + 24h 保留；同字节重放映射同一 `task_id` 幂等 |
@@ -346,18 +347,18 @@ PAP 对端(未来 pxag_) ───────────┐ │
 
 ### 7.2 PAP 调度器（`app/pap/scheduler.py`）
 
-强项：注册即心跳；健康由心跳派生（90 s healthy / 300 s degraded）；3 次失败熔断；候选排序（失败数→在途任务→心跳）；投递 3 次尝试、任务 8 次尝试、4 s 超时；惰性超时；nonce 重放账本。`validate_endpoint`（`:166`）允许 http 仅限 loopback/RFC1918，拒绝 metadata/link-local。
+强项：注册即心跳；健康由心跳派生（90 s healthy / 300 s degraded）；3 次失败熔断；候选排序（失败数→在途任务→心跳）；投递 3 次尝试、任务 8 次尝试、4 s 超时；惰性超时；nonce 重放账本。`validate_endpoint`（`:183`）允许 http 仅限 loopback/RFC1918，拒绝 metadata/link-local。
 
 差距：
 
-- **AUD-01（高）**：5 条 PAP 路由全部 `admin_required(request)`（`app/main.py:5292-5334`），没有绑定 `agent_id`/`product_id`/capability 的代理身份；任何持有 console `pxa_` 令牌的人都能以任意 `source_product` 派发。
-- **AUD-02（高）**：`http_fetcher`（`:222`）用标准 `urllib` + `_NoRedirect`（`:215`），在投递时**不重新解析、不钉 IP、不做地址分类**。注册时校验过的 endpoint 可在之后被 DNS rebinding 指向内网；虽然有重定向拦截，但 rebinding 不依赖重定向。
+- **AUD-01（高）**：审计时 5 条 PAP 路由全部 `admin_required(request)`（审计基线 `37b79e2` 行号 `app/main.py:5292-5334`；P1 后为 12 条，见 `app/main.py:5396-5531`），没有绑定 `agent_id`/`product_id`/capability 的代理身份；任何持有 console `pxa_` 令牌的人都能以任意 `source_product` 派发。
+- **AUD-02（高）**：审计时的默认投递 `http_fetcher`（现 `:239`）用标准 `urllib` + `_NoRedirect`（现 `:232`），在投递时**不重新解析、不钉 IP、不做地址分类**。注册时校验过的 endpoint 可在之后被 DNS rebinding 指向内网；虽然有重定向拦截，但 rebinding 不依赖重定向。P1 后网关注入 `app/pap/transport.py` 的 `pinned_fetcher`（`app/main.py:3280`），`http_fetcher` 仅保留为测试/默认接缝。
 - **AUD-05（中）**：只有 push。NAT 后/仅回环的 Mac Node 无法接收；没有拉取/租约队列。任务超时是"读时惰性判定"，没有后台 worker（AUD-10，信息级）。
 - 观察：`dispatch` 的签名校验在调度器内以注册公钥验证信封，方向正确；但接收方对 Hub 的信任模型（Hub 可见载荷）需按 §3.4 披露。
 
 ### 7.3 计算授权（`app/compute/authorizer.py`）
 
-**AUD-03（高）**：批准凭据是请求体内 `{"approval": {"approved": true, "approval_id": "…"}}`（`:73-88`、`:171-176`）。它没有签名、没有绑定 `task_id`/capability/节点/有效期、没有单次使用约束。能改写请求体的中间人（或误配的反向代理）可以伪造批准。现有自检只证明"字符串 `"yes"` 和 `1` 不算批准"，证明不了"批准不可伪造"。P1 改为 `pxca1.` 签名凭据（绑定 `task_id` + `capability` + `node_id` + 过期 + 单次使用），并更新控制台。
+**AUD-03（高）**：批准凭据是请求体内 `{"approval": {"approved": true, "approval_id": "…"}}`（审计基线 `37b79e2` 行号 `:73-88`、`:171-176`；P1 后旧形状不再读取）。它没有签名、没有绑定 `task_id`/capability/节点/有效期、没有单次使用约束。能改写请求体的中间人（或误配的反向代理）可以伪造批准。现有自检只证明"字符串 `"yes"` 和 `1` 不算批准"，证明不了"批准不可伪造"。P1 改为 `pxca1.` 签名凭据（绑定 `task_id` + `capability` + `node_id` + 过期 + 单次使用），并更新控制台。
 
 **P1 已关闭（2026-12-11）**：`pxca1.` 令牌由 `app/compute/approvals.py` 铸造/消费，MAC 覆盖域前缀 + 规范化载荷；`compute_approvals` 行在分配事务内翻 `consumed`；旧布尔形状完全不再读取。证据：`tests/test_compute.py`（23 项）与 `app.compute.approvals` 自检 26 项。
 
@@ -392,17 +393,17 @@ PAP 对端(未来 pxag_) ───────────┐ │
 
 | ID | 严重度 | 发现 | 证据 | 修复阶段 | 验收方式 |
 |---|---|---|---|---|---|
-| AUD-01 | 高 | PAP 管理面依赖 admin/root，无代理身份与 capability 白名单 | `app/main.py:5292-5334`；`docs/PAP-PROTOCOL-V1.md` | P1 | `pxag_` 令牌 + `pap:*` scope + 负向测试（跨 agent、跨 capability、只读、撤销） |
-| AUD-02 | 高 | PAP 投递未钉 DNS，可被 rebinding 指向内网 | `app/pap/scheduler.py:215-245` | P1 | 解析/钉 IP/拒私有地址/拒重定向的注入式测试 |
-| AUD-03 | 高 | 计算批准为无签名 JSON 布尔 | `app/compute/authorizer.py:73-88,171-176` | P1 | `pxca1.` 签名凭据 + 单次使用 + 过期 + 跨 task/capability 拒绝 |
+| AUD-01 | 高 | PAP 管理面依赖 admin/root，无代理身份与 capability 白名单 | 审计基线 `app/main.py:5292-5334`；P1 后 `app/main.py:5396-5531`；`docs/PAP-PROTOCOL-V1.md` | P1 | `pxag_` 令牌 + `pap:*` scope + 负向测试（跨 agent、跨 capability、只读、撤销） |
+| AUD-02 | 高 | PAP 投递未钉 DNS，可被 rebinding 指向内网 | 审计基线 `app/pap/scheduler.py:215-245`（现 `:232-252`；P1 改为 `app/pap/transport.py`） | P1 | 解析/钉 IP/拒私有地址/拒重定向的注入式测试 |
+| AUD-03 | 高 | 计算批准为无签名 JSON 布尔 | 审计基线 `app/compute/authorizer.py:73-88,171-176`（P1 后旧形状不读取） | P1 | `pxca1.` 签名凭据 + 单次使用 + 过期 + 跨 task/capability 拒绝 |
 | AUD-04 | 中 | 单账户预付费，无多租户双录/价格快照/预留捕获 | `app/billing_service.py` | P2 | 并发、幂等、双录平衡、快照不可变、失败退款测试 |
 | AUD-05 | 中 | 无 NAT 拉取/租约队列 | `pap_tasks` 仅 push 状态 | P1 | pull→lease→ack 闭环 + 租约过期回收 + 重放幂等 |
 | AUD-06 | 中 | 无统一 `/api/v1/services` 调用面与 MCP 网关 | 无对应模块 | P3 | 目录仅发布态；invoke 全链路鉴权/预算/计量/脱敏审计；MCP `tools/call` 不绕过 |
-| AUD-07 | 低 | 无 `/health/live`、`/health/ready` | `app/main.py:4214` 仅 `/healthz` | Phase 4 | 两探针零敏感环境泄漏；加入 `PUBLIC_ROUTE_KEYS` 与 AST 门禁 |
-| AUD-08 | 中 | 频道 epoch 密钥由网关持有未显式披露；vault 弱密钥不拒 | `crypto_service.py:451-457,1133-1147`；`vault.py:119` | P1 | 文档披露 + 弱密钥拒绝自检 |
+| AUD-07 | 低 | 无 `/health/live`、`/health/ready` | `app/main.py:4265` 仅 `/healthz` | Phase 4 | 两探针零敏感环境泄漏；加入 `PUBLIC_ROUTE_KEYS` 与 AST 门禁 |
+| AUD-08 | 中 | 频道 epoch 密钥由网关持有未显式披露；vault 弱密钥不拒 | `crypto_service.py:451-457,1133-1147`；审计基线 `vault.py:119`（P1 新增弱密钥规则 `vault.py:142`） | P1 | 文档披露 + 弱密钥拒绝自检 |
 | AUD-09 | 信息 | 批准门为内存态（重启 fail-closed） | `presets/action_approval.py` | 文档 | 运维文档写明 |
 | AUD-10 | 信息 | 单实例调度器、惰性超时 | `app/pap/scheduler.py` | 文档 | 部署文档写明 |
-| AUD-11 | 低 | `/healthz` 匿名返回 `service_id` 与 `node_connected` | `app/main.py:4214-4227` | Phase 4 | `/health/live` 最小化；`/healthz` 保留兼容 |
+| AUD-11 | 低 | `/healthz` 匿名返回 `service_id` 与 `node_connected` | `app/main.py:4265-4278` | Phase 4 | `/health/live` 最小化；`/healthz` 保留兼容 |
 | AUD-12 | 低 | 令牌可经 `?token=` 查询参数传入 | `admin_auth.presented_credential` | 文档/后续 | 文档建议仅 header；不破坏兼容 |
 | AUD-13 | 义务 | PAP 载荷非 E2E，代码不识别正文 | `envelope.py` 仅形状校验 | P1/P3 | 文档允许字段清单 + 管线 `zero_retention` 硬隔离 |
 
@@ -434,7 +435,7 @@ print(len(main.PUBLIC_ROUTE_KEYS))  # 9
 PY
 ```
 
-### 10.2 公开路由白名单（源码 `app/main.py:5766`）
+### 10.2 公开路由白名单（源码 `app/main.py:5971`）
 
 `GET /healthz`、`GET /`、`GET /h5/{article_id}`、`POST /api/v1/verifyH5Auth`、`POST /api/v1/workflows/trigger`、`GET /api/catalog/services`、`GET /api/catalog/services/{service_id}`、`POST /api/v1/connectors/payment/webhook`、`POST /api/v1/connectors/commerce/webhook`。
 
