@@ -19042,6 +19042,10 @@ var NAV = [
 				n: "服务目录与计量"
 			},
 			{
+				k: "store",
+				n: "线上店铺与账本"
+			},
+			{
 				k: "connectors",
 				n: "商业连接器"
 			},
@@ -32780,6 +32784,1198 @@ function PapPanel() {
 		}, i))
 	] });
 }
+// src/panels/storeNode.tsx
+var PROFILE_STATUS = [
+	["draft", "draft（未营业）"],
+	["open", "open（接单中）"],
+	["closed", "closed（打烊）"]
+];
+var PROVIDERS = [
+	["sandbox", "sandbox（模拟，无签名）"],
+	["btcpay", "btcpay（HMAC 回调）"],
+	["webhook", "webhook（HMAC 回调）"]
+];
+function StorePanel() {
+	const { toast } = useConsole();
+	const [error, setError] = (0, import_react.useState)(null);
+	const [out, setOut] = (0, import_react.useState)([]);
+	async function act(name, fn) {
+		setError(null);
+		try {
+			const payload = await fn();
+			setOut((prev) => [{
+				title: name,
+				payload
+			}, ...prev].slice(0, 14));
+			return payload;
+		} catch (e) {
+			setError(e);
+			return null;
+		}
+	}
+	const [name, setName] = (0, import_react.useState)("");
+	const [desc, setDesc] = (0, import_react.useState)("");
+	const [currency, setCurrency] = (0, import_react.useState)("USD");
+	const [baseUrl, setBaseUrl] = (0, import_react.useState)("");
+	const [profileStatus, setProfileStatus] = (0, import_react.useState)("draft");
+	const [fulfillment, setFulfillment] = (0, import_react.useState)("digital");
+	const [payments, setPayments] = (0, import_react.useState)("sandbox");
+	const [profileLoaded, setProfileLoaded] = (0, import_react.useState)(false);
+	async function loadProfile() {
+		const p = (await act("读取店铺资料", () => call("storeProfile")))?.profile;
+		if (p) {
+			setName(p.name || "");
+			setDesc(p.description || "");
+			setCurrency(p.currency || "USD");
+			setBaseUrl(p.public_base_url || "");
+			setProfileStatus(p.status || "draft");
+			setFulfillment(p.fulfillment_methods || "digital");
+			setPayments(p.payment_methods || "sandbox");
+			setProfileLoaded(true);
+		}
+	}
+	(0, import_react.useEffect)(() => {
+		loadProfile();
+	}, []);
+	async function saveProfile() {
+		if (await act("保存店铺资料", () => call("storeProfileSet", { body: {
+			name,
+			description: desc,
+			currency,
+			public_base_url: baseUrl,
+			status: profileStatus,
+			fulfillment_methods: fulfillment,
+			payment_methods: payments
+		} }))) toast("店铺资料已保存", "good");
+	}
+	const [products, setProducts] = (0, import_react.useState)([]);
+	const [productId, setProductId] = (0, import_react.useState)("");
+	const [sku, setSku] = (0, import_react.useState)("");
+	const [pname, setPname] = (0, import_react.useState)("");
+	const [price, setPrice] = (0, import_react.useState)("");
+	const [kind, setKind] = (0, import_react.useState)("digital");
+	const [stock, setStock] = (0, import_react.useState)("");
+	async function loadProducts() {
+		const r = await act("商品列表", () => call("storeProducts"));
+		setProducts(r?.products || []);
+	}
+	async function createProduct() {
+		const r = await act("新建商品", () => call("storeProductNew", { body: {
+			sku,
+			name: pname,
+			price_minor: price ? parseInt(price, 10) : 0,
+			kind,
+			stock: stock ? parseInt(stock, 10) : 0
+		} }));
+		const p = r?.product;
+		if (p?.product_id) setProductId(p.product_id);
+		if (r) await loadProducts();
+	}
+	async function updateProduct() {
+		const body = {};
+		if (sku) body.sku = sku;
+		if (pname) body.name = pname;
+		if (price) body.price_minor = parseInt(price, 10);
+		body.kind = kind;
+		if (await act("更新商品", () => call("storeProductSet", {
+			params: { product_id: productId.trim() },
+			body
+		}))) await loadProducts();
+	}
+	async function readProduct() {
+		const p = (await act("读取商品", () => call("storeProduct", { params: { product_id: productId.trim() } })))?.product;
+		if (p) {
+			setSku(p.sku || "");
+			setPname(p.name || "");
+			setPrice(String(p.price_minor ?? ""));
+			setKind(p.kind || "digital");
+		}
+	}
+	async function setStockNow() {
+		if (await act("调整库存", () => call("storeStock", {
+			params: { product_id: productId.trim() },
+			body: { on_hand: stock ? parseInt(stock, 10) : void 0 }
+		}))) await loadProducts();
+	}
+	const [orders, setOrders] = (0, import_react.useState)([]);
+	const [orderStatus, setOrderStatus] = (0, import_react.useState)("");
+	const [orderId, setOrderId] = (0, import_react.useState)("");
+	const [paymentRef, setPaymentRef] = (0, import_react.useState)("");
+	const [deliveryJson, setDeliveryJson] = (0, import_react.useState)("{\"license_key\": \"POPX-DEMO-0001\"}");
+	const [refundReason, setRefundReason] = (0, import_react.useState)("buyer_request");
+	async function loadOrders() {
+		const r = await act("订单列表", () => call("storeOrders", { query: orderStatus ? { status: orderStatus } : void 0 }));
+		setOrders(r?.orders || []);
+	}
+	async function readOrder() {
+		await act("订单详情", () => call("storeOrder", { params: { order_id: orderId.trim() } }));
+	}
+	async function orderEvents() {
+		await act("订单事件", () => call("storeOrderEvents", { params: { order_id: orderId.trim() } }));
+	}
+	async function payOrder() {
+		if (await act("确认收款", () => call("storePay", {
+			params: { order_id: orderId.trim() },
+			body: {
+				payment_ref: paymentRef.trim(),
+				provider: "admin"
+			}
+		}))) await loadOrders();
+	}
+	async function fulfillOrder() {
+		if (await act("交付订单", () => call("storeFulfill", {
+			params: { order_id: orderId.trim() },
+			body: { delivery: JSON.parse(deliveryJson) }
+		}))) await loadOrders();
+	}
+	async function refundOrder() {
+		if (await act("退款", () => call("storeRefund", {
+			params: { order_id: orderId.trim() },
+			body: { reason: refundReason }
+		}))) await loadOrders();
+	}
+	async function cancelOrder() {
+		if (await act("取消订单", () => call("storeCancel", { params: { order_id: orderId.trim() } }))) await loadOrders();
+	}
+	async function revealAddress() {
+		await act("揭示收货地址", () => call("storeReveal", { params: { order_id: orderId.trim() } }));
+	}
+	const [provider, setProvider] = (0, import_react.useState)("sandbox");
+	const [endpoint, setEndpoint] = (0, import_react.useState)("");
+	const [webhookSecret, setWebhookSecret] = (0, import_react.useState)("");
+	const [secretSet, setSecretSet] = (0, import_react.useState)(false);
+	async function loadPaymentConfig() {
+		const p = (await act("读取支付配置", () => call("storePaymentConfig")))?.payment;
+		if (p) {
+			setProvider(p.provider || "sandbox");
+			setEndpoint(p.endpoint_url || "");
+			setSecretSet(Boolean(p.webhook_secret_set));
+		}
+	}
+	async function savePaymentConfig() {
+		const body = {
+			provider,
+			endpoint_url: endpoint
+		};
+		if (webhookSecret) body.webhook_secret = webhookSecret;
+		if (await act("保存支付配置", () => call("storePaymentConfigSet", { body }))) {
+			setWebhookSecret("");
+			await loadPaymentConfig();
+		}
+	}
+	const [pairwise, setPairwise] = (0, import_react.useState)("pw_agent_demo_01");
+	const [quoteSku, setQuoteSku] = (0, import_react.useState)("");
+	const [quantity, setQuantity] = (0, import_react.useState)("1");
+	const [quote, setQuote] = (0, import_react.useState)(null);
+	const [buyPayload, setBuyPayload] = (0, import_react.useState)("");
+	const [buySignature, setBuySignature] = (0, import_react.useState)("");
+	const [buyToken, setBuyToken] = (0, import_react.useState)("");
+	const [buyOrderId, setBuyOrderId] = (0, import_react.useState)("");
+	const [mcpCall, setMcpCall] = (0, import_react.useState)("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}");
+	async function makeQuote() {
+		const r = await act("创建签名报价", () => call("storeQuote", { body: {
+			sku: quoteSku,
+			quantity: parseInt(quantity, 10) || 1,
+			pairwise_uid: pairwise
+		} }));
+		if (r) {
+			setQuote(r);
+			setBuyPayload(r.payload_b64 || "");
+			setBuySignature(r.signature_b64 || "");
+			setBuyToken(r.approval_token || "");
+		}
+	}
+	async function submitOrder() {
+		const r = await act("提交签名订单", () => call("storeOrderNew", { body: {
+			payload_b64: buyPayload.trim(),
+			signature_b64: buySignature.trim(),
+			approval_token: buyToken.trim()
+		} }));
+		if (r?.order?.order_id) setBuyOrderId(r.order.order_id);
+	}
+	async function buyerOrder() {
+		await act("买家查单", () => call("storeOrderGet", {
+			params: { order_id: buyOrderId.trim() },
+			query: { pairwise_uid: pairwise }
+		}));
+	}
+	async function pullDelivery() {
+		await act("买家领取交付", () => call("storeDelivery", {
+			params: { order_id: buyOrderId.trim() },
+			query: { pairwise_uid: pairwise }
+		}));
+	}
+	async function submitAddress() {
+		await act("买家提交地址", () => call("storeAddress", {
+			params: { order_id: buyOrderId.trim() },
+			body: {
+				pairwise_uid: pairwise,
+				address: {
+					name: "Demo Buyer",
+					line1: "1 Demo Road",
+					city: "Demo",
+					country: "ZZ"
+				}
+			}
+		}));
+	}
+	async function simulateCallback() {
+		await act("模拟支付回调", () => call("storeCallback", { body: {
+			order_id: buyOrderId.trim(),
+			payment_ref: paymentRef.trim() || void 0
+		} }));
+	}
+	async function mcpSend() {
+		await act("MCP 调用", () => call("storeMcp", { body: JSON.parse(mcpCall) }));
+	}
+	const [directoryRows, setDirectoryRows] = (0, import_react.useState)([]);
+	const [directoryId, setDirectoryId] = (0, import_react.useState)("");
+	const [manifestJson, setManifestJson] = (0, import_react.useState)("");
+	async function loadDirectory() {
+		const r = await act("目录列表", () => call("directoryStores", { query: { limit: 50 } }));
+		setDirectoryRows(r?.stores || []);
+	}
+	async function getDirectoryStore() {
+		await act("目录条目", () => call("directoryStore", { params: { store_id: directoryId.trim() } }));
+	}
+	async function ingestManifest() {
+		if (await act("摄入签名清单", () => call("directoryIngest", { body: JSON.parse(manifestJson) }))) await loadDirectory();
+	}
+	const [ledgerSummary, setLedgerSummary] = (0, import_react.useState)(null);
+	const [txns, setTxns] = (0, import_react.useState)([]);
+	const [wallets, setWallets] = (0, import_react.useState)([]);
+	const [txnId, setTxnId] = (0, import_react.useState)("");
+	const [walletId, setWalletId] = (0, import_react.useState)("");
+	const [walletOwner, setWalletOwner] = (0, import_react.useState)("");
+	const [walletCurrency, setWalletCurrency] = (0, import_react.useState)("USD");
+	const [grantAmount, setGrantAmount] = (0, import_react.useState)("");
+	const [grantKey, setGrantKey] = (0, import_react.useState)("");
+	async function loadLedger() {
+		const s = await act("账本摘要", () => call("ledgerSummary"));
+		if (s) setLedgerSummary(s);
+		const t = await act("账本流水", () => call("ledgerTxns", { query: { limit: 50 } }));
+		if (t) setTxns(t.transactions || []);
+		const w = await act("钱包列表", () => call("ledgerWallets", { query: { limit: 50 } }));
+		if (w) setWallets(w.wallets || []);
+	}
+	async function readEntries() {
+		await act("分录明细", () => call("ledgerEntries", { params: { txn_id: txnId.trim() } }));
+	}
+	async function createWallet() {
+		if (await act("创建钱包", () => call("ledgerWalletNew", { body: {
+			wallet_id: walletId.trim(),
+			owner: walletOwner.trim(),
+			currency: walletCurrency
+		} }))) await loadLedger();
+	}
+	async function grantQuota() {
+		if (await act("发放额度", () => call("ledgerGrant", { body: {
+			wallet_id: walletId.trim(),
+			amount_minor: parseInt(grantAmount, 10),
+			idempotency_key: grantKey.trim()
+		} }))) await loadLedger();
+	}
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelHead, {
+			title: "线上店铺与平台账本",
+			note: "一商户一实例 · 匿名 pairwise_uid 交易 · 整数分内部记账（非法币结算）"
+		}),
+		error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorNote, { error }) : null,
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "店铺概览",
+			note: "公钥身份与签名清单可被任何节点独立验证",
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "row",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => act("店铺摘要", () => call("storeSummary")),
+						children: "店铺摘要"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => act("公钥身份", () => call("storeIdentity")),
+						children: "公钥身份"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => act("公开目录", () => call("storeCatalog")),
+						children: "公开目录"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => act("签名清单", () => call("storeManifest")),
+						children: "签名清单"
+					})
+				]
+			})
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "店铺资料",
+			note: profileLoaded ? "保存在本实例数据库；public_base_url 必须公网可达" : "尚未建档，先保存一次",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: loadProfile,
+				children: "读取"
+			}),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "名称",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: name,
+								placeholder: "店铺名称（≤120）",
+								onChange: (e) => setName(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "currency",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: currency,
+								placeholder: "USD",
+								onChange: (e) => setCurrency(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "public_base_url",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: baseUrl,
+								placeholder: "https://store.example.com",
+								onChange: (e) => setBaseUrl(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "状态",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								label: "状态",
+								value: profileStatus,
+								onChange: setProfileStatus,
+								options: PROFILE_STATUS
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "fulfillment_methods",
+							hint: "空格分隔：digital physical",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: fulfillment,
+								onChange: (e) => setFulfillment(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "payment_methods",
+							hint: "空格分隔：sandbox btcpay webhook",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: payments,
+								onChange: (e) => setPayments(e.target.value)
+							})
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "描述",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 2,
+						value: desc,
+						onChange: (e) => setDesc(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginTop: 10 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						variant: "filled",
+						onClick: saveProfile,
+						children: "保存资料"
+					})
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "商品与库存",
+			note: "报价永远读这里的价格；reserved 是已下单未结清的数量",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: loadProducts,
+				children: "刷新"
+			}),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "sku",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: sku,
+								placeholder: "COPY-001",
+								onChange: (e) => setSku(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "名称",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: pname,
+								onChange: (e) => setPname(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "price_minor",
+							hint: "整数分，例如 500 = 5.00",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "number",
+								value: price,
+								onChange: (e) => setPrice(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "kind",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								label: "kind",
+								value: kind,
+								onChange: setKind,
+								options: [["digital", "digital（零 PII 交付）"], ["physical", "physical（一次性地址）"]]
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "product_id / stock",
+							hint: "新建可留空 product_id；填 stock 作为初始库存",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: productId,
+								placeholder: "prd_…（更新/查库存用）",
+								onChange: (e) => setProductId(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "on_hand",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "number",
+								value: stock,
+								onChange: (e) => setStock(e.target.value)
+							})
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 10 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							onClick: createProduct,
+							children: "新建"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: readProduct,
+							children: "读取"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: updateProduct,
+							children: "更新"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: setStockNow,
+							children: "设定库存"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: products,
+					empty: "（还没有商品）",
+					cols: [
+						{
+							label: "sku",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: p.sku
+							})
+						},
+						{
+							label: "名称",
+							render: (p) => p.name
+						},
+						{
+							label: "单价(分)",
+							num: true,
+							render: (p) => fmtInt(p.price_minor)
+						},
+						{
+							label: "kind",
+							render: (p) => p.kind
+						},
+						{
+							label: "on_hand",
+							num: true,
+							render: (p) => fmtInt(p.on_hand)
+						},
+						{
+							label: "reserved",
+							num: true,
+							render: (p) => fmtInt(p.reserved)
+						},
+						{
+							label: "available",
+							num: true,
+							render: (p) => fmtInt(p.available)
+						},
+						{
+							label: "状态",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: p.status === "active" ? "g" : "w",
+								children: p.status
+							})
+						}
+					]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "订单处置",
+			note: "authorized → paid → fulfilled；退款会回补库存并对冲账本",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+				label: "状态筛选",
+				value: orderStatus,
+				onChange: setOrderStatus,
+				options: [
+					["", "全部状态"],
+					["pending_approval", "pending_approval"],
+					["authorized", "authorized"],
+					["paid", "paid"],
+					["executing", "executing"],
+					["fulfilled", "fulfilled"],
+					["refunded", "refunded"],
+					["cancelled", "cancelled"]
+				]
+			}),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: loadOrders,
+						children: "刷新订单"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "order_id",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: orderId,
+							placeholder: "ord_…",
+							onChange: (e) => setOrderId(e.target.value)
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: readOrder,
+							children: "详情"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: orderEvents,
+							children: "事件"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: cancelOrder,
+							children: "取消"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: revealAddress,
+							children: "揭示地址（一次性）"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "payment_ref",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: paymentRef,
+								placeholder: "provider:ref",
+								onChange: (e) => setPaymentRef(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: payOrder,
+							children: "确认收款"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "退款原因",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: refundReason,
+								onChange: (e) => setRefundReason(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: refundOrder,
+							children: "退款"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "交付内容 JSON",
+					hint: "≤8 KiB；数字商品即授权码/许可证，实体商品只放运单信息",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 2,
+						value: deliveryJson,
+						onChange: (e) => setDeliveryJson(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: fulfillOrder,
+						children: "交付"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: orders,
+					empty: "（还没有订单）",
+					cols: [
+						{
+							label: "order_id",
+							render: (o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								title: o.order_id,
+								children: short(o.order_id, 12, 4)
+							})
+						},
+						{
+							label: "sku",
+							render: (o) => o.sku || "—"
+						},
+						{
+							label: "数量",
+							num: true,
+							render: (o) => o.quantity
+						},
+						{
+							label: "总额(分)",
+							num: true,
+							render: (o) => fmtInt(o.total_minor)
+						},
+						{
+							label: "状态",
+							render: (o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: o.status === "fulfilled" ? "g" : o.status === "cancelled" || o.status === "refunded" ? "w" : "i",
+								children: o.status
+							})
+						},
+						{
+							label: "买家",
+							render: (o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(o.pairwise_uid, 10, 4)
+							})
+						},
+						{
+							label: "创建",
+							render: (o) => ago(o.created_at_ms)
+						}
+					]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "支付配置",
+			note: "webhook_secret 只写不读；sandbox 是模拟通道，页面不承诺真实结算",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: loadPaymentConfig,
+				children: "读取"
+			}),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "provider",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+							label: "provider",
+							value: provider,
+							onChange: setProvider,
+							options: PROVIDERS
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "endpoint_url",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: endpoint,
+							placeholder: "https://pay.example.com/callback",
+							onChange: (e) => setEndpoint(e.target.value)
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "webhook_secret",
+					hint: secretSet ? "已设置（留空则不修改，至少 16 字节）" : "未设置；设置后回调须带 X-Popopx-Signature",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+						mono: true,
+						type: "password",
+						value: webhookSecret,
+						onChange: (e) => setWebhookSecret(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginTop: 10 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						variant: "filled",
+						onClick: savePaymentConfig,
+						children: "保存配置"
+					})
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "买家链路演练",
+			note: "匿名 pairwise_uid：报价 → 签名订单 → 领取交付，全程无注册",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "pairwise_uid",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: pairwise,
+							onChange: (e) => setPairwise(e.target.value)
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "sku / 数量",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: quoteSku,
+								style: { flex: 1 },
+								onChange: (e) => setQuoteSku(e.target.value)
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "number",
+								className: "mini",
+								value: quantity,
+								onChange: (e) => setQuantity(e.target.value)
+							})]
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							onClick: makeQuote,
+							children: "创建报价"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: submitOrder,
+							children: "提交订单"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: buyerOrder,
+							children: "买家查单"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: pullDelivery,
+							children: "领取交付"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: submitAddress,
+							children: "提交地址"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: simulateCallback,
+							children: "模拟支付回调"
+						})
+					]
+				}),
+				quote ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+					className: "hint",
+					children: [
+						"报价 ",
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "mono",
+							children: quote.quote_id
+						}),
+						" · 总额 ",
+						fmtInt(quote.total_minor ?? "?"),
+						" 分 ·",
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: "mono",
+							children: [" ", short(quote.store?.store_id || "", 12, 4)]
+						})
+					]
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "quote payload_b64 / signature_b64 / approval_token",
+					hint: "创建报价后自动填入；也可手工粘贴",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 2,
+						className: "mono",
+						value: buyPayload,
+						onChange: (e) => setBuyPayload(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+					rows: 2,
+					className: "mono",
+					value: buySignature,
+					onChange: (e) => setBuySignature(e.target.value)
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+					mono: true,
+					value: buyToken,
+					placeholder: "pxst1.…",
+					onChange: (e) => setBuyToken(e.target.value)
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "order_id",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+						mono: true,
+						value: buyOrderId,
+						placeholder: "提交订单后自动填入",
+						onChange: (e) => setBuyOrderId(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "MCP 请求 JSON",
+					hint: "JSON-RPC 2.0：initialize / tools/list / tools/call",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 2,
+						className: "mono",
+						value: mcpCall,
+						onChange: (e) => setMcpCall(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: mcpSend,
+						children: "MCP 调用"
+					})
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "联邦目录",
+			note: "只收录签名公开摘要：无订单、无资金、无买家身份",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: loadDirectory,
+				children: "刷新"
+			}),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "store_id",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: directoryId,
+							placeholder: "store_…",
+							onChange: (e) => setDirectoryId(e.target.value)
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: getDirectoryStore,
+						children: "查看条目"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "清单信封 JSON",
+					hint: "对端 GET /api/v1/store/manifest 的响应体（manifest_b64/signature_b64/public_key/key_id）",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 3,
+						className: "mono",
+						value: manifestJson,
+						onChange: (e) => setManifestJson(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: ingestManifest,
+						children: "摄入清单"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: directoryRows,
+					empty: "（目录为空）",
+					cols: [
+						{
+							label: "store_id",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(s.store_id, 12, 4)
+							})
+						},
+						{
+							label: "名称",
+							render: (s) => s.name
+						},
+						{
+							label: "currency",
+							render: (s) => s.currency
+						},
+						{
+							label: "商品数",
+							num: true,
+							render: (s) => fmtInt(s.product_count)
+						},
+						{
+							label: "公钥",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(s.public_key, 10, 6)
+							})
+						},
+						{
+							label: "更新",
+							render: (s) => ago(s.updated_at_ms)
+						}
+					]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "平台账本（内部记账）",
+			note: "整数分复式记账 · 追加写 + 哈希链；不是法币银行结算",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: loadLedger,
+				children: "刷新账本"
+			}),
+			children: [
+				ledgerSummary ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						gap: 16,
+						flexWrap: "wrap"
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "i",
+							children: "流水 " + fmtInt(ledgerSummary.transactions)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "i",
+							children: "钱包 " + fmtInt(ledgerSummary.wallets)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: ledgerSummary.balanced ? "g" : "w",
+							children: "借贷平衡 " + (ledgerSummary.balanced ? "是" : "否")
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: ledgerSummary.chain_valid ? "g" : "w",
+							children: "哈希链 " + (ledgerSummary.chain_valid ? "完整" : "断裂")
+						})
+					]
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "刷新后显示摘要；COMMERCIAL_BILLING=0 时订单不写账本。"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					style: { marginTop: 10 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "wallet_id",
+							hint: "例如 quota:pw_agent_demo_01",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: walletId,
+								onChange: (e) => setWalletId(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "owner / currency",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									value: walletOwner,
+									placeholder: "owner",
+									style: { flex: 1 },
+									onChange: (e) => setWalletOwner(e.target.value)
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									mono: true,
+									className: "mini",
+									value: walletCurrency,
+									onChange: (e) => setWalletCurrency(e.target.value)
+								})]
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "grant amount_minor / idempotency_key",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									mono: true,
+									type: "number",
+									value: grantAmount,
+									style: { flex: 1 },
+									onChange: (e) => setGrantAmount(e.target.value)
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									mono: true,
+									value: grantKey,
+									placeholder: "grant:demo-1",
+									style: { flex: 1 },
+									onChange: (e) => setGrantKey(e.target.value)
+								})]
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "txn_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									mono: true,
+									value: txnId,
+									placeholder: "txn_…",
+									style: { flex: 1 },
+									onChange: (e) => setTxnId(e.target.value)
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: readEntries,
+									children: "分录"
+								})]
+							})
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: createWallet,
+						children: "创建钱包"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: grantQuota,
+						children: "发放额度"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: wallets,
+					empty: "（还没有钱包）",
+					cols: [
+						{
+							label: "wallet_id",
+							render: (w) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(w.wallet_id, 16, 4)
+							})
+						},
+						{
+							label: "owner",
+							render: (w) => w.owner
+						},
+						{
+							label: "currency",
+							render: (w) => w.currency
+						},
+						{
+							label: "可用(分)",
+							num: true,
+							render: (w) => fmtInt(w.available_minor)
+						},
+						{
+							label: "冻结(分)",
+							num: true,
+							render: (w) => fmtInt(w.reserved_minor)
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: txns,
+					empty: "（还没有流水）",
+					cols: [
+						{
+							label: "txn_id",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(t.txn_id, 12, 4)
+							})
+						},
+						{
+							label: "kind",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: "i",
+								children: t.kind
+							})
+						},
+						{
+							label: "wallet",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(t.wallet_id, 14, 4)
+							})
+						},
+						{
+							label: "金额(分)",
+							num: true,
+							render: (t) => fmtInt(t.amount_minor)
+						},
+						{
+							label: "幂等键",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: t.idempotency_key
+							})
+						},
+						{
+							label: "时间",
+							render: (t) => ago(t.created_at_ms)
+						}
+					]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "最近响应",
+			note: "每次操作的结果按时间倒序保留",
+			children: out.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: "（还没有操作）"
+			}) : out.map((item, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+				title: item.title,
+				payload: item.payload
+			}, out.length - i))
+		})
+	] });
+}
 // src/views.ts
 var VIEWS = {
 	overview: Overview,
@@ -32806,7 +34002,8 @@ var VIEWS = {
 	settings: SettingsPanel,
 	runtimeConfig: RuntimeConfigPanel,
 	diagnostics: DiagnosticsPanel,
-	pap: PapPanel
+	pap: PapPanel,
+	store: StorePanel
 };
 // src/app.tsx
 function currentRoute() {
@@ -34120,6 +35317,49 @@ var API = {
   papAgentCredMint:   ["POST", "/api/v1/pap/agent-credentials"],
   papAgentCredRevoke: ["POST", "/api/v1/pap/agent-credentials/{credential_id}/revoke"],
   papAgentCredAudit:  ["GET", "/api/v1/pap/agent-credentials/audit"],
+
+  /* —— 自托管店铺（v9）：公开链路 —— */
+  storeCatalog:   ["GET", "/api/v1/store/catalog"],
+  storeIdentity:  ["GET", "/api/v1/store/identity"],
+  storeManifest:  ["GET", "/api/v1/store/manifest"],
+  storeQuote:     ["POST", "/api/v1/store/quote"],
+  storeOrderNew:  ["POST", "/api/v1/store/orders"],
+  storeOrderGet:  ["GET", "/api/v1/store/orders/{order_id}"],
+  storeDelivery:  ["GET", "/api/v1/store/orders/{order_id}/delivery"],
+  storeAddress:   ["POST", "/api/v1/store/orders/{order_id}/address"],
+  storeCallback:  ["POST", "/api/v1/store/payment/callback"],
+  storeMcp:       ["POST", "/api/v1/store/mcp"],
+  directoryStores:["GET", "/api/v1/directory/stores"],
+  directoryStore: ["GET", "/api/v1/directory/stores/{store_id}"],
+  directoryIngest:["POST", "/api/v1/directory/stores"],
+
+  /* —— 自托管店铺（v9）：管理面 —— */
+  storeProfile:   ["GET", "/api/v1/store/admin/profile"],
+  storeProfileSet:["PUT", "/api/v1/store/admin/profile"],
+  storeProducts:  ["GET", "/api/v1/store/admin/products"],
+  storeProductNew:["POST", "/api/v1/store/admin/products"],
+  storeProduct:   ["GET", "/api/v1/store/admin/products/{product_id}"],
+  storeProductSet:["PUT", "/api/v1/store/admin/products/{product_id}"],
+  storeStock:     ["POST", "/api/v1/store/admin/products/{product_id}/stock"],
+  storeOrders:    ["GET", "/api/v1/store/admin/orders"],
+  storeOrder:     ["GET", "/api/v1/store/admin/orders/{order_id}"],
+  storeOrderEvents:["GET", "/api/v1/store/admin/orders/{order_id}/events"],
+  storePay:       ["POST", "/api/v1/store/admin/orders/{order_id}/pay"],
+  storeFulfill:   ["POST", "/api/v1/store/admin/orders/{order_id}/fulfill"],
+  storeRefund:    ["POST", "/api/v1/store/admin/orders/{order_id}/refund"],
+  storeCancel:    ["POST", "/api/v1/store/admin/orders/{order_id}/cancel"],
+  storeReveal:    ["POST", "/api/v1/store/admin/orders/{order_id}/address/reveal"],
+  storePaymentConfig:["GET", "/api/v1/store/admin/payment-config"],
+  storePaymentConfigSet:["PUT", "/api/v1/store/admin/payment-config"],
+  storeSummary:   ["GET", "/api/v1/store/admin/summary"],
+
+  /* —— 平台账本（内部整数分记账） —— */
+  ledgerSummary:  ["GET", "/api/v1/ledger/summary"],
+  ledgerTxns:     ["GET", "/api/v1/ledger/transactions"],
+  ledgerEntries:  ["GET", "/api/v1/ledger/transactions/{txn_id}/entries"],
+  ledgerWallets:  ["GET", "/api/v1/ledger/wallets"],
+  ledgerWalletNew:["POST", "/api/v1/ledger/wallets"],
+  ledgerGrant:    ["POST", "/api/v1/ledger/grants"],
 
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],

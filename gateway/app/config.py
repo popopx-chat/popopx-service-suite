@@ -658,6 +658,17 @@ class Config:
     #: HMAC key for ``pxca1.`` compute approval tokens. Empty derives the key
     #: from the admin token, so approvals survive restarts and multiple workers.
     compute_approval_key: str
+    #: Store-node billing. When true, store orders move the caller's quota
+    #: wallet through the double-entry ledger (reserve → capture → refund).
+    #: Off is the shipped voucher-compatible mode: orders settle on the
+    #: configured payment adapter and no ledger row is written.
+    commercial_billing: bool
+    #: Lifetime of a signed store quote. After it passes, order submission is
+    #: refused with ``quote_expired`` and the quote can never be redeemed.
+    store_quote_ttl_seconds: int
+    #: HMAC key for ``pxst1.`` store approval tokens. Empty derives the key
+    #: from the admin token, like ``compute_approval_key``.
+    store_approval_key: str
     log_level: str
     #: Every key present in the merged env source (file plus process). The
     #: runtime-config layer needs presence separately from value: an explicitly
@@ -906,6 +917,11 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         node_xftp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[1], ""),
         pap_allow_private_endpoints=_as_bool(source, _ENV_PREFIX + "PAP_ALLOW_PRIVATE_ENDPOINTS", False),
         compute_approval_key=_as_str(source, _ENV_PREFIX + "COMPUTE_APPROVAL_KEY"),
+        commercial_billing=_as_bool(source, _ENV_PREFIX + "COMMERCIAL_BILLING", False),
+        store_quote_ttl_seconds=_as_int(
+            source, _ENV_PREFIX + "STORE_QUOTE_TTL_SECONDS", 900, minimum=30, maximum=86400
+        ),
+        store_approval_key=_as_str(source, _ENV_PREFIX + "STORE_APPROVAL_KEY"),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,

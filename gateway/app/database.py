@@ -68,7 +68,7 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
 #: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
 #: display name and status columns; existing rows read as push/active.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1270,6 +1270,297 @@ CREATE TABLE IF NOT EXISTS compute_approvals (
 );
 CREATE INDEX IF NOT EXISTS compute_approvals_status
     ON compute_approvals(status, expires_at_ms);
+
+-- ── v9: self-hosted independent store node ─────────────────────────────────
+-- One merchant, one instance, one database: the store tables below describe
+-- *this* node's own store only. There is no tenant column and no consumer
+-- table anywhere; a buyer is an opaque `pairwise_uid` string supplied by the
+-- caller and checked against the row it was quoted for.
+
+-- The merchant identity. The private key is sealed through the vault
+-- (`vault2:` when a key is configured); the public half signs manifests,
+-- quote snapshots, and every order-submission verification reads it back.
+CREATE TABLE IF NOT EXISTS store_identity (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    key_id              TEXT NOT NULL UNIQUE,
+    public_key          TEXT NOT NULL,
+    private_key_sealed  TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_profile (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    store_id            TEXT NOT NULL UNIQUE,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    logo_url            TEXT NOT NULL DEFAULT '',
+    public_base_url     TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    fulfillment_methods TEXT NOT NULL DEFAULT 'digital',
+    payment_methods     TEXT NOT NULL DEFAULT 'sandbox',
+    status              TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft','open','closed')),
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_products (
+    product_id          TEXT PRIMARY KEY,
+    sku                 TEXT NOT NULL UNIQUE,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    price_minor         INTEGER NOT NULL CHECK (price_minor >= 0),
+    currency            TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'digital'
+                        CHECK (kind IN ('digital','physical')),
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','archived')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- `reserved <= on_hand` is the anti-oversell invariant at the storage layer:
+-- a reservation that would push it over is a constraint violation, not a
+-- number a later report has to notice.
+CREATE TABLE IF NOT EXISTS store_inventory (
+    product_id          TEXT PRIMARY KEY REFERENCES store_products(product_id) ON DELETE CASCADE,
+    on_hand             INTEGER NOT NULL DEFAULT 0 CHECK (on_hand >= 0),
+    reserved            INTEGER NOT NULL DEFAULT 0 CHECK (reserved >= 0 AND reserved <= on_hand),
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_inventory_movements (
+    movement_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id          TEXT NOT NULL,
+    delta               INTEGER NOT NULL,
+    reason              TEXT NOT NULL CHECK (reason IN ('stock','reserve','release','capture')),
+    order_id            TEXT NOT NULL DEFAULT '',
+    on_hand_after       INTEGER NOT NULL,
+    reserved_after      INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_inventory_movements_product
+    ON store_inventory_movements(product_id, movement_id);
+
+-- An immutable signed snapshot: `payload_b64` is the exact canonical JSON
+-- that was signed, and order submission must echo those bytes back. Equality
+-- with the stored column is the anti-tamper check; re-serialising a decoded
+-- dict would accept a payload whose bytes changed but whose fields did not.
+CREATE TABLE IF NOT EXISTS store_quotes (
+    quote_id            TEXT PRIMARY KEY,
+    store_id            TEXT NOT NULL,
+    pairwise_uid        TEXT NOT NULL,
+    sku                 TEXT NOT NULL,
+    product_id          TEXT NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    total_minor         INTEGER NOT NULL CHECK (total_minor >= 0),
+    currency            TEXT NOT NULL,
+    payment_method      TEXT NOT NULL,
+    fulfillment         TEXT NOT NULL CHECK (fulfillment IN ('digital','physical')),
+    status              TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open','consumed','expired')),
+    payload_b64         TEXT NOT NULL,
+    signature_b64       TEXT NOT NULL,
+    approval_hash       TEXT NOT NULL,
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_quotes_expiry ON store_quotes(status, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS store_orders (
+    order_id            TEXT PRIMARY KEY,
+    quote_id            TEXT NOT NULL UNIQUE REFERENCES store_quotes(quote_id),
+    store_id            TEXT NOT NULL,
+    pairwise_uid        TEXT NOT NULL,
+    sku                 TEXT NOT NULL,
+    product_id          TEXT NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    total_minor         INTEGER NOT NULL CHECK (total_minor >= 0),
+    currency            TEXT NOT NULL,
+    payment_method      TEXT NOT NULL,
+    fulfillment         TEXT NOT NULL CHECK (fulfillment IN ('digital','physical')),
+    status              TEXT NOT NULL DEFAULT 'pending_approval'
+                        CHECK (status IN ('pending_approval','authorized','paid',
+                                          'executing','fulfilled','refunded','cancelled')),
+    payment_ref         TEXT NOT NULL DEFAULT '',
+    delivery_sha256     TEXT NOT NULL DEFAULT '',
+    delivery_state      TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (delivery_state IN ('pending','ready','delivered','address_pending')),
+    delivery_sealed     TEXT NOT NULL DEFAULT '',
+    address_sealed      TEXT NOT NULL DEFAULT '',
+    address_revealed    INTEGER NOT NULL DEFAULT 0 CHECK (address_revealed IN (0,1)),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    paid_at_ms          INTEGER,
+    fulfilled_at_ms     INTEGER,
+    refunded_at_ms      INTEGER,
+    cancelled_at_ms     INTEGER
+);
+CREATE INDEX IF NOT EXISTS store_orders_pairwise
+    ON store_orders(pairwise_uid, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS store_orders_status ON store_orders(status, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS store_order_events (
+    event_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            TEXT NOT NULL,
+    from_status         TEXT NOT NULL,
+    to_status           TEXT NOT NULL,
+    detail              TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_order_events_order ON store_order_events(order_id, event_id);
+
+-- The reversal record. One refund per order: the UNIQUE on order_id is what
+-- makes a second refund attempt answer the first record instead of writing a
+-- second reversal.
+CREATE TABLE IF NOT EXISTS store_refunds (
+    refund_id           TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL UNIQUE,
+    amount_minor        INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    reason              TEXT NOT NULL DEFAULT '',
+    ledger_txn_id       TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+
+-- The merchant's payment provider settings, sealed through the vault. The
+-- provider is named in the clear because the console must render it; the
+-- secret never leaves the box.
+CREATE TABLE IF NOT EXISTS store_payment_config (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    provider            TEXT NOT NULL DEFAULT 'sandbox'
+                        CHECK (provider IN ('sandbox','btcpay','webhook')),
+    endpoint_url        TEXT NOT NULL DEFAULT '',
+    webhook_secret_sealed TEXT NOT NULL DEFAULT '',
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- The federation directory: only public signed manifest summaries from other
+-- self-hosted instances. `public_key` is pinned on first ingest and a later
+-- manifest claiming the same store_id under a different key is refused —
+-- first registration owns the id.
+CREATE TABLE IF NOT EXISTS directory_stores (
+    store_id            TEXT PRIMARY KEY,
+    key_id              TEXT NOT NULL,
+    public_key          TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    public_base_url     TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    product_count       INTEGER NOT NULL DEFAULT 0,
+    manifest_b64        TEXT NOT NULL,
+    signature_b64       TEXT NOT NULL,
+    manifest_sha256     TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- No plaintext audit: a tool name, the caller's opaque uid, and an outcome.
+CREATE TABLE IF NOT EXISTS store_mcp_audit (
+    audit_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool                TEXT NOT NULL,
+    pairwise_uid        TEXT NOT NULL DEFAULT '',
+    ok                  INTEGER NOT NULL CHECK (ok IN (0,1)),
+    error_code          TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+
+-- ── v9: the double-entry platform ledger (POPX-CP, integer minor units) ───
+-- `ledger_wallets` is the only balance; every change is a transaction whose
+-- two entries balance, and the transaction row is chained to the previous
+-- one by hash. The append-only triggers below make "correct the history"
+-- impossible by UPDATE or DELETE — a correction is a new transaction.
+CREATE TABLE IF NOT EXISTS ledger_wallets (
+    wallet_id           TEXT PRIMARY KEY,
+    owner               TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    available_minor     INTEGER NOT NULL DEFAULT 0 CHECK (available_minor >= 0),
+    reserved_minor      INTEGER NOT NULL DEFAULT 0 CHECK (reserved_minor >= 0),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_transactions (
+    txn_id              TEXT PRIMARY KEY,
+    wallet_id           TEXT NOT NULL,
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('grant','reserve','capture','release','refund')),
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    prev_hash           TEXT NOT NULL,
+    entry_hash          TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_transactions_wallet
+    ON ledger_transactions(wallet_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    entry_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    txn_id              TEXT NOT NULL REFERENCES ledger_transactions(txn_id),
+    account             TEXT NOT NULL,
+    direction           TEXT NOT NULL CHECK (direction IN ('debit','credit')),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_entries_txn ON ledger_entries(txn_id);
+
+CREATE TABLE IF NOT EXISTS ledger_pricing_snapshots (
+    snapshot_id         TEXT PRIMARY KEY,
+    sku                 TEXT NOT NULL DEFAULT '',
+    order_id            TEXT NOT NULL DEFAULT '',
+    unit_price_minor    INTEGER NOT NULL,
+    quantity            INTEGER NOT NULL,
+    total_minor         INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    captured_at_ms      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_refund_records (
+    refund_id           TEXT PRIMARY KEY,
+    txn_id              TEXT NOT NULL,
+    order_id            TEXT NOT NULL,
+    amount_minor        INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ledger_refund_records_order
+    ON ledger_refund_records(order_id);
+
+CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_update
+BEFORE UPDATE ON ledger_transactions
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_transactions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_delete
+BEFORE DELETE ON ledger_transactions
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_transactions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_entries_no_update
+BEFORE UPDATE ON ledger_entries
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_entries is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_entries_no_delete
+BEFORE DELETE ON ledger_entries
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_entries is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_refund_records_no_update
+BEFORE UPDATE ON ledger_refund_records
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_refund_records is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_refund_records_no_delete
+BEFORE DELETE ON ledger_refund_records
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_refund_records is append-only');
+END;
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -1811,6 +2102,18 @@ class Database:
                     " ON compute_approvals(status, expires_at_ms)"
                 )
                 conn.execute("PRAGMA user_version=8")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 9:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Every v9 object is a new table, index or trigger that
+                # `executescript(_DDL)` has already created (all CREATE IF NOT
+                # EXISTS), so this step records the bookmark and nothing else.
+                conn.execute("PRAGMA user_version=9")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

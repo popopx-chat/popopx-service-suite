@@ -30,6 +30,7 @@ export const NAV: NavGroup[] = [
     grp: "开放生态",
     items: [
       { k: "catalog", n: "服务目录与计量" },
+      { k: "store", n: "线上店铺与账本" },
       { k: "connectors", n: "商业连接器" },
       { k: "pap", n: "PAP 调度" },
     ],

@@ -119,7 +119,7 @@ from app.agent_bridge import (
     extract_contact_request,
     parse_inbound_text,
 )
-from app.billing_service import BillingError, BillingService
+from app.billing_service import BillingError, BillingService, LedgerError, PlatformLedger
 # Module-level, unlike http_security/security_checks: these names appear in the
 # exception-handler annotations of create_app, and FastAPI resolves annotations
 # against the module globals (see `unresolvable_route_annotations`). This module
@@ -189,6 +189,11 @@ from connectors import AdapterError as ConnectorAdapterError
 from connectors import commerce_adapter as commerce_connector
 from connectors import docs_adapter as docs_connector
 from connectors import payment_adapter as payment_connector
+from commerce import directory as store_directory
+from commerce import mcp as store_mcp
+from commerce import storefront as storefront_engine
+from commerce import trading as store_trading
+from commerce.errors import StoreError
 from security import agent_identity, scoped_acl
 from presets.booking_concierge import adapter as booking_adapter_module
 from marketplace import errors as marketplace_errors
@@ -3309,6 +3314,20 @@ class Gateway:
         # adapter importing the commerce one. A failure there is reported, not
         # raised: the money is already settled and the order can be retried.
         self.payment.attach_order_reconciler(self.commerce.reconcile_payment)
+        # The self-hosted store node (schema v9): one merchant identity, one
+        # catalogue, one double-entry ledger. `self.commerce` above is the older
+        # connector adapter and keeps that name, so the store objects are
+        # `storefront` / `trading` / `directory`. The private key and shipping
+        # addresses live vault-sealed; the ledger is internal minor-unit
+        # bookkeeping, not a settlement rail.
+        self.platform_ledger = PlatformLedger(self.db)
+        self.storefront = storefront_engine.Storefront(
+            self.db, config, vault=vault_for(config.vault_key, config.vault_keys_old)
+        )
+        self.trading = store_trading.TradingEngine(
+            self.db, config, self.storefront, ledger=self.platform_ledger
+        )
+        self.directory = store_directory.DirectoryService(self.db)
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
@@ -4060,6 +4079,17 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         return JSONResponse(
             {"ok": False, "error": exc.code, "detail": exc.message}, status_code=exc.http_status or 402
         )
+
+    @app.exception_handler(StoreError)
+    async def _store_error(_request: Request, exc: StoreError) -> JSONResponse:
+        # The refusal type is shared by REST and MCP; the HTTP mapping lives here
+        # so `commerce/` stays importable without FastAPI.
+        return JSONResponse(exc.to_body(), status_code=exc.status)
+
+    @app.exception_handler(LedgerError)
+    async def _ledger_error(_request: Request, exc: LedgerError) -> JSONResponse:
+        status = 404 if exc.code == "unknown_wallet" else 400
+        return JSONResponse({"ok": False, "error": exc.code, "detail": exc.detail}, status_code=status)
 
     @app.exception_handler(ConnectorAdapterError)
     async def _connector_adapter_error(_request: Request, exc: ConnectorAdapterError) -> JSONResponse:
@@ -5946,6 +5976,246 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         admin_required(request)
         return gw.docs.pull(receiver_id)
 
+    # ── the self-hosted store node (v9) ─────────────────────────────────────
+    #
+    # Public by design: the catalogue, the signed quote/order flow, the
+    # one-shot delivery pull, the payment provider's HMAC callback, the MCP
+    # endpoint and the federation directory. Everything that administers the
+    # store (profile, products, stock, settlement, refunds, payment config)
+    # carries `admin_required(request)`. There is no consumer registration on
+    # this surface: the only caller identity is the caller-chosen
+    # `pairwise_uid`.
+
+    @app.get("/api/v1/store/catalog")
+    async def store_catalog() -> Dict[str, Any]:
+        return {"ok": True, **gw.storefront.catalog()}
+
+    @app.get("/api/v1/store/identity")
+    async def store_identity() -> Dict[str, Any]:
+        return {"ok": True, "identity": gw.storefront.identity()}
+
+    @app.get("/api/v1/store/manifest")
+    async def store_manifest() -> Dict[str, Any]:
+        return {"ok": True, **gw.storefront.manifest()}
+
+    @app.post("/api/v1/store/quote")
+    async def store_quote(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.create_quote(body)}
+
+    @app.post("/api/v1/store/orders")
+    async def store_order_create(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.submit_order(body)}
+
+    @app.get("/api/v1/store/orders/{order_id}")
+    async def store_order_get(order_id: str, request: Request) -> Dict[str, Any]:
+        pairwise = str(request.query_params.get("pairwise_uid") or "")
+        return {"ok": True, "order": gw.trading.order_public(order_id, pairwise)}
+
+    @app.get("/api/v1/store/orders/{order_id}/delivery")
+    async def store_order_delivery(order_id: str, request: Request) -> Dict[str, Any]:
+        pairwise = str(request.query_params.get("pairwise_uid") or "")
+        return {"ok": True, **gw.trading.pull_delivery(order_id, pairwise)}
+
+    @app.post("/api/v1/store/orders/{order_id}/address")
+    async def store_order_address(order_id: str, request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        address = body.get("address") if isinstance(body.get("address"), dict) else {}
+        return gw.trading.submit_address(
+            order_id, str(body.get("pairwise_uid") or ""), address
+        )
+
+    @app.post("/api/v1/store/payment/callback")
+    async def store_payment_callback(request: Request) -> Dict[str, Any]:
+        """A provider's settlement event: HMAC over the exact bytes, no admin token."""
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        return {"ok": True, **gw.trading.handle_payment_callback(
+            raw, request.headers.get("X-Popopx-Signature", ""))}
+
+    @app.post("/api/v1/store/mcp")
+    async def store_mcp_endpoint(request: Request) -> Dict[str, Any]:
+        """JSON-RPC 2.0: initialize / tools/list / tools/call over the store engine."""
+        body = await json_body(request)
+        return store_mcp.handle(
+            body, storefront=gw.storefront, trading=gw.trading, db=gw.db
+        )
+
+    @app.get("/api/v1/directory/stores")
+    async def directory_stores(request: Request) -> Dict[str, Any]:
+        limit = clamp_limit(request.query_params.get("limit"), 100, 500)
+        return {"ok": True, "stores": gw.directory.list_stores(limit)}
+
+    @app.get("/api/v1/directory/stores/{store_id}")
+    async def directory_store_get(store_id: str) -> Dict[str, Any]:
+        return {"ok": True, "store": gw.directory.get_store(store_id)}
+
+    @app.post("/api/v1/directory/stores")
+    async def directory_store_ingest(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        profile = gw.storefront.profile() or {}
+        return {"ok": True, **gw.directory.ingest(
+            body, own_store_id=str(profile.get("store_id") or ""))}
+
+    @app.get("/api/v1/store/admin/profile")
+    async def store_admin_profile(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "profile": gw.storefront.profile()}
+
+    @app.put("/api/v1/store/admin/profile")
+    async def store_admin_profile_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "profile": gw.storefront.set_profile(body)}
+
+    @app.get("/api/v1/store/admin/products")
+    async def store_admin_products(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "products": gw.storefront.products()}
+
+    @app.post("/api/v1/store/admin/products")
+    async def store_admin_product_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "product": gw.storefront.upsert_product(body)}
+
+    @app.get("/api/v1/store/admin/products/{product_id}")
+    async def store_admin_product_get(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        product = gw.storefront.product(product_id)
+        if product is None:
+            raise not_found("product_not_found", "no product %r" % product_id)
+        return {"ok": True, "product": product}
+
+    @app.put("/api/v1/store/admin/products/{product_id}")
+    async def store_admin_product_update(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "product": gw.storefront.upsert_product(body, product_id)}
+
+    @app.post("/api/v1/store/admin/products/{product_id}/stock")
+    async def store_admin_product_stock(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "product": gw.storefront.set_stock(product_id, body)}
+
+    @app.get("/api/v1/store/admin/orders")
+    async def store_admin_orders(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = dict(request.query_params)
+        limit = clamp_limit(query.get("limit"), 100, 1000)
+        return {"ok": True, "orders": gw.trading.orders(limit, str(query.get("status") or ""))}
+
+    @app.get("/api/v1/store/admin/orders/{order_id}")
+    async def store_admin_order_get(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "order": gw.trading.order(order_id)}
+
+    @app.get("/api/v1/store/admin/orders/{order_id}/events")
+    async def store_admin_order_events(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "events": gw.trading.events(order_id)}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/pay")
+    async def store_admin_order_pay(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        payment_ref = str(body.get("payment_ref") or "").strip()
+        if not payment_ref:
+            raise bad_request("payment_ref_required", "pass the provider's payment reference")
+        return {"ok": True, **gw.trading.record_payment(
+            order_id, payment_ref=payment_ref, provider=str(body.get("provider") or "admin"))}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/fulfill")
+    async def store_admin_order_fulfill(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        delivery = body.get("delivery") if isinstance(body.get("delivery"), dict) else body
+        return {"ok": True, **gw.trading.fulfill(order_id, delivery)}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/refund")
+    async def store_admin_order_refund(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.refund(order_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/cancel")
+    async def store_admin_order_cancel(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.trading.cancel(order_id)}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/address/reveal")
+    async def store_admin_order_address_reveal(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.trading.reveal_address(order_id)}
+
+    @app.get("/api/v1/store/admin/payment-config")
+    async def store_admin_payment_config(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "payment": gw.storefront.payment_config()}
+
+    @app.put("/api/v1/store/admin/payment-config")
+    async def store_admin_payment_config_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "payment": gw.storefront.set_payment_config(body)}
+
+    @app.get("/api/v1/store/admin/summary")
+    async def store_admin_summary(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "summary": gw.storefront.summary()}
+
+    # The ledger is internal minor-unit bookkeeping (see docs/BILLING_AND_LEDGER.md);
+    # the grant route issues quota credits, never money, and is root-only.
+    @app.get("/api/v1/ledger/summary")
+    async def ledger_summary(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.platform_ledger.summary()}
+
+    @app.get("/api/v1/ledger/transactions")
+    async def ledger_transactions(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = dict(request.query_params)
+        limit = clamp_limit(query.get("limit"), 100, 1000)
+        offset = max(0, int_or_none(query.get("offset")) or 0)
+        return {"ok": True, "transactions": gw.platform_ledger.transactions(limit, offset)}
+
+    @app.get("/api/v1/ledger/transactions/{txn_id}/entries")
+    async def ledger_transaction_entries(txn_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "entries": gw.platform_ledger.entries(txn_id)}
+
+    @app.get("/api/v1/ledger/wallets")
+    async def ledger_wallets(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        limit = clamp_limit(request.query_params.get("limit"), 100, 500)
+        return {"ok": True, "wallets": gw.platform_ledger.wallets(limit)}
+
+    @app.post("/api/v1/ledger/wallets")
+    async def ledger_wallet_create(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        wallet = gw.platform_ledger.ensure_wallet(
+            str(body.get("wallet_id") or ""),
+            owner=str(body.get("owner") or ""),
+            currency=str(body.get("currency") or ""),
+        )
+        return {"ok": True, "wallet": wallet}
+
+    @app.post("/api/v1/ledger/grants")
+    async def ledger_grant(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        wallet_id = str(body.get("wallet_id") or "")
+        amount = int_or_none(body.get("amount_minor"))
+        key = str(body.get("idempotency_key") or "")
+        if not wallet_id or amount is None or not key:
+            raise bad_request("grant_fields_required",
+                              "wallet_id, amount_minor and idempotency_key are required")
+        return {"ok": True, **gw.platform_ledger.grant(
+            wallet_id, int(amount), idempotency_key=key,
+            detail={"source": str(body.get("detail") or "console_grant")})}
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -5964,10 +6234,16 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 #: `/api/v1/workflows/trigger` authenticates with a scoped workflow token that
 #: an operator mints and can revoke, the two `GET /api/catalog/services…`
 #: routes are the read-only directory the open-catalog brief publishes on
-#: purpose (registration stays admin + loopback), and the two connector webhooks
+#: purpose (registration stays admin + loopback), the two connector webhooks
 #: authenticate with an HMAC over the exact request body — the payment provider
-#: and Shopify/WooCommerce hold only the webhook secret, never an admin token.
-#: Anything added here is a decision to publish, so it is written out.
+#: and Shopify/WooCommerce hold only the webhook secret, never an admin token —
+#: and the store surface is public by design: quotes and orders authenticate
+#: with a merchant-signed quote plus a one-shot approval token bound to the
+#: anonymous `pairwise_uid`, deliveries are pulled by that same uid, the
+#: payment callback carries the provider HMAC, the MCP endpoint carries only
+#: the tools above, and the directory ingests self-signed manifests and lists
+#: public summaries. Anything added here is a decision to publish, so it is
+#: written out.
 PUBLIC_ROUTE_KEYS = frozenset(
     {
         ("GET", "/healthz"),
@@ -5979,6 +6255,19 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("GET", "/api/catalog/services/{service_id}"),
         ("POST", "/api/v1/connectors/payment/webhook"),
         ("POST", "/api/v1/connectors/commerce/webhook"),
+        ("GET", "/api/v1/store/catalog"),
+        ("GET", "/api/v1/store/identity"),
+        ("GET", "/api/v1/store/manifest"),
+        ("POST", "/api/v1/store/quote"),
+        ("POST", "/api/v1/store/orders"),
+        ("GET", "/api/v1/store/orders/{order_id}"),
+        ("GET", "/api/v1/store/orders/{order_id}/delivery"),
+        ("POST", "/api/v1/store/orders/{order_id}/address"),
+        ("POST", "/api/v1/store/payment/callback"),
+        ("POST", "/api/v1/store/mcp"),
+        ("GET", "/api/v1/directory/stores"),
+        ("GET", "/api/v1/directory/stores/{store_id}"),
+        ("POST", "/api/v1/directory/stores"),
     }
 )
 
@@ -8763,6 +9052,11 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "connectors.payment_adapter",
     "connectors.commerce_adapter",
     "connectors.docs_adapter",
+    "commerce.ed25519",
+    "commerce.storefront",
+    "commerce.trading",
+    "commerce.directory",
+    "commerce.mcp",
 )
 
 
