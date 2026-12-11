@@ -65,8 +65,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3832`）。这种机器能做的是跑 51 组自检里的 48 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3621 条 / 48 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3832`）。这种机器能做的是跑 53 组自检里的 50 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3669 条 / 50 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -819,23 +819,46 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   *自签名*清单；条目钉住公钥（同一 `store_id` 换钥是 `409 key_pinned`），节点不能收录自己
   （`409 self_ingest_refused`），同钥刷新就地更新。`GET /api/v1/directory/stores` /
   `…/{store_id}` 只提供这些签名摘要。
-- **存储**：`PRAGMA user_version` 从 8 升到 9。十七张增量表：十一张 `store_*`（身份、资料、
+- **预约（Phase 2.5）**：`booking` 商品拥有自己的每周排期
+  （`GET/PUT …/admin/products/{product_id}/schedule`：星期窗口、时长、缓冲、容量、取消
+  截止）。`GET /api/v1/store/catalog/{product_id}/slots` 推导时段与剩余容量；预约报价携带
+  `start_at_ms`，席位由同一条 `BEGIN IMMEDIATE` 事务里的容量检查加 hold 插入
+  （`store_booking_holds`，TTL `POPOPX_STORE_BOOKING_HOLD_SECONDS`，默认 600 秒）占据，
+  两个买家不可能同时抢到最后一个席位；过期 hold 在下一次读时段时惰性回收。改期是全有或
+  全无，并重发签到凭证；策略内取消（截止后是 `cancel_window_closed`）释放席位并退款
+  （账本 `refund`；礼品卡支付的恢复卡内余额）。签到保持零 PII：买家经
+  `GET /api/v1/store/notifications` 领取一次性凭证，商户在 `POST …/admin/checkin` 核销——
+  全程没有电话、邮箱或地址。
+- **不记名礼品卡（Phase 2.5）**：`gift_card` 商品履约即单商户预付消费凭证。商户对卡记录
+  签名（`popopx.store.giftcard.v1`），数据库只存 `pxgc1.` 领取密钥的 SHA-256（明文只在
+  一次性封印交付里离开节点一次）；领取把卡绑定到接收者的 `pairwise_uid` 并作废该密钥。
+  `POST …/orders/{order_id}/pay-gift-card` 以「余额 ≥ 应付」的严格检查扣款；卡内余额与
+  账本钱包 `giftcard:<card_id>` 同步（`gift_card_issue` / `gift_card_redeem` /
+  `gift_card_refund`），取消即恢复余额，且卡片只在发卡商户有效——不是货币、不可提现、
+  不可跨商户流通。
+- **存储**：`PRAGMA user_version` 从 8 升到 10。v9 加了十七张表：十一张 `store_*`（身份、资料、
   商品、库存、库存流水、报价、订单、订单事件、退款、支付配置、MCP 审计）、
-  `directory_stores`，以及五张 `ledger_*`（钱包、交易、分录、价格快照、退款记录）。既有
-  行零改动。
-- **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 37 条路由——资料与商品、买家演练
-  （报价 → 签名下单 → 支付 → 履约 → 一次性交付）、支付配置、联邦目录与账本视图。每个调用
-  都登记在控制台 API 表中，和其他路由一样被漂移闸覆盖。
+  `directory_stores`，以及五张 `ledger_*`（钱包、交易、分录、价格快照、退款记录）。v10
+  再加六张预约/礼品卡表（排期、hold、卡、卡流水、通知、签到令牌），并重建四张 CHECK 词表
+  扩宽的表（商品 kind、报价/订单 fulfillment、账本 kind）——按 SQLite 官方重建流程执行，
+  COMMIT 前过 `foreign_key_check`，账本哈希链原样保留。既有行零改动。
+- **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 48 条路由——资料与商品、买家演练
+  （报价 → 签名下单 → 支付 → 履约 → 一次性交付）、预约排期/余量/签到与礼品卡分区、支付
+  配置、联邦目录与账本视图。每个调用都登记在控制台 API 表中，和其他路由一样被漂移闸覆盖。
 - **测试**：`gateway/tests/test_federated_store.py`（13 个用例）在同一进程里用**两个独立
   Gateway、两个独立 SQLite 文件**（节点 A 激活码模式，节点 B 开账本）跑真实 HTTP 的
   E2E A/B/C：双向清单签名/验签、篡改/自收录/换钥三种拒绝、物理数据库隔离；匿名买家比较
   两个节点的签名报价、跨节点签名拒绝、原子预留、账本 reserve→capture 与一次性交付；篡改
-  金额、过期报价持久化、退款（库存恢复、账本冲正、二次退款幂等）与取消。commerce 自检组
-  （ed25519 15/12、storefront 24、trading 35、directory 6、mcp 12）两档解释器都跑。
+  金额、过期报价持久化、退款（库存恢复、账本冲正、二次退款幂等）与取消。
+  `gateway/tests/test_booking_gift_cards.py`（7 个用例）补上 Phase 2.5 E2E：容量 1 的双
+  买家一胜一负与 hold 惰性回收、原子改期加策略取消（席位恢复、账本 `refund`）、领取 →
+  部分核销 → 恢复且卡与账本同步、篡改卡与跨商户卡被拒、一次性匿名签到凭证、管理面鉴权
+  边界。commerce 自检组（ed25519 15/12、storefront 24、trading 35、booking 27、
+  giftcards 18、directory 6、mcp 12）两档解释器都跑。
 
 ## 接口一览
 
-220 条路由。本文件声明的 150 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+231 条路由。本文件声明的 161 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -854,11 +877,13 @@ root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名�
 注册、能力视图、派发、任务查询与结果回调。本批再加八条：裸心跳
 `POST /api/v1/pap/heartbeat`，拉取对 `POST /api/v1/pap/lease` 与 `POST
 /api/v1/pap/tasks/{task_id}/ack`，四条 root-only 的 agent 凭据路由（列出、铸造、吊销、
-审计），以及签名批准铸造 `POST /api/v1/compute/approvals`。自托管店铺批次再加三十七条：
-公开十三条（目录、身份、签名清单、报价、下单/查单、一次性交付、地址提交、厂商回调、MCP
-端点，以及联邦目录三条），管理十八条（资料、商品 ×5、订单 ×4 加事件/支付/履约/退款/取消、
-地址揭示、支付配置 ×2、汇总），以及六条 `/api/v1/ledger/*`。公开路由共 22 条：两条目录
-`GET`，十三条店铺/联邦入口（匿名 pairwise 交易、一次性交付、厂商 HMAC 与自签名清单），
+审计），以及签名批准铸造 `POST /api/v1/compute/approvals`。自托管店铺批次再加四十八条：
+公开二十条（目录、身份、签名清单、报价、下单/查单、一次性交付、地址提交、厂商回调、MCP
+端点、联邦目录三条，以及 Phase 2.5 的七条：时段余量、礼品卡领取/查询、改期、买家取消、
+礼品卡支付与通知），管理二十二条（资料、商品 ×5、排期 ×2、订单 ×4 加事件/支付/履约/
+退款/取消、地址揭示、核销签到、礼品卡列表、支付配置 ×2、汇总），以及六条
+`/api/v1/ledger/*`。公开路由共 29 条：两条目录
+`GET`，二十条店铺/联邦入口（匿名 pairwise 交易、一次性交付、厂商 HMAC 与自签名清单），
 本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
 其余五条是页面、健康检查、设备签名与工作流令牌入口。
 
@@ -901,13 +926,17 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（75 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（77 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
-仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。本批新增两个键：
+仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
 `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS`（默认 `0`；置 `1` 也只放行私有/回环，元数据 link-local
 仍然拒绝）与 `POPOPX_COMPUTE_APPROVAL_KEY`（留空则从管理令牌派生批准 HMAC 钥，铸出的批准
-跨重启和多 worker 依然可验；只有想和管理令牌解耦时才显式设置）。
+跨重启和多 worker 依然可验；只有想和管理令牌解耦时才显式设置）。店铺批次再加五个：
+`POPOPX_COMMERCIAL_BILLING`（默认 `0`，即激活码兼容模式）、`POPOPX_STORE_QUOTE_TTL_SECONDS`、
+`POPOPX_STORE_APPROVAL_KEY`（留空从管理令牌派生），以及 Phase 2.5 的
+`POPOPX_STORE_BOOKING_HOLD_SECONDS`（默认 600，范围 30–86400）与
+`POPOPX_STORE_GIFT_CARD_TTL_DAYS`（默认 365，范围 1–3650）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
 `/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
@@ -927,7 +956,7 @@ macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `Environ
 
 ## 自检
 
-每个模块都自带 `self_test()`，共 51 组，用下面这条命令一次性跑完：
+每个模块都自带 `self_test()`，共 53 组，用下面这条命令一次性跑完：
 
 ```bash
 # 两个代码块都从仓库根目录起跑
@@ -939,11 +968,11 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-12-12 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **3621 条 / 48 组**：
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **3669 条 / 50 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3903 条 / 51 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3951 条 / 53 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -956,14 +985,19 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 （公布向量、验签/篡改/异钥与 e2e 派发/回调/重放检查在无 wheel 时折成一条具名的
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
-所以 3621 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 3903。协议层在两种解释器下
+所以 3669 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 3951。Phase 2.5 批次给两档
+再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
+签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
+协议层在两种解释器下
 都是同样的 317 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-12 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **3903 条 / 51 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **3621 条 / 48 组**。CI 每次推送都会
-同时重测 3.9 与 3.11。自托管店铺那五组是 `commerce.ed25519`（15/12）、`commerce.storefront`
-（24）、`commerce.trading`（35）、`commerce.directory`（6）与 `commerce.mcp`（12）；清单签名与
-验签、原子库存预留、报价→批准→订单状态机、一次性交付/地址封印与 JSON-RPC 工具面
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **3951 条 / 53 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **3669 条 / 50 组**。CI 每次推送都会
+同时重测 3.9 与 3.11。自托管店铺那七组是 `commerce.ed25519`（15/12）、`commerce.storefront`
+（24）、`commerce.trading`（35）、`commerce.booking`（27）、`commerce.giftcards`（18）、
+`commerce.directory`（6）与 `commerce.mcp`（12）；清单签名与
+验签、原子库存预留、报价→批准→订单状态机、单事务内的时段容量、礼品卡领取/核销/恢复
+生命周期、一次性交付/地址封印与 JSON-RPC 工具面
 在两档解释器上都是可执行断言。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
 （57）、`carddav_connector`（43）、`caldav_connector`（48）与 `slack_discord_plugin`（27）；它们把
 HMAC/SSRF、令牌过期与撤销、vCard 敏感字段剥离、CalDAV 标题零泄漏、逐工作区签名与失败退款
@@ -1072,8 +1106,8 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 51 组全绿、无 SKIPPED（本机实测 3903 条）
-../.venv/bin/python -m pytest                                # 284 passed，分布在 21 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 51、联邦店铺 E2E 13
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 53 组全绿、无 SKIPPED（本机实测 3951 条）
+../.venv/bin/python -m pytest                                # 293 passed，分布在 22 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 53、联邦店铺 E2E 13、预约+礼品卡 7
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1082,9 +1116,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 51 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `3903 checks passed across 51 groups` 且没有任何 `group(s) skipped`，pytest 要求 `284 passed`。
+  `3951 checks passed across 53 groups` 且没有任何 `group(s) skipped`，pytest 要求 `293 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `3621 checks passed across 48 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `3669 checks passed across 50 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

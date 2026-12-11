@@ -68,7 +68,7 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
 #: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
 #: display name and status columns; existing rows read as push/active.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1311,7 +1311,7 @@ CREATE TABLE IF NOT EXISTS store_products (
     price_minor         INTEGER NOT NULL CHECK (price_minor >= 0),
     currency            TEXT NOT NULL,
     kind                TEXT NOT NULL DEFAULT 'digital'
-                        CHECK (kind IN ('digital','physical')),
+                        CHECK (kind IN ('digital','physical','booking','gift_card')),
     status              TEXT NOT NULL DEFAULT 'active'
                         CHECK (status IN ('active','archived')),
     metadata_json       TEXT NOT NULL DEFAULT '{}',
@@ -1357,7 +1357,8 @@ CREATE TABLE IF NOT EXISTS store_quotes (
     total_minor         INTEGER NOT NULL CHECK (total_minor >= 0),
     currency            TEXT NOT NULL,
     payment_method      TEXT NOT NULL,
-    fulfillment         TEXT NOT NULL CHECK (fulfillment IN ('digital','physical')),
+    fulfillment         TEXT NOT NULL
+                        CHECK (fulfillment IN ('digital','physical','booking','gift_card')),
     status              TEXT NOT NULL DEFAULT 'open'
                         CHECK (status IN ('open','consumed','expired')),
     payload_b64         TEXT NOT NULL,
@@ -1380,7 +1381,8 @@ CREATE TABLE IF NOT EXISTS store_orders (
     total_minor         INTEGER NOT NULL CHECK (total_minor >= 0),
     currency            TEXT NOT NULL,
     payment_method      TEXT NOT NULL,
-    fulfillment         TEXT NOT NULL CHECK (fulfillment IN ('digital','physical')),
+    fulfillment         TEXT NOT NULL
+                        CHECK (fulfillment IN ('digital','physical','booking','gift_card')),
     status              TEXT NOT NULL DEFAULT 'pending_approval'
                         CHECK (status IN ('pending_approval','authorized','paid',
                                           'executing','fulfilled','refunded','cancelled')),
@@ -1466,6 +1468,120 @@ CREATE TABLE IF NOT EXISTS store_mcp_audit (
     created_at_ms       INTEGER NOT NULL
 );
 
+-- ── v10: booking slots, bearer gift cards, notifications, check-in ───────
+-- A booking product owns one schedule; its slots are derived from the weekly
+-- windows. A hold is the atomic capacity reservation: `held` while its quote
+-- is open, `confirmed` once an order owns it, `expired` when the hold clock
+-- passes (lazily recycled by the engine), `released` when the slot is given
+-- up. Capacity is always checked under `BEGIN IMMEDIATE`, so two buyers can
+-- never both win the last seat.
+CREATE TABLE IF NOT EXISTS store_booking_schedules (
+    product_id          TEXT PRIMARY KEY REFERENCES store_products(product_id) ON DELETE CASCADE,
+    timezone            TEXT NOT NULL DEFAULT 'UTC',
+    weekly_json         TEXT NOT NULL DEFAULT '[]',
+    duration_minutes    INTEGER NOT NULL CHECK (duration_minutes > 0),
+    buffer_minutes      INTEGER NOT NULL DEFAULT 0 CHECK (buffer_minutes >= 0),
+    capacity            INTEGER NOT NULL DEFAULT 1 CHECK (capacity > 0),
+    cancel_cutoff_minutes INTEGER NOT NULL DEFAULT 0 CHECK (cancel_cutoff_minutes >= 0),
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_booking_holds (
+    hold_id             TEXT PRIMARY KEY,
+    quote_id            TEXT NOT NULL DEFAULT '',
+    order_id            TEXT NOT NULL DEFAULT '',
+    product_id          TEXT NOT NULL,
+    slot_id             TEXT NOT NULL,
+    start_at_ms         INTEGER NOT NULL,
+    end_at_ms           INTEGER NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    status              TEXT NOT NULL DEFAULT 'held'
+                        CHECK (status IN ('held','confirmed','released','expired')),
+    expires_at_ms       INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS store_booking_holds_quote
+    ON store_booking_holds(quote_id) WHERE quote_id != '';
+CREATE INDEX IF NOT EXISTS store_booking_holds_slot
+    ON store_booking_holds(product_id, start_at_ms, status);
+CREATE INDEX IF NOT EXISTS store_booking_holds_order
+    ON store_booking_holds(order_id);
+CREATE INDEX IF NOT EXISTS store_booking_holds_expiry
+    ON store_booking_holds(status, expires_at_ms);
+
+-- A bearer gift card is single-merchant store credit: the card row is the
+-- spendable promise, its balance is mirrored in the ledger wallet
+-- `giftcard:<card_id>`, and every movement is recorded in both. Only the
+-- SHA-256 of the claim secret is stored; the plaintext leaves the box once,
+-- inside the order's sealed one-shot delivery. `signature_b64` is the
+-- merchant's Ed25519 signature over the card record, so a holder can prove
+-- the card is authentic without calling the node.
+CREATE TABLE IF NOT EXISTS store_gift_cards (
+    card_id             TEXT PRIMARY KEY,
+    store_id            TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    denomination_minor  INTEGER NOT NULL CHECK (denomination_minor > 0),
+    initial_minor       INTEGER NOT NULL CHECK (initial_minor > 0),
+    balance_minor       INTEGER NOT NULL CHECK (balance_minor >= 0),
+    currency            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'issued'
+                        CHECK (status IN ('issued','claimed','partially_redeemed',
+                                          'depleted','expired','revoked')),
+    claim_hash          TEXT NOT NULL DEFAULT '',
+    holder_uid          TEXT NOT NULL DEFAULT '',
+    signature_b64       TEXT NOT NULL DEFAULT '',
+    issued_at_ms        INTEGER NOT NULL,
+    claimed_at_ms       INTEGER,
+    expires_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_gift_cards_holder
+    ON store_gift_cards(holder_uid, issued_at_ms DESC);
+CREATE INDEX IF NOT EXISTS store_gift_cards_order ON store_gift_cards(order_id);
+
+CREATE TABLE IF NOT EXISTS store_gift_card_movements (
+    movement_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id             TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    kind                TEXT NOT NULL CHECK (kind IN ('issue','redeem','refund')),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    balance_after_minor INTEGER NOT NULL CHECK (balance_after_minor >= 0),
+    ledger_txn_id       TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_gift_card_movements_card
+    ON store_gift_card_movements(card_id, movement_id);
+
+-- The anonymous notification outbox: one row per event, pulled by the
+-- caller's own pairwise_uid, delivered exactly once (the payload is wiped on
+-- read). No phone number, address or email exists anywhere in this table.
+CREATE TABLE IF NOT EXISTS store_notifications (
+    notification_id     TEXT PRIMARY KEY,
+    pairwise_uid        TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    payload_json        TEXT NOT NULL DEFAULT '{}',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','delivered')),
+    created_at_ms       INTEGER NOT NULL,
+    delivered_at_ms     INTEGER
+);
+CREATE INDEX IF NOT EXISTS store_notifications_uid
+    ON store_notifications(pairwise_uid, status, created_at_ms);
+
+-- One-time check-in credentials: only the hash is stored, and consuming one
+-- is the merchant's side of "the appointment actually happened".
+CREATE TABLE IF NOT EXISTS store_checkin_tokens (
+    token_hash          TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    consumed_at_ms      INTEGER,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_checkin_tokens_order
+    ON store_checkin_tokens(order_id);
+
 -- ── v9: the double-entry platform ledger (POPX-CP, integer minor units) ───
 -- `ledger_wallets` is the only balance; every change is a transaction whose
 -- two entries balance, and the transaction row is chained to the previous
@@ -1485,7 +1601,8 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
     txn_id              TEXT PRIMARY KEY,
     wallet_id           TEXT NOT NULL,
     kind                TEXT NOT NULL
-                        CHECK (kind IN ('grant','reserve','capture','release','refund')),
+                        CHECK (kind IN ('grant','reserve','capture','release','refund',
+                                        'gift_card_issue','gift_card_redeem','gift_card_refund')),
     idempotency_key     TEXT NOT NULL UNIQUE,
     amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
     currency            TEXT NOT NULL,
@@ -2118,6 +2235,206 @@ class Database:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+        if from_version < 10:
+            # Four CHECK vocabularies widened (product kinds, quote and order
+            # fulfilment, ledger kinds), and SQLite cannot alter a CHECK in
+            # place. Each affected table is rebuilt with the new shape under a
+            # `_v10` name, copied row-for-row, dropped and renamed back, using
+            # SQLite's documented table-rebuild procedure: enforcement is off
+            # *outside* the transaction (the pragma is a no-op mid-txn), so the
+            # DROP of `store_products` cannot fire its ON DELETE CASCADE into
+            # `store_inventory` and the same holds for the other referencing
+            # tables. `foreign_key_check` re-verifies the copied rows before
+            # COMMIT, and enforcement returns in the `finally` either way.
+            # Ledger hashes are computed over column values only, so the chain
+            # survives a rebuild untouched.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    def _needs_rebuild(name: str, marker: str) -> bool:
+                        row = conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                            (name,),
+                        ).fetchone()
+                        return row is not None and marker not in str(row[0] or "")
+
+                    if _needs_rebuild("store_products", "'booking'"):
+                        conn.execute(
+                            "CREATE TABLE store_products_v10 ("
+                            " product_id TEXT PRIMARY KEY,"
+                            " sku TEXT NOT NULL UNIQUE,"
+                            " name TEXT NOT NULL,"
+                            " description TEXT NOT NULL DEFAULT '',"
+                            " price_minor INTEGER NOT NULL CHECK (price_minor >= 0),"
+                            " currency TEXT NOT NULL,"
+                            " kind TEXT NOT NULL DEFAULT 'digital'"
+                            "  CHECK (kind IN ('digital','physical','booking','gift_card')),"
+                            " status TEXT NOT NULL DEFAULT 'active'"
+                            "  CHECK (status IN ('active','archived')),"
+                            " metadata_json TEXT NOT NULL DEFAULT '{}',"
+                            " created_at_ms INTEGER NOT NULL,"
+                            " updated_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO store_products_v10 SELECT product_id, sku, name,"
+                            " description, price_minor, currency, kind, status, metadata_json,"
+                            " created_at_ms, updated_at_ms FROM store_products"
+                        )
+                        conn.execute("DROP TABLE store_products")
+                        conn.execute(
+                            "ALTER TABLE store_products_v10 RENAME TO store_products"
+                        )
+
+                    if _needs_rebuild("store_quotes", "'booking'"):
+                        conn.execute(
+                            "CREATE TABLE store_quotes_v10 ("
+                            " quote_id TEXT PRIMARY KEY,"
+                            " store_id TEXT NOT NULL,"
+                            " pairwise_uid TEXT NOT NULL,"
+                            " sku TEXT NOT NULL,"
+                            " product_id TEXT NOT NULL,"
+                            " quantity INTEGER NOT NULL CHECK (quantity > 0),"
+                            " unit_price_minor INTEGER NOT NULL CHECK (unit_price_minor >= 0),"
+                            " total_minor INTEGER NOT NULL CHECK (total_minor >= 0),"
+                            " currency TEXT NOT NULL,"
+                            " payment_method TEXT NOT NULL,"
+                            " fulfillment TEXT NOT NULL"
+                            "  CHECK (fulfillment IN ('digital','physical','booking','gift_card')),"
+                            " status TEXT NOT NULL DEFAULT 'open'"
+                            "  CHECK (status IN ('open','consumed','expired')),"
+                            " payload_b64 TEXT NOT NULL,"
+                            " signature_b64 TEXT NOT NULL,"
+                            " approval_hash TEXT NOT NULL,"
+                            " issued_at_ms INTEGER NOT NULL,"
+                            " expires_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO store_quotes_v10 SELECT quote_id, store_id,"
+                            " pairwise_uid, sku, product_id, quantity, unit_price_minor,"
+                            " total_minor, currency, payment_method, fulfillment, status,"
+                            " payload_b64, signature_b64, approval_hash, issued_at_ms,"
+                            " expires_at_ms FROM store_quotes"
+                        )
+                        conn.execute("DROP TABLE store_quotes")
+                        conn.execute("ALTER TABLE store_quotes_v10 RENAME TO store_quotes")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS store_quotes_expiry"
+                            " ON store_quotes(status, expires_at_ms)"
+                        )
+
+                    if _needs_rebuild("store_orders", "'booking'"):
+                        conn.execute(
+                            "CREATE TABLE store_orders_v10 ("
+                            " order_id TEXT PRIMARY KEY,"
+                            " quote_id TEXT NOT NULL UNIQUE REFERENCES store_quotes(quote_id),"
+                            " store_id TEXT NOT NULL,"
+                            " pairwise_uid TEXT NOT NULL,"
+                            " sku TEXT NOT NULL,"
+                            " product_id TEXT NOT NULL,"
+                            " quantity INTEGER NOT NULL CHECK (quantity > 0),"
+                            " unit_price_minor INTEGER NOT NULL CHECK (unit_price_minor >= 0),"
+                            " total_minor INTEGER NOT NULL CHECK (total_minor >= 0),"
+                            " currency TEXT NOT NULL,"
+                            " payment_method TEXT NOT NULL,"
+                            " fulfillment TEXT NOT NULL"
+                            "  CHECK (fulfillment IN ('digital','physical','booking','gift_card')),"
+                            " status TEXT NOT NULL DEFAULT 'pending_approval'"
+                            "  CHECK (status IN ('pending_approval','authorized','paid',"
+                            "                    'executing','fulfilled','refunded','cancelled')),"
+                            " payment_ref TEXT NOT NULL DEFAULT '',"
+                            " delivery_sha256 TEXT NOT NULL DEFAULT '',"
+                            " delivery_state TEXT NOT NULL DEFAULT 'pending'"
+                            "  CHECK (delivery_state IN ('pending','ready','delivered','address_pending')),"
+                            " delivery_sealed TEXT NOT NULL DEFAULT '',"
+                            " address_sealed TEXT NOT NULL DEFAULT '',"
+                            " address_revealed INTEGER NOT NULL DEFAULT 0"
+                            "  CHECK (address_revealed IN (0,1)),"
+                            " created_at_ms INTEGER NOT NULL,"
+                            " updated_at_ms INTEGER NOT NULL,"
+                            " paid_at_ms INTEGER,"
+                            " fulfilled_at_ms INTEGER,"
+                            " refunded_at_ms INTEGER,"
+                            " cancelled_at_ms INTEGER)"
+                        )
+                        conn.execute(
+                            "INSERT INTO store_orders_v10 SELECT order_id, quote_id, store_id,"
+                            " pairwise_uid, sku, product_id, quantity, unit_price_minor,"
+                            " total_minor, currency, payment_method, fulfillment, status,"
+                            " payment_ref, delivery_sha256, delivery_state, delivery_sealed,"
+                            " address_sealed, address_revealed, created_at_ms, updated_at_ms,"
+                            " paid_at_ms, fulfilled_at_ms, refunded_at_ms, cancelled_at_ms"
+                            " FROM store_orders"
+                        )
+                        conn.execute("DROP TABLE store_orders")
+                        conn.execute("ALTER TABLE store_orders_v10 RENAME TO store_orders")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS store_orders_pairwise"
+                            " ON store_orders(pairwise_uid, created_at_ms DESC)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS store_orders_status"
+                            " ON store_orders(status, updated_at_ms DESC)"
+                        )
+
+                    if _needs_rebuild("ledger_transactions", "'gift_card_issue'"):
+                        conn.execute(
+                            "CREATE TABLE ledger_transactions_v10 ("
+                            " txn_id TEXT PRIMARY KEY,"
+                            " wallet_id TEXT NOT NULL,"
+                            " kind TEXT NOT NULL"
+                            "  CHECK (kind IN ('grant','reserve','capture','release','refund',"
+                            "                  'gift_card_issue','gift_card_redeem','gift_card_refund')),"
+                            " idempotency_key TEXT NOT NULL UNIQUE,"
+                            " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),"
+                            " currency TEXT NOT NULL,"
+                            " order_id TEXT NOT NULL DEFAULT '',"
+                            " prev_hash TEXT NOT NULL,"
+                            " entry_hash TEXT NOT NULL,"
+                            " detail_json TEXT NOT NULL DEFAULT '{}',"
+                            " created_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO ledger_transactions_v10 SELECT txn_id, wallet_id,"
+                            " kind, idempotency_key, amount_minor, currency, order_id,"
+                            " prev_hash, entry_hash, detail_json, created_at_ms"
+                            " FROM ledger_transactions"
+                        )
+                        conn.execute("DROP TABLE ledger_transactions")
+                        conn.execute(
+                            "ALTER TABLE ledger_transactions_v10 RENAME TO ledger_transactions"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS ledger_transactions_wallet"
+                            " ON ledger_transactions(wallet_id, created_at_ms DESC)"
+                        )
+                        # Dropping the table dropped its append-only triggers;
+                        # recreate them so "correct the history" stays impossible.
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_update"
+                            " BEFORE UPDATE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_delete"
+                            " BEFORE DELETE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v10 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=10")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
 
     # ── queries ─────────────────────────────────────────────────────────────
 

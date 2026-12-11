@@ -669,6 +669,10 @@ class Config:
     #: HMAC key for ``pxst1.`` store approval tokens. Empty derives the key
     #: from the admin token, like ``compute_approval_key``.
     store_approval_key: str
+    #: How long a booking slot hold stays valid before lazy recycling frees it.
+    store_booking_hold_seconds: int
+    #: Default lifetime of an issued gift card, in days.
+    store_gift_card_ttl_days: int
     log_level: str
     #: Every key present in the merged env source (file plus process). The
     #: runtime-config layer needs presence separately from value: an explicitly
@@ -922,6 +926,12 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             source, _ENV_PREFIX + "STORE_QUOTE_TTL_SECONDS", 900, minimum=30, maximum=86400
         ),
         store_approval_key=_as_str(source, _ENV_PREFIX + "STORE_APPROVAL_KEY"),
+        store_booking_hold_seconds=_as_int(
+            source, _ENV_PREFIX + "STORE_BOOKING_HOLD_SECONDS", 600, minimum=30, maximum=86400
+        ),
+        store_gift_card_ttl_days=_as_int(
+            source, _ENV_PREFIX + "STORE_GIFT_CARD_TTL_DAYS", 365, minimum=1, maximum=3650
+        ),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,

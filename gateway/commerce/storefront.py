@@ -177,7 +177,7 @@ class Storefront:
             raise StoreError(400, "invalid_currency", "currency must be an ISO-4217 code like USD")
         fulfillment = _method_list(
             body.get("fulfillment_methods", current.get("fulfillment_methods", "digital")),
-            ("digital", "physical"), "fulfillment_methods",
+            ("digital", "physical", "booking", "gift_card"), "fulfillment_methods",
         )
         payments = _method_list(
             body.get("payment_methods", current.get("payment_methods", "sandbox")),
@@ -307,8 +307,9 @@ class Storefront:
         if not _CURRENCY.match(currency):
             raise StoreError(400, "invalid_currency", "currency must be an ISO-4217 code like USD")
         kind = str(body.get("kind") or (existing["kind"] if existing else "digital")).lower()
-        if kind not in ("digital", "physical"):
-            raise StoreError(400, "invalid_kind", "kind must be digital or physical")
+        if kind not in ("digital", "physical", "booking", "gift_card"):
+            raise StoreError(400, "invalid_kind",
+                             "kind must be digital, physical, booking or gift_card")
         status = str(body.get("status") or (existing["status"] if existing else "active")).lower()
         if status not in ("active", "archived"):
             raise StoreError(400, "invalid_status", "status must be active or archived")
@@ -316,6 +317,17 @@ class Storefront:
         metadata = body.get("metadata", {})
         if not isinstance(metadata, dict):
             raise StoreError(400, "invalid_metadata", "metadata must be an object")
+        if kind == "gift_card":
+            if price_minor <= 0:
+                raise StoreError(400, "invalid_price",
+                                 "a gift card product needs a positive denomination")
+            denominations = metadata.get("gift_denominations")
+            if denominations is not None:
+                if (not isinstance(denominations, list) or not (1 <= len(denominations) <= 20)
+                        or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0
+                               for d in denominations)):
+                    raise StoreError(400, "invalid_gift_denominations",
+                                     "gift_denominations must be 1..20 positive integers")
         ts = self.clock()
         if existing is None:
             product_id = "prd_%s" % secrets.token_hex(8)
@@ -424,6 +436,16 @@ class Storefront:
         if profile is None or identity is None:
             raise StoreError(404, "store_not_configured",
                              "create the identity and profile before publishing a manifest")
+
+        def sellable(product: Dict[str, Any]) -> bool:
+            if product["kind"] == "gift_card":
+                return True
+            if product["kind"] == "booking":
+                return bool(self.db.scalar(
+                    "SELECT COUNT(*) FROM store_booking_schedules WHERE product_id = ?",
+                    (product["product_id"],)))
+            return product["available"] > 0
+
         products = [
             {
                 "sku": p["sku"],
@@ -431,7 +453,7 @@ class Storefront:
                 "price_minor": p["price_minor"],
                 "currency": p["currency"],
                 "kind": p["kind"],
-                "in_stock": p["available"],
+                "in_stock": sellable(p),
             }
             for p in self.products(include_archived=False)
             if p["status"] == "active"

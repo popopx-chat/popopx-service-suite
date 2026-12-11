@@ -1548,8 +1548,8 @@ class PlatformLedger:
     """Immutable double-entry ledger in integer minor units.
 
     Wallets carry ``available_minor`` (spendable) and ``reserved_minor``
-    (held by an order that has not settled). The five transaction kinds and
-    their entries:
+    (held by an order that has not settled). The five order transaction kinds
+    and their entries:
 
     =========  ======================================  =====================
     kind       debit                                   credit
@@ -1560,6 +1560,19 @@ class PlatformLedger:
     release    wallet:<id>:held                         wallet:<id>:available
     refund     platform:revenue                         wallet:<id>
     =========  ======================================  =====================
+
+    A bearer gift card is store credit tracked as its own wallet
+    (``giftcard:<card_id>``); its three movements keep the same
+    double-entry shape, always written regardless of the order-billing
+    switch because the card balance is the merchant's liability:
+
+    =================  ===========================  =================
+    kind               debit                        credit
+    =================  ===========================  =================
+    gift_card_issue    platform:issuance            giftcard:<id>
+    gift_card_redeem   giftcard:<id>                platform:revenue
+    gift_card_refund   platform:revenue             giftcard:<id>
+    =================  ===========================  =================
 
     ``capture`` requires a ``reserve`` for the same order; ``refund``
     requires the ``capture``. Idempotency keys are the standard
@@ -1727,6 +1740,85 @@ class PlatformLedger:
             detail={"reason": reason} if reason else None,
             apply=apply, extra=extra,
             entries=[("platform:revenue", "debit"), ("wallet:%s" % wallet_id, "credit")],
+        )
+
+    # ── bearer gift cards (single-merchant store credit) ────────────────────
+
+    def gift_card_wallet_id(self, card_id: str) -> str:
+        return "giftcard:%s" % card_id
+
+    def gift_card_issue(self, card_id: str, amount_minor: int, *, currency: str,
+                        order_id: str = "",
+                        detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Mint a card's balance: ``platform:issuance`` funds ``giftcard:<id>``."""
+        wallet_id = self.gift_card_wallet_id(card_id)
+        self.ensure_wallet(wallet_id, owner=wallet_id, currency=currency)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " updated_at_ms = ? WHERE wallet_id = ?",
+                (amount_minor, ts, wallet_id),
+            )
+
+        return self._txn(
+            kind="gift_card_issue", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="gift_card_issue:%s" % card_id,
+            detail=detail, apply=apply,
+            entries=[("platform:issuance", "debit"), ("giftcard:%s" % card_id, "credit")],
+        )
+
+    def gift_card_redeem(self, card_id: str, amount_minor: int, *, order_id: str,
+                         currency: str,
+                         detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Spend part (or all) of a card on one order; never below zero."""
+        wallet_id = self.gift_card_wallet_id(card_id)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor - ?,"
+                " updated_at_ms = ? WHERE wallet_id = ? AND available_minor >= ?",
+                (amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError(
+                    "insufficient_card_balance",
+                    "card %r holds %d, %d requested"
+                    % (card_id, wallet["available_minor"], amount_minor),
+                )
+
+        return self._txn(
+            kind="gift_card_redeem", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="gift_card_redeem:%s" % order_id,
+            detail=detail, apply=apply,
+            entries=[("giftcard:%s" % card_id, "debit"), ("platform:revenue", "credit")],
+        )
+
+    def gift_card_refund(self, card_id: str, amount_minor: int, *, order_id: str,
+                         currency: str, reason: str = "") -> Dict[str, Any]:
+        """Reverse a redemption back onto the same card; requires the redeem."""
+        self._require("gift_card_redeem", order_id)
+        wallet_id = self.gift_card_wallet_id(card_id)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " updated_at_ms = ? WHERE wallet_id = ?",
+                (amount_minor, ts, wallet_id),
+            )
+
+        def extra(conn: sqlite3.Connection, txn_id: str, ts: int) -> None:
+            conn.execute(
+                "INSERT OR IGNORE INTO ledger_refund_records (refund_id, txn_id, order_id,"
+                " amount_minor, currency, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                ("rf_%s" % order_id, txn_id, order_id, amount_minor, currency, ts),
+            )
+
+        return self._txn(
+            kind="gift_card_refund", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="gift_card_refund:%s" % order_id,
+            detail={"reason": reason} if reason else None, apply=apply, extra=extra,
+            entries=[("platform:revenue", "debit"), ("giftcard:%s" % card_id, "credit")],
         )
 
     def transactions(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:

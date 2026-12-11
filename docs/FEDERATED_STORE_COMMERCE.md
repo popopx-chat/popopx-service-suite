@@ -4,9 +4,11 @@
 -->
 # Self-hosted store node and the no-registration federation
 
-Status: Phase 2 delivery (2026-12-12). Normative for the `commerce/` engines and
-the 37 routes described below; the surrounding gateway rules (tokens, error
-envelope, body limits) are unchanged.
+Status: Phase 2.5 delivery (2026-12-12). Normative for the `commerce/` engines
+and the 48 routes described below; the surrounding gateway rules (tokens, error
+envelope, body limits) are unchanged. Phase 2.5 adds the booking protocol
+(slot holds, reschedule, policy cancel, one-time check-in) and the bearer
+gift-card protocol (single-merchant store credit) on top of the Phase 2 store.
 
 ## 1. The model
 
@@ -64,6 +66,13 @@ Public (no credential — see the rationale comment above `PUBLIC_ROUTE_KEYS`):
 | `GET /api/v1/store/orders/{order_id}` | buyer view (requires matching `pairwise_uid`) |
 | `GET /api/v1/store/orders/{order_id}/delivery` | one-shot collection |
 | `POST /api/v1/store/orders/{order_id}/address` | sealed physical address |
+| `GET /api/v1/store/catalog/{product_id}/slots` | booking availability (free slots + remaining seats) |
+| `POST /api/v1/store/orders/{order_id}/reschedule` | move a booking to another slot (atomic) |
+| `POST /api/v1/store/orders/{order_id}/cancel` | buyer cancel inside the policy window |
+| `POST /api/v1/store/orders/{order_id}/pay-gift-card` | settle from a claimed card's balance |
+| `POST /api/v1/store/gift-cards/claim` | bind a gifted card to the receiver's uid |
+| `GET /api/v1/store/gift-cards/{card_id}` | card status for its current holder |
+| `GET /api/v1/store/notifications` | one-shot anonymous notifications (keyed by `pairwise_uid`) |
 | `POST /api/v1/store/payment/callback` | provider HMAC webhook |
 | `POST /api/v1/store/mcp` | JSON-RPC 2.0 tool surface |
 | `GET/POST /api/v1/directory/stores` | list / ingest signed summaries |
@@ -71,9 +80,11 @@ Public (no credential — see the rationale comment above `PUBLIC_ROUTE_KEYS`):
 
 Admin (`admin_required`; root or scoped `pxa_…` with `core:store` /
 `core:ledger`): profile `GET/PUT`; products `GET/POST`, `GET/PUT/{product_id}`,
-`POST …/{product_id}/stock`; orders `GET`, `GET/{order_id}`,
-`GET …/events`, `POST …/pay`, `…/fulfill`, `…/refund`, `…/cancel`,
-`…/address/reveal`; payment config `GET/PUT`; `GET …/summary`.
+`POST …/{product_id}/stock`, `GET/PUT …/{product_id}/schedule`; orders `GET`,
+`GET/{order_id}`, `GET …/events`, `POST …/pay`, `…/fulfill`, `…/refund`,
+`…/cancel`, `…/address/reveal`; `POST …/checkin` (consume a one-time check-in
+credential); `GET …/gift-cards` (issuance ledger, issuer view); payment config
+`GET/PUT`; `GET …/summary`.
 Ledger: `GET /api/v1/ledger/summary`, `…/transactions`,
 `…/transactions/{txn_id}/entries`, `…/wallets`; `POST …/wallets`, `…/grants`
 (root-only).
@@ -143,7 +154,94 @@ same ref → idempotent, different ref on a settled order → `409 already_paid`
 non-authorized status → `409 invalid_state`. Sandbox events are simulations;
 nothing in this path performs or claims a fiat bank settlement.
 
-## 8. Federation directory
+## 8. Booking
+
+A product of kind `booking` owns exactly one schedule
+(`GET/PUT /api/v1/store/admin/products/{product_id}/schedule`): `weekly[]` of
+`{weekday (0=Mon .. 6=Sun, UTC), start, end}`, `duration_minutes` (5–1440),
+`buffer_minutes` (0–1440), `capacity` (seats per slot, 1–1000) and
+`cancel_cutoff_minutes` (0–10080). Windows are validated at write time: end
+after start, no overlap on the same weekday, no window shorter than one slot.
+
+Slots are derived, never stored. `GET /api/v1/store/catalog/{product_id}/slots`
+takes `from_ms`, `days` (default 14) and `limit`, and returns each window-day's
+start times with `remaining`. Remaining capacity = schedule `capacity` −
+`SUM(quantity)` of `held` + `confirmed` holds on that slot.
+
+The **hold** is the atomic reservation. A booking quote carries `start_at_ms`;
+the engine validates the slot against the schedule (`invalid_slot`), checks
+capacity under `BEGIN IMMEDIATE` (`slot_unavailable`), and writes a
+`store_booking_holds` row `held` expiring after
+`POPOPX_STORE_BOOKING_HOLD_SECONDS` (default 600, range 30–86400). The signed
+quote binds product, slot, start, end and amount. Order submission confirms
+the hold in the order transaction (`hold_expired` if the clock passed).
+Expired holds are recycled lazily on the next slot read or write — the capacity
+check and the insert are one transaction, so two buyers can never both win the
+last seat.
+
+Reschedule (`POST …/orders/{order_id}/reschedule` with `pairwise_uid`,
+`start_at_ms`) is all-or-nothing: the old hold is released and the target
+confirmed in one transaction, so a refused target leaves the original
+appointment intact. The reply is a signed `popopx.store.reschedule.v1` receipt
+under the same merchant identity; a `booking_rescheduled` notification and a
+fresh check-in credential are issued, and the previous credential is deleted.
+
+Cancel (`POST …/orders/{order_id}/cancel`) is authorized by the order's own
+`pairwise_uid`. Inside `cancel_cutoff_minutes` of the start it is refused
+`cancel_window_closed`; otherwise the seat is released, the order is refunded
+(ledger `refund` when billing is on; card balance restored when it was paid by
+gift card) and the standard order events are recorded.
+
+**Check-in** keeps the flow zero-PII: a paid booking order gets a one-time
+credential, pushed to the buyer as a `booking_checkin` notification (the
+database stores only the token's SHA-256). The merchant consumes it with
+`POST /api/v1/store/admin/checkin {token}` and the order moves to `fulfilled`.
+A replay is `checkin_token_consumed`; after a reschedule the deleted token is
+`checkin_token_unknown`; past its TTL it is `checkin_token_expired`. There is
+no phone number, email or address anywhere in this path — notifications are
+pulled by the anonymous uid and delivered exactly once (payload wiped on read).
+
+## 9. Gift cards
+
+A `gift_card` product carries `metadata.gift_denominations` (1–20 positive
+integers; the product price is the default denomination) and fulfils as a
+**bearer, single-merchant store-credit instrument**.
+
+- **Issuance** happens on order fulfilment: the merchant signs a card record
+  (`popopx.store.giftcard.v1`: schema, card_id, store_id, initial_minor,
+  currency, issued_at_ms, expires_at_ms — the mutable balance is deliberately
+  *not* signed), inserts `store_gift_cards` (`issued`) and mints a claim secret
+  `pxgc1.<card_id>.<token>` whose SHA-256 alone is stored. The plaintext
+  secret leaves the node exactly once, inside the order's sealed one-shot
+  delivery; the buyer can forward it to anyone.
+- **Claim** (`POST /api/v1/store/gift-cards/claim` with `claim_secret` +
+  `pairwise_uid`) verifies the stored signature, binds `holder_uid`, moves the
+  card to `claimed` and burns the claim secret — a second claim is
+  `claim_secret_invalid`, for the giver too. The card's signature lets a
+  holder verify authenticity against the store identity offline.
+- **Spending** (`POST …/orders/{order_id}/pay-gift-card`, explicit `card_id`
+  or auto-selected when the holder owns exactly one active card) requires
+  balance ≥ total (`gift_card_insufficient`) and the holder match
+  (`gift_card_not_holder`). The order records `payment_ref = giftcard:<id>`;
+  the card moves `claimed → partially_redeemed → depleted`, and every
+  movement lands in `store_gift_card_movements`. At all times the card balance
+  mirrors the ledger wallet `giftcard:<card_id>`
+  (`gift_card_issue` / `gift_card_redeem` / `gift_card_refund` transactions).
+  Card rows are written regardless of `POPOPX_COMMERCIAL_BILLING`; the wallet
+  exists from issuance.
+- **Restore**: cancelling or refunding a card-paid order puts the amount back
+  (`gift_card_refund`; status recomputed — `claimed` when whole again), never
+  above the issued amount (`gift_card_balance_overflow`).
+- **Boundaries**: the card is valid only at the issuing `store_id`
+  (`gift_card_store_mismatch` — store credit does not travel), is only
+  spendable by the uid that claimed it (`gift_card_not_holder`), has no
+  cash-out path, expires (`POPOPX_STORE_GIFT_CARD_TTL_DAYS`, default 365,
+  range 1–3650) and cannot be revoked while balance remains
+  (`gift_card_balance_outstanding`). The instrument stays a prepaid store
+  credit inside one merchant's closed loop: not currency, not e-money, not
+  marketable across stores.
+
+## 10. Federation directory
 
 `POST /api/v1/directory/stores` validates an envelope
 (`manifest_b64`, `signature_b64`, `public_key`, `key_id`), then the schema and
@@ -155,23 +253,36 @@ the node's own `store_id` is `409 self_ingest_refused`; same-key re-ingest is a
 refresh (UPSERT). The directory stores only the manifest summary and its
 signature; it is not a proxy and holds no product or order data.
 
-## 9. MCP surface
+## 11. MCP surface
 
 `POST /api/v1/store/mcp` is JSON-RPC 2.0 over five tools; tool failures are
 `isError` results and every call lands in `store_mcp_audit` (tool, pairwise uid,
 ok, error code — never SKUs/prices/payloads). See
 `docs/MCP_DEVELOPER_GUIDE.md` for schemas and a worked session.
 
-## 10. Storage (v8 → v9)
+## 12. Storage (v8 → v10)
 
-Seventeen additive tables: `store_identity`, `store_profile`, `store_products`,
+v9 added seventeen tables: `store_identity`, `store_profile`, `store_products`,
 `store_inventory`, `store_inventory_movements`, `store_quotes`, `store_orders`,
 `store_order_events`, `store_refunds`, `store_payment_config`,
 `store_mcp_audit`, `directory_stores`, `ledger_wallets`,
 `ledger_transactions`, `ledger_entries`, `ledger_pricing_snapshots`,
-`ledger_refund_records`. Existing rows are untouched; `PRAGMA user_version=9`.
+`ledger_refund_records`.
 
-## 11. Refusal table
+v10 adds six: `store_booking_schedules`, `store_booking_holds`,
+`store_gift_cards`, `store_gift_card_movements`, `store_notifications`,
+`store_checkin_tokens`. It also widens four CHECK vocabularies —
+`store_products.kind` (+`booking`, `gift_card`), `store_quotes.fulfillment`
+and `store_orders.fulfillment` (+same), `ledger_transactions.kind`
+(+`gift_card_issue`, `gift_card_redeem`, `gift_card_refund`). SQLite cannot
+alter a CHECK in place, so the migration rebuilds those four tables
+(`_v10` name → row-for-row copy → `DROP` → `RENAME`, recreating indexes and
+the ledger append-only triggers) with `PRAGMA foreign_keys=OFF`, and
+`PRAGMA foreign_key_check` re-verifies every copied row before COMMIT. Ledger
+hashes cover column values only, so the chain survives the rebuild untouched.
+Existing rows are preserved; `PRAGMA user_version=10`.
+
+## 13. Refusal table
 
 | Code | HTTP | When |
 | --- | --- | --- |
@@ -192,7 +303,25 @@ Seventeen additive tables: `store_identity`, `store_profile`, `store_products`,
 | `order_not_found` | 404 | order exists but for another `pairwise_uid` |
 | `store_not_configured` / `store_identity_missing` | 404 / 409 | profile not written yet |
 
-## 12. Threat notes
+Phase 2.5 additions:
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `not_a_booking_product` | 409 | schedule or slot call on a non-booking product |
+| `invalid_schedule` / `schedule_missing` | 400 / 409 | weekly-window rules fail / no schedule written yet |
+| `slot_required` / `invalid_slot` | 400 | booking quote without a slot / slot not on the schedule |
+| `slot_unavailable` / `hold_expired` | 409 | capacity exhausted / hold clock passed |
+| `not_a_booking_order` / `slot_missing` / `slot_unchanged` | 409 | reschedule/cancel shape errors |
+| `cancel_window_closed` | 409 | buyer cancel inside the cutoff window |
+| `invalid_checkin_token` / `checkin_token_unknown` / `checkin_token_consumed` / `checkin_token_expired` | 400 / 404 / 409 / 409 | check-in credential lifecycle |
+| `token_required` / `pairwise_uid_required` / `invalid_pairwise_uid` | 400 | check-in token or anonymous uid missing/malformed |
+| `invalid_claim_secret` / `claim_secret_invalid` | 400 / 409 | malformed / wrong-one-time claim secret |
+| `gift_card_unknown` / `gift_card_store_mismatch` / `gift_card_not_holder` | 404 / 409 / 403 | lookup, cross-store, wrong holder |
+| `gift_card_signature_invalid` / `gift_card_not_claimable` / `gift_card_expired` / `gift_card_revoked` / `gift_card_not_claimed` | 409 | card state refusals |
+| `gift_card_insufficient` / `gift_card_depleted` / `gift_card_balance_overflow` / `gift_card_redeem_required` / `gift_card_amount_mismatch` / `gift_card_order_reused` / `gift_card_balance_outstanding` | 409 | balance and restore invariants |
+| `invalid_amount` | 400 | non-integer or out-of-range minor amount |
+
+## 14. Threat notes
 
 - **Pairwise anonymity**: the node can correlate purchases under one
   `pairwise_uid`, and nothing else; a caller choosing a fresh uid per purchase
@@ -208,8 +337,17 @@ Seventeen additive tables: `store_identity`, `store_profile`, `store_products`,
   route.
 - **Directory poisoning**: entries are self-signed; the directory only stores
   what verifies and only under the first key seen for an id.
+- **Slot double-booking**: the capacity read and the hold insert share one
+  `BEGIN IMMEDIATE` transaction; a lost race gets `slot_unavailable`, never a
+  second confirmed seat. Cancelled/expired holds never leak capacity — they
+  are recycled before every read and write.
+- **Gift-card forgery**: the claim secret exists in plaintext exactly once
+  (inside the sealed delivery); the DB holds only its SHA-256, and a tampered
+  card record fails the Ed25519 check (`gift_card_signature_invalid`). Store
+  credit is pinned to the issuing `store_id` and to the claiming uid; there is
+  no cross-store redemption and no fiat conversion path.
 
-## 13. Measurement
+## 15. Measurement
 
 - `gateway/tests/test_federated_store.py` — 13 pytest cases over real HTTP with
   two independent Gateways (`node A` billing off, `node B` billing on) and two
@@ -219,11 +357,22 @@ Seventeen additive tables: `store_identity`, `store_profile`, `store_products`,
   tampered amount, expired-quote persistence, refund (restock + ledger reversal
   + idempotent retry), cancel→release, MCP tool session with a zero-plaintext
   audit, sealed address reveal-once, and the admin/public auth boundary.
+- `gateway/tests/test_booking_gift_cards.py` — 7 pytest cases over real HTTP
+  with two independent Gateways and two SQLite files: E2E 1 the capacity-1
+  race (exactly one of two buyers wins) and lazy hold recycling + resale; E2E 2
+  atomic reschedule (occupied target leaves the old slot intact), policy
+  cancel (`cancel_window_closed` then refund, seat restored, ledger `refund`,
+  wallet and chain balanced); E2E 3 gift-card claim (secret hash-only, replay
+  refused) and partial redemption (balance exactly 8000, quota reserve
+  released, `giftcard:<id>` wallet mirrored); E2E 4 cancel restores the card,
+  a tampered card record and a foreign-store card are refused; plus the
+  one-shot anonymous check-in credential and the admin/public auth boundary.
 - Self-test groups on both interpreter tiers: `commerce.ed25519` (15 with the
   `cryptography` wheel / 12 without), `commerce.storefront` 24,
-  `commerce.trading` 35, `commerce.directory` 6, `commerce.mcp` 12.
+  `commerce.trading` 35, `commerce.booking` 27, `commerce.giftcards` 18,
+  `commerce.directory` 6, `commerce.mcp` 12.
 - The full suite counts live in `README.md` and are re-measured by CI; at
-  delivery: 3903 checks / 51 groups wheeled, 3621 / 48 wheel-less, pytest 284.
+  delivery: 3951 checks / 53 groups wheeled, 3669 / 50 wheel-less, pytest 293.
 - Not measured here: live provider settlement against a real merchant account,
   and browser-clicked console flows for the store panel (covered by the console
   drift gate, not by a browser session in this delivery).

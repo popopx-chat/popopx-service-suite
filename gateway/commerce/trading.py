@@ -33,7 +33,9 @@ import sqlite3
 from typing import Any, Callable, Dict, List, Optional
 
 from app.database import Database, now_ms
+from commerce import booking as booking_mod
 from commerce import ed25519
+from commerce import giftcards as giftcards_mod
 from commerce.errors import StoreError
 
 __all__ = ["QUOTE_SCHEMA", "APPROVAL_PREFIX", "TradingEngine", "derive_approval_key"]
@@ -75,6 +77,11 @@ class TradingEngine:
             getattr(config, "store_approval_key", ""), getattr(config, "admin_token", "")
         )
         self.quote_ttl_seconds = int(getattr(config, "store_quote_ttl_seconds", 900))
+        self.booking = booking_mod.BookingEngine(db, config, ledger=ledger, clock=clock)
+        self.giftcards = giftcards_mod.GiftCardEngine(
+            db, config, ledger=ledger, signer=storefront.sign,
+            verify_key=storefront.public_key_bytes, clock=clock,
+        )
 
     # ── quotes ──────────────────────────────────────────────────────────────
 
@@ -93,15 +100,51 @@ class TradingEngine:
         product = self.storefront.product_by_sku(sku)
         if product is None or product["status"] != "active":
             raise StoreError(404, "product_not_found", "no active product for sku %r" % sku)
-        if product["available"] < quantity:
-            raise StoreError(409, "insufficient_stock",
-                             "%d available, %d requested" % (product["available"], quantity))
+        kind = str(product["kind"])
+        schedule = None
+        start_at_ms = None
+        end_at_ms = None
+        slot_id = ""
+        if kind == "booking":
+            schedule = self.booking.require_schedule(product["product_id"])
+            start_at_ms = body.get("start_at_ms")
+            if isinstance(start_at_ms, bool) or not isinstance(start_at_ms, int):
+                raise StoreError(400, "slot_required",
+                                 "a booking quote needs start_at_ms from the slots listing")
+            end_at_ms = self.booking._bounds_for_start(schedule, start_at_ms)
+            if end_at_ms is None:
+                raise StoreError(400, "invalid_slot",
+                                 "no slot starts at %d on this schedule" % start_at_ms)
+            slot_id = booking_mod.slot_id_for(
+                product["product_id"], start_at_ms, end_at_ms)
+            presented = str(body.get("slot_id") or "")
+            if presented and presented != slot_id:
+                raise StoreError(400, "invalid_slot",
+                                 "slot_id does not match start_at_ms")
+        elif kind == "gift_card":
+            if quantity != 1:
+                raise StoreError(400, "invalid_quantity",
+                                 "gift cards are bought one per order")
+        else:
+            if product["available"] < quantity:
+                raise StoreError(409, "insufficient_stock",
+                                 "%d available, %d requested" % (product["available"], quantity))
         methods = _parse_pairs(profile["payment_methods"])
         payment_method = str(body.get("payment_method") or methods[0]).strip().lower()
         if payment_method not in methods:
             raise StoreError(400, "payment_method_unsupported",
                              "choose one of: %s" % ", ".join(methods))
         unit_price = int(product["price_minor"])
+        if kind == "gift_card" and body.get("amount_minor") is not None:
+            amount = body.get("amount_minor")
+            if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+                raise StoreError(400, "invalid_amount",
+                                 "amount_minor must be a positive integer")
+            denominations = (product["metadata"] or {}).get("gift_denominations")
+            if isinstance(denominations, list) and denominations and amount not in denominations:
+                raise StoreError(400, "invalid_amount",
+                                 "amount_minor must be one of the offered denominations")
+            unit_price = amount
         total = unit_price * quantity
         now = self.clock()
         expires_at = now + self.quote_ttl_seconds * 1000
@@ -123,6 +166,12 @@ class TradingEngine:
             "issued_at_ms": now,
             "expires_at_ms": expires_at,
         }
+        if kind == "booking":
+            payload["slot_id"] = slot_id
+            payload["start_at_ms"] = start_at_ms
+            payload["end_at_ms"] = end_at_ms
+        elif kind == "gift_card":
+            payload["gift_amount_minor"] = unit_price
         signed = self.storefront.sign(payload)
         approval_token = self._mint_approval({
             "quote_id": quote_id,
@@ -132,8 +181,8 @@ class TradingEngine:
             "currency": product["currency"],
             "expires_at_ms": expires_at,
         })
-        with self.db.transaction():
-            self.db.execute(
+        with self.db.transaction() as conn:
+            conn.execute(
                 "INSERT INTO store_quotes (quote_id, store_id, pairwise_uid, sku, product_id,"
                 " quantity, unit_price_minor, total_minor, currency, payment_method,"
                 " fulfillment, status, payload_b64, signature_b64, approval_hash,"
@@ -144,7 +193,15 @@ class TradingEngine:
                  product["kind"], signed["payload_b64"], signed["signature_b64"],
                  _sha256_hex(approval_token), now, expires_at),
             )
-        return {
+            if kind == "booking":
+                # The seat is held inside this transaction: a capacity refusal
+                # rolls the quote back with it, so no buyer ever holds a quote
+                # for a seat somebody else already took.
+                self.booking.place_hold(
+                    conn, product_id=product["product_id"], schedule=schedule,
+                    start_at_ms=start_at_ms, quantity=quantity, quote_id=quote_id,
+                )
+        result = {
             "quote_id": quote_id,
             "payload_b64": signed["payload_b64"],
             "signature_b64": signed["signature_b64"],
@@ -157,6 +214,16 @@ class TradingEngine:
                 "public_base_url": profile["public_base_url"],
             },
         }
+        if kind == "booking":
+            result["slot"] = {
+                "slot_id": slot_id,
+                "start_at_ms": start_at_ms,
+                "end_at_ms": end_at_ms,
+                "hold_seconds": self.booking.hold_seconds,
+            }
+        elif kind == "gift_card":
+            result["gift_amount_minor"] = unit_price
+        return result
 
     # ── order submission ────────────────────────────────────────────────────
 
@@ -233,19 +300,28 @@ class TradingEngine:
                 raise StoreError(409, "quote_consumed", "the quote was already redeemed")
 
             quantity = int(quote["quantity"])
-            reserved = conn.execute(
-                "UPDATE store_inventory SET reserved = reserved + ?, updated_at_ms = ?"
-                " WHERE product_id = ? AND on_hand - reserved >= ?",
-                (quantity, self.clock(), quote["product_id"], quantity),
-            ).rowcount
-            if reserved != 1:
-                raise StoreError(409, "insufficient_stock",
-                                 "stock ran out while the order was being placed")
-            inventory = conn.execute(
-                "SELECT * FROM store_inventory WHERE product_id = ?", (quote["product_id"],)
-            ).fetchone()
+            fulfillment = str(quote["fulfillment"])
             order_id = "ord_%s" % secrets.token_hex(10)
             now = self.clock()
+            detail = "inventory reserved"
+            inventory = None
+            if fulfillment in ("digital", "physical"):
+                reserved = conn.execute(
+                    "UPDATE store_inventory SET reserved = reserved + ?, updated_at_ms = ?"
+                    " WHERE product_id = ? AND on_hand - reserved >= ?",
+                    (quantity, now, quote["product_id"], quantity),
+                ).rowcount
+                if reserved != 1:
+                    raise StoreError(409, "insufficient_stock",
+                                     "stock ran out while the order was being placed")
+                inventory = conn.execute(
+                    "SELECT * FROM store_inventory WHERE product_id = ?", (quote["product_id"],)
+                ).fetchone()
+            elif fulfillment == "booking":
+                hold = self.booking.confirm_hold(conn, quote_id, order_id)
+                detail = "slot %s confirmed" % hold["slot_id"]
+            else:
+                detail = "no stock is tracked for a gift card"
             conn.execute(
                 "INSERT INTO store_orders (order_id, quote_id, store_id, pairwise_uid, sku,"
                 " product_id, quantity, unit_price_minor, total_minor, currency,"
@@ -260,15 +336,15 @@ class TradingEngine:
             self._event(conn, order_id, "quoted", "pending_approval", "approval verified")
             conn.execute("UPDATE store_orders SET status = 'authorized', updated_at_ms = ?"
                          " WHERE order_id = ?", (now, order_id))
-            self._event(conn, order_id, "pending_approval", "authorized",
-                        "inventory reserved")
-            conn.execute(
-                "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
-                " on_hand_after, reserved_after, created_at_ms)"
-                " VALUES (?, ?, 'reserve', ?, ?, ?, ?)",
-                (quote["product_id"], -quantity, order_id, int(inventory["on_hand"]),
-                 int(inventory["reserved"]), now),
-            )
+            self._event(conn, order_id, "pending_approval", "authorized", detail)
+            if inventory is not None:
+                conn.execute(
+                    "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
+                    " on_hand_after, reserved_after, created_at_ms)"
+                    " VALUES (?, ?, 'reserve', ?, ?, ?, ?)",
+                    (quote["product_id"], -quantity, order_id, int(inventory["on_hand"]),
+                     int(inventory["reserved"]), now),
+                )
             if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
                 self._ledger_reserve(order_id, quote)
             created = conn.execute(
@@ -302,6 +378,7 @@ class TradingEngine:
             self._event(conn, order_id, "authorized", "paid", "provider=%s" % provider)
             if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
                 self._ledger_capture(order_id, order)
+            self._after_paid(conn, order_id, dict(order))
             paid = conn.execute("SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
             return {"idempotent": False, "order": self._order_view(dict(paid))}
 
@@ -322,11 +399,8 @@ class TradingEngine:
             return self._order_view(dict(refreshed))
 
     def fulfill(self, order_id: str, delivery: Dict[str, Any]) -> Dict[str, Any]:
-        if not isinstance(delivery, dict) or not delivery:
-            raise StoreError(400, "delivery_required", "pass a non-empty delivery object")
-        raw = ed25519.canonical_json(delivery)
-        if len(raw) > 8192:
-            raise StoreError(400, "delivery_too_large", "the delivery payload exceeds 8 KiB")
+        if delivery is not None and not isinstance(delivery, dict):
+            raise StoreError(400, "delivery_required", "delivery must be an object")
         with self.db.transaction() as conn:
             order = self._order_row(conn, order_id)
             status = str(order["status"])
@@ -335,18 +409,50 @@ class TradingEngine:
             if status not in ("paid", "executing"):
                 raise StoreError(409, "invalid_state",
                                  "order %r is %s; only paid/executing orders fulfil" % (order_id, status))
-            if order["fulfillment"] == "physical" and not order["address_sealed"]:
+            fulfillment = str(order["fulfillment"])
+            if fulfillment == "booking":
+                raise StoreError(409, "checkin_required",
+                                 "a booking order completes through the anonymous check-in,"
+                                 " not through fulfilment")
+            if fulfillment == "physical" and not order["address_sealed"]:
                 raise StoreError(409, "address_missing",
                                  "a physical order needs the buyer's delivery address first")
             quantity = int(order["quantity"])
-            captured = conn.execute(
-                "UPDATE store_inventory SET on_hand = on_hand - ?, reserved = reserved - ?,"
-                " updated_at_ms = ? WHERE product_id = ? AND reserved >= ?",
-                (quantity, quantity, self.clock(), order["product_id"], quantity),
-            ).rowcount
-            if captured != 1:
-                raise StoreError(409, "inventory_inconsistent",
-                                 "the reservation for %r is gone" % order["product_id"])
+            later = self.clock()
+            if fulfillment == "gift_card":
+                issued = self.giftcards.issue(
+                    conn, store_id=order["store_id"], order_id=order_id,
+                    amount_minor=int(order["total_minor"]), currency=order["currency"],
+                )
+                delivery = {"gift_card": issued["card"],
+                            "claim_secret": issued["claim_secret"]}
+                raw = ed25519.canonical_json(delivery)
+            else:
+                if not delivery:
+                    raise StoreError(400, "delivery_required",
+                                     "pass a non-empty delivery object")
+                raw = ed25519.canonical_json(delivery)
+                if len(raw) > 8192:
+                    raise StoreError(400, "delivery_too_large",
+                                     "the delivery payload exceeds 8 KiB")
+                captured = conn.execute(
+                    "UPDATE store_inventory SET on_hand = on_hand - ?, reserved = reserved - ?,"
+                    " updated_at_ms = ? WHERE product_id = ? AND reserved >= ?",
+                    (quantity, quantity, later, order["product_id"], quantity),
+                ).rowcount
+                if captured != 1:
+                    raise StoreError(409, "inventory_inconsistent",
+                                     "the reservation for %r is gone" % order["product_id"])
+                inventory = conn.execute(
+                    "SELECT * FROM store_inventory WHERE product_id = ?", (order["product_id"],)
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
+                    " on_hand_after, reserved_after, created_at_ms)"
+                    " VALUES (?, ?, 'capture', ?, ?, ?, ?)",
+                    (order["product_id"], -quantity, order_id, int(inventory["on_hand"]),
+                     int(inventory["reserved"]), later),
+                )
             sealed = self.storefront.vault.seal(
                 _b64(raw), table="store_orders", column="delivery_sealed", subject=order_id
             )
@@ -356,16 +462,6 @@ class TradingEngine:
                 " delivery_sealed = ?, delivery_state = 'ready', fulfilled_at_ms = ?,"
                 " updated_at_ms = ? WHERE order_id = ?",
                 (hashlib.sha256(raw).hexdigest(), sealed, now, now, order_id),
-            )
-            inventory = conn.execute(
-                "SELECT * FROM store_inventory WHERE product_id = ?", (order["product_id"],)
-            ).fetchone()
-            conn.execute(
-                "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
-                " on_hand_after, reserved_after, created_at_ms)"
-                " VALUES (?, ?, 'capture', ?, ?, ?, ?)",
-                (order["product_id"], -quantity, order_id, int(inventory["on_hand"]),
-                 int(inventory["reserved"]), now),
             )
             self._event(conn, order_id, status, "fulfilled", "delivery sealed")
             fulfilled = conn.execute(
@@ -381,27 +477,37 @@ class TradingEngine:
                 raise StoreError(409, "invalid_state",
                                  "order %r is %s; only unpaid orders cancel" % (order_id, order["status"]))
             quantity = int(order["quantity"])
-            released = conn.execute(
-                "UPDATE store_inventory SET reserved = reserved - ?, updated_at_ms = ?"
-                " WHERE product_id = ? AND reserved >= ?",
-                (quantity, self.clock(), order["product_id"], quantity),
-            ).rowcount
-            if released != 1:
-                raise StoreError(409, "inventory_inconsistent", "the reservation is gone")
+            fulfillment = str(order["fulfillment"])
             now = self.clock()
+            detail = "reservation released"
+            inventory = None
+            if fulfillment in ("digital", "physical"):
+                released = conn.execute(
+                    "UPDATE store_inventory SET reserved = reserved - ?, updated_at_ms = ?"
+                    " WHERE product_id = ? AND reserved >= ?",
+                    (quantity, now, order["product_id"], quantity),
+                ).rowcount
+                if released != 1:
+                    raise StoreError(409, "inventory_inconsistent", "the reservation is gone")
+                inventory = conn.execute(
+                    "SELECT * FROM store_inventory WHERE product_id = ?", (order["product_id"],)
+                ).fetchone()
+            elif fulfillment == "booking":
+                hold = self.booking.release_for_order(conn, order_id)
+                detail = "slot %s released" % (hold["slot_id"] if hold else "")
+            else:
+                detail = "gift card order cancelled before fulfilment"
             conn.execute("UPDATE store_orders SET status = 'cancelled', cancelled_at_ms = ?,"
                          " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
-            self._event(conn, order_id, "authorized", "cancelled", "reservation released")
-            inventory = conn.execute(
-                "SELECT * FROM store_inventory WHERE product_id = ?", (order["product_id"],)
-            ).fetchone()
-            conn.execute(
-                "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
-                " on_hand_after, reserved_after, created_at_ms)"
-                " VALUES (?, ?, 'release', ?, ?, ?, ?)",
-                (order["product_id"], quantity, order_id, int(inventory["on_hand"]),
-                 int(inventory["reserved"]), now),
-            )
+            self._event(conn, order_id, "authorized", "cancelled", detail)
+            if inventory is not None:
+                conn.execute(
+                    "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
+                    " on_hand_after, reserved_after, created_at_ms)"
+                    " VALUES (?, ?, 'release', ?, ?, ?, ?)",
+                    (order["product_id"], quantity, order_id, int(inventory["on_hand"]),
+                     int(inventory["reserved"]), now),
+                )
             if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
                 self._ledger_release(order_id, order)
             cancelled = conn.execute(
@@ -421,13 +527,30 @@ class TradingEngine:
             if status not in ("paid", "executing", "fulfilled"):
                 raise StoreError(409, "invalid_state",
                                  "order %r is %s; cancel unpaid orders instead" % (order_id, status))
-            quantity = int(order["quantity"])
+            return self._refund_locked(conn, order, reason)
+
+    def _refund_locked(self, conn: sqlite3.Connection, order: Dict[str, Any],
+                       reason: str) -> Dict[str, Any]:
+        """Reverse a settled order inside the caller's transaction, by kind.
+
+        Stock returns only where stock was taken; a booking releases its slot;
+        a gift-card-paid order puts the money back on the same card. The
+        ``store_refunds`` row names whichever ledger transaction reversed it.
+        """
+        order_id = str(order["order_id"])
+        status = str(order["status"])
+        fulfillment = str(order["fulfillment"])
+        quantity = int(order["quantity"])
+        movement = 0
+        movement_reason = ""
+        if fulfillment in ("digital", "physical"):
             if status == "fulfilled":
                 conn.execute(
                     "UPDATE store_inventory SET on_hand = on_hand + ?, updated_at_ms = ?"
                     " WHERE product_id = ?",
                     (quantity, self.clock(), order["product_id"]))
                 movement = quantity
+                movement_reason = "stock"
             else:
                 released = conn.execute(
                     "UPDATE store_inventory SET reserved = reserved - ?, updated_at_ms = ?"
@@ -437,21 +560,31 @@ class TradingEngine:
                 if released != 1:
                     raise StoreError(409, "inventory_inconsistent", "the reservation is gone")
                 movement = -quantity
-            now = self.clock()
-            ledger_txn = ""
-            if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
-                ledger_txn = self._ledger_refund(order_id, order, reason)
-            refund_id = "rfd_%s" % secrets.token_hex(10)
-            conn.execute(
-                "INSERT INTO store_refunds (refund_id, order_id, amount_minor, currency,"
-                " reason, ledger_txn_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (refund_id, order_id, int(order["total_minor"]), order["currency"],
-                 reason, ledger_txn, now),
-            )
-            conn.execute(
-                "UPDATE store_orders SET status = 'refunded', refunded_at_ms = ?,"
-                " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
-            self._event(conn, order_id, status, "refunded", reason or "refund")
+                movement_reason = "release"
+        elif fulfillment == "booking":
+            self.booking.release_for_order(conn, order_id)
+            self.booking.revoke_checkin_tokens(conn, order_id)
+        now = self.clock()
+        payment_ref = str(order["payment_ref"] or "")
+        ledger_txn = ""
+        if payment_ref.startswith("giftcard:"):
+            restored = self.giftcards.restore(
+                conn, card_id=payment_ref.split(":", 1)[1], order_id=order_id)
+            ledger_txn = restored["ledger_txn_id"]
+        elif bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
+            ledger_txn = self._ledger_refund(order_id, order, reason)
+        refund_id = "rfd_%s" % secrets.token_hex(10)
+        conn.execute(
+            "INSERT INTO store_refunds (refund_id, order_id, amount_minor, currency,"
+            " reason, ledger_txn_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (refund_id, order_id, int(order["total_minor"]), order["currency"],
+             reason, ledger_txn, now),
+        )
+        conn.execute(
+            "UPDATE store_orders SET status = 'refunded', refunded_at_ms = ?,"
+            " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
+        self._event(conn, order_id, status, "refunded", reason or "refund")
+        if movement:
             inventory = conn.execute(
                 "SELECT * FROM store_inventory WHERE product_id = ?", (order["product_id"],)
             ).fetchone()
@@ -459,15 +592,235 @@ class TradingEngine:
                 "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
                 " on_hand_after, reserved_after, created_at_ms)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (order["product_id"], movement, "stock" if status == "fulfilled" else "release",
-                 order_id, int(inventory["on_hand"]), int(inventory["reserved"]), now),
+                (order["product_id"], movement, movement_reason, order_id,
+                 int(inventory["on_hand"]), int(inventory["reserved"]), now),
             )
-            refund_row = conn.execute(
-                "SELECT * FROM store_refunds WHERE refund_id = ?", (refund_id,)).fetchone()
+        refund_row = conn.execute(
+            "SELECT * FROM store_refunds WHERE refund_id = ?", (refund_id,)).fetchone()
+        refreshed = conn.execute(
+            "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
+        return {"idempotent": False, "refund": dict(refund_row),
+                "order": self._order_view(dict(refreshed))}
+
+    # ── booking lifecycle (buyer-side, anonymous) ───────────────────────────
+
+    def reschedule(self, order_id: str, pairwise_uid: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        start_at_ms = body.get("start_at_ms")
+        if isinstance(start_at_ms, bool) or not isinstance(start_at_ms, int):
+            raise StoreError(400, "slot_required", "pass the new slot's start_at_ms")
+        with self.db.transaction() as conn:
+            order = self._order_row(conn, order_id)
+            if str(order["pairwise_uid"]) != str(pairwise_uid or ""):
+                raise StoreError(404, "order_not_found", "no order %r for this caller" % order_id)
+            if str(order["fulfillment"]) != "booking":
+                raise StoreError(409, "not_a_booking_order",
+                                 "order %r is not a booking" % order_id)
+            status = str(order["status"])
+            if status not in ("authorized", "paid", "executing"):
+                raise StoreError(409, "invalid_state",
+                                 "order %r is %s; only an active booking can move"
+                                 % (order_id, status))
+            product_id = str(order["product_id"])
+            schedule = self.booking.require_schedule(product_id)
+            old = self.booking.active_hold_for(conn, order_id)
+            if old is None:
+                raise StoreError(409, "slot_missing", "the order has no confirmed slot")
+            if int(old["start_at_ms"]) == start_at_ms:
+                raise StoreError(409, "slot_unchanged", "the order already owns this slot")
+            hold = self.booking.confirm_new_hold(
+                conn, product_id=product_id, schedule=schedule, start_at_ms=start_at_ms,
+                quantity=int(order["quantity"]), order_id=order_id,
+            )
+            conn.execute(
+                "UPDATE store_booking_holds SET status = 'released', updated_at_ms = ?"
+                " WHERE hold_id = ? AND status = 'confirmed'",
+                (self.clock(), old["hold_id"]))
+            self.booking.revoke_checkin_tokens(conn, order_id)
+            now = self.clock()
+            conn.execute("UPDATE store_orders SET updated_at_ms = ? WHERE order_id = ?",
+                         (now, order_id))
+            self._event(conn, order_id, status, status,
+                        "rescheduled %s -> %s" % (old["slot_id"], hold["slot_id"]))
+            receipt = self.storefront.sign({
+                "schema": "popopx.store.reschedule.v1",
+                "order_id": order_id,
+                "store_id": order["store_id"],
+                "product_id": product_id,
+                "slot_id": hold["slot_id"],
+                "start_at_ms": int(hold["start_at_ms"]),
+                "end_at_ms": int(hold["end_at_ms"]),
+                "amount_minor": int(order["total_minor"]),
+                "currency": order["currency"],
+                "issued_at_ms": now,
+            })
+            payload: Dict[str, Any] = {
+                "order_id": order_id,
+                "slot_id": hold["slot_id"],
+                "start_at_ms": int(hold["start_at_ms"]),
+                "end_at_ms": int(hold["end_at_ms"]),
+                "previous_slot_id": old["slot_id"],
+            }
+            if status in ("paid", "executing"):
+                payload["checkin_token"] = self.booking.mint_checkin_token(
+                    order_id, expires_at_ms=int(hold["end_at_ms"]) + 86_400_000)
+            self.booking.notify(str(order["pairwise_uid"]), "booking_rescheduled",
+                                order_id=order_id, payload=payload)
             refreshed = conn.execute(
                 "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
-            return {"idempotent": False, "refund": dict(refund_row),
-                    "order": self._order_view(dict(refreshed))}
+            return {"order": self._order_view(dict(refreshed)),
+                    "slot": {"slot_id": hold["slot_id"],
+                             "start_at_ms": int(hold["start_at_ms"]),
+                             "end_at_ms": int(hold["end_at_ms"])},
+                    "receipt": receipt}
+
+    def cancel_booking(self, order_id: str, pairwise_uid: str) -> Dict[str, Any]:
+        with self.db.transaction() as conn:
+            order = self._order_row(conn, order_id)
+            if str(order["pairwise_uid"]) != str(pairwise_uid or ""):
+                raise StoreError(404, "order_not_found", "no order %r for this caller" % order_id)
+            if str(order["fulfillment"]) != "booking":
+                raise StoreError(409, "not_a_booking_order",
+                                 "order %r is not a booking" % order_id)
+            status = str(order["status"])
+            if status in ("cancelled", "refunded"):
+                return {"idempotent": True, "order": self._order_view(dict(order))}
+            if status == "authorized":
+                hold = self.booking.release_for_order(conn, order_id)
+                now = self.clock()
+                conn.execute(
+                    "UPDATE store_orders SET status = 'cancelled', cancelled_at_ms = ?,"
+                    " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
+                self._event(conn, order_id, "authorized", "cancelled",
+                            "slot %s released before payment"
+                            % (hold["slot_id"] if hold else ""))
+                if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
+                    self._ledger_release(order_id, dict(order))
+                refreshed = conn.execute(
+                    "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
+                return {"idempotent": False, "order": self._order_view(dict(refreshed))}
+            if status in ("paid", "executing"):
+                hold = self.booking.active_hold_for(conn, order_id)
+                if hold is None:
+                    raise StoreError(409, "slot_missing", "the order has no confirmed slot")
+                schedule = self.booking.require_schedule(str(order["product_id"]))
+                cutoff_ms = int(hold["start_at_ms"]) \
+                    - int(schedule["cancel_cutoff_minutes"]) * 60_000
+                if self.clock() > cutoff_ms:
+                    raise StoreError(
+                        409, "cancel_window_closed",
+                        "free cancellation closed %d minute(s) before the appointment"
+                        % int(schedule["cancel_cutoff_minutes"]))
+                return self._refund_locked(conn, order, "cancelled within the window")
+            raise StoreError(409, "invalid_state",
+                             "order %r is %s; a completed booking refunds through"
+                             " the admin refund path" % (order_id, status))
+
+    def checkin(self, token: str) -> Dict[str, Any]:
+        with self.db.transaction() as conn:
+            order_id = self.booking.consume_checkin_token(token)
+            order = self._order_row(conn, order_id)
+            if str(order["fulfillment"]) != "booking":
+                raise StoreError(409, "not_a_booking_order",
+                                 "order %r is not a booking" % order_id)
+            if str(order["status"]) == "fulfilled":
+                return {"idempotent": True, "order": self._order_view(dict(order))}
+            if str(order["status"]) != "paid":
+                raise StoreError(409, "invalid_state",
+                                 "order %r is %s; only paid bookings check in"
+                                 % (order_id, order["status"]))
+            now = self.clock()
+            conn.execute(
+                "UPDATE store_orders SET status = 'fulfilled', fulfilled_at_ms = ?,"
+                " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
+            self._event(conn, order_id, "paid", "fulfilled", "check-in consumed")
+            refreshed = conn.execute(
+                "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
+        return {"idempotent": False, "order": self._order_view(dict(refreshed))}
+
+    # ── gift-card payment (buyer-side) ──────────────────────────────────────
+
+    def pay_with_gift_card(self, order_id: str, pairwise_uid: str,
+                           body: Dict[str, Any]) -> Dict[str, Any]:
+        card_id = str(body.get("card_id") or "").strip()
+        with self.db.transaction() as conn:
+            order = self._order_row(conn, order_id)
+            if str(order["pairwise_uid"]) != str(pairwise_uid or ""):
+                raise StoreError(404, "order_not_found", "no order %r for this caller" % order_id)
+            status = str(order["status"])
+            payment_ref = str(order["payment_ref"] or "")
+            if status in ("paid", "executing", "fulfilled", "refunded"):
+                if card_id and payment_ref == "giftcard:%s" % card_id:
+                    return {"idempotent": True, "order": self._order_view(dict(order))}
+                raise StoreError(409, "already_paid", "order %r already settled" % order_id)
+            if status != "authorized":
+                raise StoreError(409, "invalid_state",
+                                 "order %r is %s; only authorized orders settle"
+                                 % (order_id, status))
+            total = int(order["total_minor"])
+            now = self.clock()
+            if not card_id:
+                candidates = conn.execute(
+                    "SELECT card_id FROM store_gift_cards WHERE holder_uid = ?"
+                    " AND store_id = ? AND status IN ('claimed','partially_redeemed')"
+                    " AND balance_minor >= ? AND expires_at_ms > ?"
+                    " ORDER BY expires_at_ms, issued_at_ms",
+                    (pairwise_uid, order["store_id"], total, now),
+                ).fetchall()
+                if not candidates:
+                    raise StoreError(409, "no_gift_card_balance",
+                                     "no claimed card of this store covers %d minor units"
+                                     % total)
+                card_id = str(candidates[0][0])
+            card = self.giftcards.redeem(
+                conn, card_id=card_id, holder_uid=pairwise_uid,
+                store_id=str(order["store_id"]), amount_minor=total, order_id=order_id)
+            conn.execute(
+                "UPDATE store_orders SET status = 'paid', payment_ref = ?, paid_at_ms = ?,"
+                " updated_at_ms = ? WHERE order_id = ?",
+                ("giftcard:%s" % card_id, now, now, order_id))
+            self._event(conn, order_id, "authorized", "paid",
+                        "paid with gift card %s" % card_id)
+            if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
+                # The submitted order reserved quota; the card pays instead.
+                self._ledger_release(order_id, dict(order))
+            self._after_paid(conn, order_id, dict(order))
+            paid = conn.execute(
+                "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
+            return {"idempotent": False, "order": self._order_view(dict(paid)),
+                    "card": card}
+
+    # ── anonymous notifications, schedules, cards ──────────────────────────
+
+    def notifications(self, pairwise_uid: str, limit: int = 50) -> List[Dict[str, Any]]:
+        return self.booking.pending_notifications(pairwise_uid, limit)
+
+    def set_booking_schedule(self, product_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        return self.booking.set_schedule(product_id, body)
+
+    def booking_schedule(self, product_id: str) -> Dict[str, Any]:
+        schedule = self.booking.schedule(product_id)
+        if schedule is None:
+            raise StoreError(404, "schedule_missing",
+                             "no schedule for product %r" % product_id)
+        return schedule
+
+    def booking_slots(self, product_id: str, *, from_ms: Optional[int] = None,
+                      days: int = 14, limit: int = 120) -> Dict[str, Any]:
+        return self.booking.slots(product_id, from_ms=from_ms, days=days, limit=limit)
+
+    def claim_gift_card(self, claim_secret: Any, pairwise_uid: Any) -> Dict[str, Any]:
+        return self.giftcards.claim(claim_secret, pairwise_uid)
+
+    def gift_card(self, card_id: str) -> Dict[str, Any]:
+        row = self.db.query_one(
+            "SELECT * FROM store_gift_cards WHERE card_id = ?", (card_id,))
+        if row is None:
+            raise StoreError(404, "gift_card_unknown", "no such gift card")
+        return self.giftcards.card_view(row)
+
+    def gift_cards(self, *, status: Optional[str] = None,
+                   limit: int = 100) -> List[Dict[str, Any]]:
+        return self.giftcards.list_cards(status=status, limit=limit)
 
     # ── buyer-side reads ────────────────────────────────────────────────────
 
@@ -732,6 +1085,29 @@ class TradingEngine:
             "INSERT INTO store_order_events (order_id, from_status, to_status, detail,"
             " created_at_ms) VALUES (?, ?, ?, ?, ?)",
             (order_id, from_status, to_status, str(detail or "")[:500], self.clock()),
+        )
+
+    def _after_paid(self, conn: sqlite3.Connection, order_id: str,
+                    order: Dict[str, Any]) -> None:
+        """A paid booking earns its one-time check-in credential, via the outbox.
+
+        The token rides the anonymous notification queue instead of any phone
+        or e-mail: the buyer pulls it with the same ``pairwise_uid`` the order
+        was placed under, and only its SHA-256 stays in the database.
+        """
+        if str(order["fulfillment"]) != "booking":
+            return
+        hold = self.booking.active_hold_for(conn, order_id)
+        if hold is None:
+            return
+        token = self.booking.mint_checkin_token(
+            order_id, expires_at_ms=int(hold["end_at_ms"]) + 86_400_000)
+        self.booking.notify(
+            str(order["pairwise_uid"]), "booking_checkin", order_id=order_id,
+            payload={"order_id": order_id, "slot_id": hold["slot_id"],
+                     "start_at_ms": int(hold["start_at_ms"]),
+                     "end_at_ms": int(hold["end_at_ms"]),
+                     "checkin_token": token},
         )
 
     @staticmethod

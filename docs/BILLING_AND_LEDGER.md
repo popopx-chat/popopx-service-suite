@@ -6,6 +6,8 @@
 
 Status: Phase 2 delivery (2026-12-12). Describes `app.billing_service.PlatformLedger`
 and its six `/api/v1/ledger/*` routes, and the store orders that move through it.
+Phase 2.5 adds the three `gift_card_*` kinds and the `giftcard:<card_id>`
+wallet namespace described below.
 
 ## 0. The one-paragraph honesty statement
 
@@ -52,7 +54,7 @@ wallet: a store order with billing on and no wallet is refused
 
 ## 3. Double-entry invariants
 
-Five transaction kinds, every one a balanced two-entry transaction:
+Eight transaction kinds, every one a balanced two-entry transaction:
 
 | kind | debit | credit |
 | --- | --- | --- |
@@ -61,6 +63,19 @@ Five transaction kinds, every one a balanced two-entry transaction:
 | `capture` | `wallet:<id>:held` | `platform:revenue` |
 | `release` | `wallet:<id>:held` | `wallet:<id>:available` |
 | `refund` | `platform:revenue` | `wallet:<id>` |
+| `gift_card_issue` | `platform:issuance` | `giftcard:<card_id>` |
+| `gift_card_redeem` | `giftcard:<card_id>` | `platform:revenue` |
+| `gift_card_refund` | `platform:revenue` | `giftcard:<card_id>` |
+
+The `giftcard:<card_id>` wallet is the ledger-side mirror of a bearer gift
+card's balance; the card row in `store_gift_cards` and its movement log are
+written in the same transaction as these ledger entries. The namespace is an
+opaque string like any wallet id — nothing about it is spendable across
+stores. `gift_card_refund` requires the same order's `gift_card_redeem` to
+already exist, and redemption itself is a conditional decrement that cannot
+take a card below zero (`insufficient_card_balance`). Card rows are written
+even with `POPOPX_COMMERCIAL_BILLING=0`, so a card's balance is consistent in
+both billing modes.
 
 Guarantees, each enforced by code and asserted by tests:
 
@@ -72,10 +87,12 @@ Guarantees, each enforced by code and asserted by tests:
   `verify_chain()` recomputation walks the whole chain. `summary().chain_valid`
   is that walk.
 - **Idempotency**: every transaction has an `idempotency_key`
-  (`grant:<caller key>`, `reserve|capture|release|refund:<order_id>`). A retry
-  with the same key and same (wallet, kind, amount) returns
-  `{"created": false, "transaction": …}` — the first booking, not a second.
-  The same key with different facts is `idempotency_conflict`.
+  (`grant:<caller key>`, `reserve|capture|release|refund:<order_id>`,
+  `gift_card_issue:<card_id>`, `gift_card_redeem:<order_id>`,
+  `gift_card_refund:<order_id>`). A retry with the same key and same
+  (wallet, kind, amount) returns `{"created": false, "transaction": …}` — the
+  first booking, not a second. The same key with different facts is
+  `idempotency_conflict`.
 - **Ordering**: `capture` requires the order's `reserve`; `refund` requires the
   `capture`; `release` refuses after capture (`already_captured` — refund
   instead) and `capture` refuses after release (`already_released`). Retrying
@@ -95,6 +112,9 @@ so a later product price change cannot rewrite what an order was charged.
 | `POST …/admin/orders/{id}/pay` | `capture` | reserved −= total; revenue += total |
 | `POST …/cancel` (authorized only) | `release` | reserved −= total; available += total |
 | `POST …/refund` | `refund` | revenue −= total; available += total |
+| card fulfilment (any billing mode) | `gift_card_issue` | `giftcard:<id>` += denomination |
+| `POST …/pay-gift-card` | `gift_card_redeem` | `giftcard:<id>` −= total; revenue += total |
+| cancel/refund of a card-paid order | `gift_card_refund` | revenue −= total; `giftcard:<id>` += total |
 
 Failure mapping for the store surface: unknown wallet →
 `402 quota_wallet_missing`; conditional reserve failure → `402
@@ -131,6 +151,10 @@ both modes.
 - Not a replacement for provider reconciliation: the provider's own signed
   events remain the authority for whether a *payment* happened; the ledger
   records what this instance granted and consumed.
+- Gift-card balances are **prepaid store credit inside one merchant's closed
+  loop**, not stored value, e-money or a bearer negotiable instrument outside
+  this instance: valid only at the issuing `store_id`, spendable only by the
+  claiming uid, with no cash-out and no cross-store redemption path.
 - `balanced == true` and `chain_valid == true` prove internal consistency of
   the rows, not external solvency or correctness of the amounts granted.
 
@@ -143,4 +167,7 @@ the store coupling is asserted end-to-end in
 `(5000, 0)` with `balanced`/`chain_valid` true, a second refund is idempotent;
 on the billing-off node the same flow books zero transactions and reports
 `voucher-compatible`. The default-off behaviour is therefore a test, not a
-comment.
+comment. `gateway/tests/test_booking_gift_cards.py` adds the gift-card leg:
+issue → redeem → restore keeps `giftcard:<card_id>` equal to the card row's
+balance at every step, the card-paid order's quota reserve is released, and
+`summary()` stays `balanced` / `chain_valid` after the refund.

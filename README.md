@@ -74,8 +74,8 @@ popopx-service-suite/
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
   text appended (`gateway/app/main.py:3832`). What a standard-library-only machine *can* do is
-  run 48 of the 51 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3621 checks across 48 groups** figure below is, and it is
+  run 50 of the 53 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3669 checks across 50 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -994,6 +994,26 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   never echoed; the merchant reveals it exactly once
   (`POST /api/v1/store/admin/orders/{order_id}/address/reveal`), and the public order view only
   ever says `address_received` / `address_revealed`.
+- **Booking (Phase 2.5)**: a `booking` product owns a weekly schedule
+  (`GET/PUT …/admin/products/{product_id}/schedule`: weekday windows, duration, buffer,
+  capacity, cancel cutoff). `GET /api/v1/store/catalog/{product_id}/slots` derives the slots
+  and their remaining capacity; a booking quote carries `start_at_ms`, and the seat is held by
+  an atomic capacity check plus hold insert (`store_booking_holds`, TTL
+  `POPOPX_STORE_BOOKING_HOLD_SECONDS`, default 600 s) inside one `BEGIN IMMEDIATE`
+  transaction, so two buyers can never both win the last seat. Expired holds are recycled
+  lazily on the next slot read. Reschedule is all-or-nothing and reissues the check-in
+  credential; a policy cancel (`cancel_window_closed` inside the cutoff) releases the seat and
+  refunds (ledger `refund`; card restore when paid by gift card). Check-in stays zero-PII: the
+  buyer pulls a one-shot credential via `GET /api/v1/store/notifications` and the merchant
+  consumes it at `POST …/admin/checkin` — no phone, email or address anywhere.
+- **Bearer gift cards (Phase 2.5)**: a `gift_card` product fulfils as single-merchant store
+  credit. The merchant signs the card record (`popopx.store.giftcard.v1`), stores only the
+  SHA-256 of the `pxgc1.` claim secret (the plaintext leaves once, in the sealed delivery), and
+  claiming binds the card to a `pairwise_uid` while burning the secret.
+  `POST …/orders/{order_id}/pay-gift-card` spends it with a strict balance ≥ total check; the
+  card balance mirrors the `giftcard:<card_id>` ledger wallet (`gift_card_issue` /
+  `gift_card_redeem` / `gift_card_refund`), cancelling restores it, and the card is valid only
+  at the issuing store — not currency, no cash-out, no cross-store redemption.
 - **Payment**: provider configuration (`sandbox` / `btcpay` / `webhook`) is written once
   through the admin route and the webhook secret is vault-sealed, never echoed.
   `POST /api/v1/store/payment/callback` authenticates with the provider's
@@ -1022,27 +1042,36 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   (a different key for the same `store_id` is `409 key_pinned`), a node cannot list itself
   (`409 self_ingest_refused`), and same-key refreshes update in place.
   `GET /api/v1/directory/stores` / `…/{store_id}` serve only those signed summaries.
-- **Storage**: `PRAGMA user_version` moves 8 → 9. Seventeen additive tables: eleven
+- **Storage**: `PRAGMA user_version` moves 8 → 10. v9 added seventeen tables: eleven
   `store_*` (identity, profile, products, inventory, inventory movements, quotes, orders,
   order events, refunds, payment config, MCP audit), `directory_stores`, and five `ledger_*`
-  (wallets, transactions, entries, pricing snapshots, refund records). Existing rows untouched.
-- **Console**: 开放生态 → 「线上店铺与账本」 covers all 37 routes — profile and products,
-  the buyer drill (quote → signed order → pay → fulfil → one-shot delivery), payment config,
-  the directory, and the ledger views. Every call is declared in the console API table, so the
-  drift gate covers them like every other route.
+  (wallets, transactions, entries, pricing snapshots, refund records). v10 adds six booking/
+  gift-card tables (schedules, holds, cards, card movements, notifications, check-in tokens)
+  and rebuilds the four tables whose CHECK vocabularies widen (product kind, quote/order
+  fulfilment, ledger kinds) — the documented SQLite table-rebuild procedure, with
+  `foreign_key_check` before COMMIT and the ledger hash chain untouched. Existing rows kept.
+- **Console**: 开放生态 → 「线上店铺与账本」 covers all 48 routes — profile and products,
+  the buyer drill (quote → signed order → pay → fulfil → one-shot delivery), the booking
+  schedule/slots/check-in and gift-card section, payment config, the directory, and the
+  ledger views. Every call is declared in the console API table, so the drift gate covers
+  them like every other route.
 - **Tests**: `gateway/tests/test_federated_store.py` (13 cases) builds **two independent
   Gateways over separate SQLite files** in one process (node A voucher-mode, node B
   billing-on) and walks E2E A/B/C over real HTTP: manifest signing/verification both ways,
   tamper/self-ingest/key-pinning refusals, physical database isolation; an anonymous buyer
   comparing both nodes' signed quotes, cross-node signature rejection, atomic reservation,
   ledger reserve→capture and one-shot delivery; tampered amount, expired quote persistence,
-  refund (inventory restored, ledger reversed, second refund idempotent) and cancel. The
-  commerce self-test groups (ed25519 15/12, storefront 24, trading 35, directory 6, mcp 12)
-  run on both tiers.
+  refund (inventory restored, ledger reversed, second refund idempotent) and cancel.
+  `gateway/tests/test_booking_gift_cards.py` (7 cases) adds the Phase 2.5 E2E set: the
+  capacity-1 race and lazy hold recycling, atomic reschedule with policy cancel (seat
+  restored, ledger `refund`), claim → partial redemption → restore across card and ledger,
+  tampered and cross-store card refusals, the one-shot anonymous check-in credential and the
+  admin auth boundary. The seven commerce groups (ed25519 15/12, storefront 24, trading 35,
+  booking 27, giftcards 18, directory 6, mcp 12) run on both tiers.
 
 ## API overview
 
-220 routes. The 150 declared in this file's tree are printed by
+231 routes. The 161 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1068,13 +1097,15 @@ lookup and the result callback. This batch adds eight: the bare heartbeat
 `POST /api/v1/pap/heartbeat`, the pull pair `POST /api/v1/pap/lease` and `POST
 /api/v1/pap/tasks/{task_id}/ack`, the four root-only agent-credential routes (list, mint,
 revoke, audit) and the signed-approval mint `POST /api/v1/compute/approvals`. The store-node
-batch adds thirty-seven: thirteen public routes (catalog, identity, signed manifest, quote,
+batch adds forty-eight: twenty public routes (catalog, identity, signed manifest, quote,
 order create/get, one-shot delivery, address submit, the provider callback, the MCP endpoint,
-and the three directory paths), eighteen admin routes (profile, products ×5, orders ×4 plus
-events/pay/fulfill/refund/cancel, address reveal, payment config ×2, summary) and the six
-`/api/v1/ledger/*` routes. Twenty-two
+the three directory paths, and Phase 2.5's seven: slots, gift-card claim/get, reschedule,
+buyer cancel, pay-gift-card and notifications), twenty-two admin routes (profile, products ×5,
+schedules ×2, orders ×4 plus events/pay/fulfill/refund/cancel, address reveal, check-in,
+gift cards, payment config ×2, summary) and the six
+`/api/v1/ledger/*` routes. Twenty-nine
 routes are public: the two catalog
-`GET`s, the thirteen store/directory entries (anonymous pairwise trade, one-shot delivery,
+`GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
 with the provider's HMAC (no admin token), and the other five are pages, health, and the
 device-signed and workflow-token entries.
@@ -1125,15 +1156,19 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (75 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (77 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
-orchestrator wins). This batch added two: `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS` (default `0`;
+orchestrator wins). The PAP batch added two: `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS` (default `0`;
 metadata/link-local destinations stay refused even when it is `1`) and
 `POPOPX_COMPUTE_APPROVAL_KEY` (empty derives the approval HMAC key from the admin token, so
 minted approvals stay verifiable across restarts and workers; set it only to decouple the
-two).
+two). The store batch adds five: `POPOPX_COMMERCIAL_BILLING` (default `0` =
+voucher-compatible mode), `POPOPX_STORE_QUOTE_TTL_SECONDS`,
+`POPOPX_STORE_APPROVAL_KEY` (empty derives from the admin token), and Phase 2.5's
+`POPOPX_STORE_BOOKING_HOLD_SECONDS` (default 600, range 30–86400) and
+`POPOPX_STORE_GIFT_CARD_TTL_DAYS` (default 365, range 1–3650).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
@@ -1158,7 +1193,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 51 groups in total, run in one command:
+Every module ships a `self_test()`; 53 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1172,12 +1207,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-12
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **3621 checks across 48 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **3669 checks across 50 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measured **3903 checks across 51 groups**, and the
+`gateway/requirements.txt` installed measures **3951 checks across 53 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1192,17 +1227,22 @@ with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
-`3621 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 3903`. The protocol layer is the same
+`3669 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 3951`. The Phase 2.5 batch adds the
+same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
+tamper assertion now flips the signature's first character and proves it changed —,
+`commerce.booking` 27, `commerce.giftcards` 18). The protocol layer is the same
 317 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-12-12 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **3903 checks across 51 groups, exit 0** with the wheels installed
-and **3621 / 48** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+3.9.6 (fastapi 0.128.8): **3951 checks across 53 groups, exit 0** with the wheels installed
+and **3669 / 50** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
-The five store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
-`commerce.storefront` (24), `commerce.trading` (35), `commerce.directory` (6) and
+The seven store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
+`commerce.storefront` (24), `commerce.trading` (35), `commerce.booking` (27),
+`commerce.giftcards` (18), `commerce.directory` (6) and
 `commerce.mcp` (12); manifest signing/verification, atomic reservation, the quote →
-approval → order state machine, one-shot delivery/address seals and the JSON-RPC tool
+approval → order state machine, slot capacity under one transaction, the gift-card
+claim/redeem/restore lifecycle, one-shot delivery/address seals and the JSON-RPC tool
 surface are executable assertions on both tiers.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
@@ -1354,8 +1394,8 @@ carries no body or URL.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 51 groups green, no SKIPPED (3903 here)
-../.venv/bin/python -m pytest                                # 284 passed across 21 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 51, federated store E2E 13
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 53 groups green, no SKIPPED (3951 here)
+../.venv/bin/python -m pytest                                # 293 passed across 22 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 53, federated store E2E 13, booking+gift cards 7
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1365,11 +1405,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 51 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3903 checks passed across 51 groups` with no
-  `group(s) skipped`, and pytest `284 passed`.
+  requires the self-test line `3951 checks passed across 53 groups` with no
+  `group(s) skipped`, and pytest `293 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3621 checks passed across 48 groups` with exactly 3 named SKIPPED groups
+  `3669 checks passed across 50 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).
