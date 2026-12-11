@@ -101,7 +101,10 @@ does not claim to.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
+import secrets
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -1515,6 +1518,370 @@ def _clamped(limit: int) -> int:
     return min(value, LEDGER_LIMIT_MAX)
 
 
+# ───────────────────── double-entry platform ledger ────────────────────────
+#
+# The v1 POPX-CP engine above mutates one running balance. This second engine
+# is the immutable bookkeeping the store node needs: a wallet has
+# *available* and *held* halves, every movement is a transaction with two
+# balancing entries, transactions are chained by SHA-256, and the rows are
+# append-only by trigger. Reserve → Capture → Refund moves money through the
+# held half so a cancelled order returns it and a refund reverses a captured
+# one — with the same idempotency-key discipline as the v1 engine, because an
+# HTTP retry must never book a second movement.
+
+_GENESIS_HASH = "0" * 64
+
+
+class LedgerError(Exception):
+    """A refusal from :class:`PlatformLedger`, named by code."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail or code
+        super().__init__("%s: %s" % (code, self.detail))
+
+
+_WALLET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_\-]{2,127}$")
+
+
+class PlatformLedger:
+    """Immutable double-entry ledger in integer minor units.
+
+    Wallets carry ``available_minor`` (spendable) and ``reserved_minor``
+    (held by an order that has not settled). The five transaction kinds and
+    their entries:
+
+    =========  ======================================  =====================
+    kind       debit                                   credit
+    =========  ======================================  =====================
+    grant      platform:issuance                       wallet:<id>
+    reserve    wallet:<id>:available                    wallet:<id>:held
+    capture    wallet:<id>:held                         platform:revenue
+    release    wallet:<id>:held                         wallet:<id>:available
+    refund     platform:revenue                         wallet:<id>
+    =========  ======================================  =====================
+
+    ``capture`` requires a ``reserve`` for the same order; ``refund``
+    requires the ``capture``. Idempotency keys are the standard
+    ``<kind>:<order_id>`` (a grant takes the caller's key), so every retry
+    answers the first transaction instead of booking another.
+    """
+
+    def __init__(self, db: Database, *, clock: Callable[[], int] = now_ms) -> None:
+        self.db = db
+        self.clock = clock
+
+    # ── wallets ─────────────────────────────────────────────────────────────
+
+    def wallet(self, wallet_id: str) -> Optional[Dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM ledger_wallets WHERE wallet_id = ?", (wallet_id,))
+        return dict(row) if row is not None else None
+
+    def wallets(self, limit: int = 100) -> List[Dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM ledger_wallets ORDER BY created_at_ms DESC, wallet_id LIMIT ?",
+            (_clamped(limit),),
+        )
+        return [dict(row) for row in rows]
+
+    def ensure_wallet(self, wallet_id: str, *, owner: str, currency: str) -> Dict[str, Any]:
+        """Create-or-return; a reused id with a different owner/currency is refused."""
+        if not isinstance(wallet_id, str) or not _WALLET_ID.match(wallet_id):
+            raise LedgerError("invalid_wallet_id", "wallet_id must match [A-Za-z0-9:_-]{3,128}")
+        if not owner or not currency:
+            raise LedgerError("invalid_wallet", "owner and currency are required")
+        ts = self.clock()
+        try:
+            with self.db.transaction():
+                self.db.execute(
+                    "INSERT INTO ledger_wallets (wallet_id, owner, currency, available_minor,"
+                    " reserved_minor, created_at_ms, updated_at_ms) VALUES (?, ?, ?, 0, 0, ?, ?)",
+                    (wallet_id, owner, currency, ts, ts),
+                )
+        except sqlite3.IntegrityError:
+            existing = self.wallet(wallet_id)
+            if existing is None:
+                raise
+            if existing["owner"] != owner or existing["currency"] != currency:
+                raise LedgerError(
+                    "wallet_conflict",
+                    "wallet %r already belongs to owner %r in %s"
+                    % (wallet_id, existing["owner"], existing["currency"]),
+                ) from None
+            return existing
+        created = self.wallet(wallet_id)
+        assert created is not None
+        return created
+
+    # ── transactions ────────────────────────────────────────────────────────
+
+    def grant(self, wallet_id: str, amount_minor: int, *, idempotency_key: str,
+              detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        key = _text(idempotency_key, "idempotency_key")
+        return self._txn(
+            kind="grant", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id="", idempotency_key=key, detail=detail,
+            apply=lambda conn, wallet, ts: conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " updated_at_ms = ? WHERE wallet_id = ?",
+                (amount_minor, ts, wallet_id),
+            ),
+            entries=[("platform:issuance", "debit"), ("wallet:%s" % wallet_id, "credit")],
+        )
+
+    def reserve(self, wallet_id: str, amount_minor: int, *, order_id: str,
+                currency: str, detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor - ?,"
+                " reserved_minor = reserved_minor + ?, updated_at_ms = ?"
+                " WHERE wallet_id = ? AND available_minor >= ?",
+                (amount_minor, amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError(
+                    "insufficient_funds",
+                    "wallet %r has %d available, %d requested"
+                    % (wallet_id, wallet["available_minor"], amount_minor),
+                )
+
+        return self._txn(
+            kind="reserve", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="reserve:%s" % order_id, detail=detail,
+            apply=apply,
+            entries=[("wallet:%s:available" % wallet_id, "debit"),
+                     ("wallet:%s:held" % wallet_id, "credit")],
+        )
+
+    def capture(self, wallet_id: str, amount_minor: int, *, order_id: str,
+                currency: str) -> Dict[str, Any]:
+        self._require("reserve", order_id)
+        if self._find_txn("release:%s" % order_id) is not None:
+            raise LedgerError("already_released", "order %r was released, not captured" % order_id)
+        if self._find_txn("capture:%s" % order_id) is None:
+            self._require_not_short(wallet_id, amount_minor)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET reserved_minor = reserved_minor - ?,"
+                " updated_at_ms = ? WHERE wallet_id = ? AND reserved_minor >= ?",
+                (amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError("insufficient_reserved", "wallet %r holds %d, %d requested"
+                                  % (wallet_id, wallet["reserved_minor"], amount_minor))
+
+        return self._txn(
+            kind="capture", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="capture:%s" % order_id,
+            apply=apply,
+            entries=[("wallet:%s:held" % wallet_id, "debit"), ("platform:revenue", "credit")],
+        )
+
+    def release(self, wallet_id: str, amount_minor: int, *, order_id: str,
+                currency: str) -> Dict[str, Any]:
+        self._require("reserve", order_id)
+        if self._find_txn("capture:%s" % order_id) is not None:
+            raise LedgerError("already_captured", "order %r was captured; refund it instead" % order_id)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " reserved_minor = reserved_minor - ?, updated_at_ms = ?"
+                " WHERE wallet_id = ? AND reserved_minor >= ?",
+                (amount_minor, amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError("insufficient_reserved", "wallet %r holds %d, %d requested"
+                                  % (wallet_id, wallet["reserved_minor"], amount_minor))
+
+        return self._txn(
+            kind="release", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="release:%s" % order_id,
+            apply=apply,
+            entries=[("wallet:%s:held" % wallet_id, "debit"),
+                     ("wallet:%s:available" % wallet_id, "credit")],
+        )
+
+    def refund(self, wallet_id: str, amount_minor: int, *, order_id: str,
+               currency: str, reason: str = "") -> Dict[str, Any]:
+        self._require("capture", order_id)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " updated_at_ms = ? WHERE wallet_id = ?",
+                (amount_minor, ts, wallet_id),
+            )
+
+        def extra(conn: sqlite3.Connection, txn_id: str, ts: int) -> None:
+            conn.execute(
+                "INSERT OR IGNORE INTO ledger_refund_records (refund_id, txn_id, order_id,"
+                " amount_minor, currency, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                ("rf_%s" % order_id, txn_id, order_id, amount_minor, currency, ts),
+            )
+
+        return self._txn(
+            kind="refund", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=order_id, idempotency_key="refund:%s" % order_id,
+            detail={"reason": reason} if reason else None,
+            apply=apply, extra=extra,
+            entries=[("platform:revenue", "debit"), ("wallet:%s" % wallet_id, "credit")],
+        )
+
+    def transactions(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM ledger_transactions ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            (_clamped(limit), max(0, int(offset))),
+        )
+        return [dict(row) for row in rows]
+
+    def entries(self, txn_id: str) -> List[Dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM ledger_entries WHERE txn_id = ? ORDER BY entry_id", (txn_id,)
+        )
+        return [dict(row) for row in rows]
+
+    def summary(self) -> Dict[str, Any]:
+        debits = int(self.db.scalar("SELECT COALESCE(SUM(amount_minor), 0) FROM ledger_entries"
+                                    " WHERE direction = 'debit'") or 0)
+        credits = int(self.db.scalar("SELECT COALESCE(SUM(amount_minor), 0) FROM ledger_entries"
+                                     " WHERE direction = 'credit'") or 0)
+        return {
+            "transactions": int(self.db.scalar("SELECT COUNT(*) FROM ledger_transactions") or 0),
+            "wallets": int(self.db.scalar("SELECT COUNT(*) FROM ledger_wallets") or 0),
+            "debits_minor": debits,
+            "credits_minor": credits,
+            "balanced": debits == credits,
+            "chain_valid": self.verify_chain(),
+        }
+
+    def verify_chain(self) -> bool:
+        """Recompute every transaction hash and its link to the previous one."""
+        try:
+            rows = self.db.query("SELECT * FROM ledger_transactions ORDER BY rowid")
+            previous = _GENESIS_HASH
+            for row in rows:
+                entries = [
+                    [str(e["account"]), str(e["direction"])]
+                    for e in self.db.query(
+                        "SELECT account, direction FROM ledger_entries WHERE txn_id = ?"
+                        " ORDER BY entry_id", (row["txn_id"],))
+                ]
+                core = self._core(row, entries)
+                expected = hashlib.sha256(
+                    (previous + "|" + _dumps(core)).encode("utf-8")
+                ).hexdigest()
+                if row["prev_hash"] != previous or row["entry_hash"] != expected:
+                    return False
+                previous = str(row["entry_hash"])
+            return True
+        except Exception:  # noqa: BLE001 — a broken chain must be False, not a 500
+            return False
+
+    # ── internals ───────────────────────────────────────────────────────────
+
+    def _find_txn(self, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        row = self.db.query_one(
+            "SELECT * FROM ledger_transactions WHERE idempotency_key = ?", (idempotency_key,)
+        )
+        return dict(row) if row is not None else None
+
+    def _require(self, kind: str, order_id: str) -> None:
+        if self._find_txn("%s:%s" % (kind, order_id)) is None:
+            raise LedgerError("%s_required" % kind,
+                              "order %r has no %s transaction" % (order_id, kind))
+
+    def _require_not_short(self, wallet_id: str, amount_minor: int) -> None:
+        wallet = self.wallet(wallet_id)
+        if wallet is None:
+            raise LedgerError("unknown_wallet", "wallet %r does not exist" % wallet_id)
+        if int(wallet["reserved_minor"]) < amount_minor:
+            raise LedgerError("insufficient_reserved",
+                              "wallet %r holds %d, %d requested"
+                              % (wallet_id, wallet["reserved_minor"], amount_minor))
+
+    def _core(self, row: sqlite3.Row, entries: List[List[str]]) -> Dict[str, Any]:
+        return {
+            "txn_id": row["txn_id"],
+            "wallet_id": row["wallet_id"],
+            "kind": row["kind"],
+            "idempotency_key": row["idempotency_key"],
+            "amount_minor": int(row["amount_minor"]),
+            "currency": row["currency"],
+            "order_id": row["order_id"],
+            "created_at_ms": int(row["created_at_ms"]),
+            "prev_hash": row["prev_hash"],
+            "entries": entries,
+        }
+
+    def _txn(self, *, kind: str, wallet_id: str, amount_minor: int, order_id: str,
+             idempotency_key: str, apply: Callable[..., None],
+             entries: List[Tuple[str, str]], detail: Optional[Dict[str, Any]] = None,
+             extra: Optional[Callable[..., None]] = None) -> Dict[str, Any]:
+        if isinstance(amount_minor, bool) or not isinstance(amount_minor, int) or amount_minor <= 0:
+            raise LedgerError("invalid_amount", "amount must be a positive integer, got %r" % (amount_minor,))
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM ledger_transactions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                if (existing["wallet_id"] != wallet_id or existing["kind"] != kind
+                        or int(existing["amount_minor"]) != amount_minor):
+                    raise LedgerError(
+                        "idempotency_conflict",
+                        "key %r already names a different transaction" % idempotency_key,
+                    )
+                return {"created": False, "transaction": dict(existing)}
+            wallet_row = conn.execute(
+                "SELECT * FROM ledger_wallets WHERE wallet_id = ?", (wallet_id,)
+            ).fetchone()
+            if wallet_row is None:
+                raise LedgerError("unknown_wallet", "wallet %r does not exist" % wallet_id)
+            wallet = dict(wallet_row)
+            currency = str(wallet["currency"])
+            previous_row = conn.execute(
+                "SELECT entry_hash FROM ledger_transactions ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            previous = str(previous_row[0]) if previous_row is not None else _GENESIS_HASH
+            ts = self.clock()
+            apply(conn, wallet, ts)
+            txn_id = "txn_%s" % secrets.token_hex(12)
+            core = {
+                "txn_id": txn_id,
+                "wallet_id": wallet_id,
+                "kind": kind,
+                "idempotency_key": idempotency_key,
+                "amount_minor": amount_minor,
+                "currency": currency,
+                "order_id": order_id,
+                "created_at_ms": ts,
+                "prev_hash": previous,
+                "entries": [[account, direction] for account, direction in entries],
+            }
+            entry_hash = hashlib.sha256((previous + "|" + _dumps(core)).encode("utf-8")).hexdigest()
+            conn.execute(
+                "INSERT INTO ledger_transactions (txn_id, wallet_id, kind, idempotency_key,"
+                " amount_minor, currency, order_id, prev_hash, entry_hash, detail_json,"
+                " created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (txn_id, wallet_id, kind, idempotency_key, amount_minor, currency, order_id,
+                 previous, entry_hash, _dumps(detail or {}), ts),
+            )
+            for account, direction in entries:
+                conn.execute(
+                    "INSERT INTO ledger_entries (txn_id, account, direction, amount_minor,"
+                    " currency, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                    (txn_id, account, direction, amount_minor, currency, ts),
+                )
+            if extra is not None:
+                extra(conn, txn_id, ts)
+            created = conn.execute(
+                "SELECT * FROM ledger_transactions WHERE txn_id = ?", (txn_id,)
+            ).fetchone()
+            return {"created": True, "transaction": dict(created)}
+
+
 # ───────────────────────────── self-test ─────────────────────────────
 #
 # This suite runs without the ``cryptography`` wheel, which is the point of the
@@ -2206,6 +2573,133 @@ def self_test() -> List[str]:
         stop = threading.Event()
         check("the_engine_holds_no_lock_of_its_own", not any(isinstance(v, type(threading.Lock())) for v in vars(hot).values()))
         stop.set()
+
+        # ── the v9 double-entry platform ledger ─────────────────────────────
+        def ledger_refuses(name: str, expected: str, call: Any) -> None:
+            try:
+                call()
+            except LedgerError as exc:
+                if exc.code != expected:
+                    raise AssertionError(
+                        "billing self_test: %s raised %r, expected %r"
+                        % (name, exc.code, expected)
+                    ) from exc
+                checks.append(name)
+                return
+            except Exception as exc:  # noqa: BLE001
+                raise AssertionError(
+                    "billing self_test: %s raised %s (%s), expected LedgerError(%s)"
+                    % (name, type(exc).__name__, exc, expected)
+                ) from exc
+            raise AssertionError("billing self_test: %s did not refuse with %r" % (name, expected))
+
+        ledger_db = Database(Path(root) / "platform-ledger.db")
+        try:
+            ledger = PlatformLedger(ledger_db)
+            wallet = ledger.ensure_wallet("quota:pw_agent", owner="pw_agent", currency="USD")
+            check("the_wallet_starts_empty",
+                  wallet["available_minor"] == 0 and wallet["reserved_minor"] == 0)
+            ledger_refuses("a_short_wallet_id_is_refused", "invalid_wallet_id",
+                           lambda: ledger.ensure_wallet("x", owner="o", currency="USD"))
+            check("re_ensuring_a_wallet_returns_it", ledger.ensure_wallet(
+                "quota:pw_agent", owner="pw_agent", currency="USD")["wallet_id"] == "quota:pw_agent")
+            ledger_refuses("a_wallet_reused_by_another_owner_is_refused", "wallet_conflict",
+                           lambda: ledger.ensure_wallet("quota:pw_agent", owner="someone", currency="USD"))
+
+            first = ledger.grant("quota:pw_agent", 100, idempotency_key="g1")
+            check("a_grant_lands_in_available",
+                  first["created"] is True and ledger.wallet("quota:pw_agent")["available_minor"] == 100)
+            retry = ledger.grant("quota:pw_agent", 100, idempotency_key="g1")
+            check("a_retried_grant_books_once",
+                  retry["created"] is False and ledger.wallet("quota:pw_agent")["available_minor"] == 100)
+            ledger_refuses("a_key_reused_for_another_amount_is_a_conflict", "idempotency_conflict",
+                           lambda: ledger.grant("quota:pw_agent", 999, idempotency_key="g1"))
+
+            reserved = ledger.reserve("quota:pw_agent", 30, order_id="o1", currency="USD")
+            check("a_reserve_moves_available_to_held",
+                  reserved["created"] is True
+                  and ledger.wallet("quota:pw_agent")["available_minor"] == 70
+                  and ledger.wallet("quota:pw_agent")["reserved_minor"] == 30)
+            check("a_retried_reserve_books_once",
+                  ledger.reserve("quota:pw_agent", 30, order_id="o1", currency="USD")["created"] is False)
+            ledger_refuses("an_unaffordable_reserve_is_refused", "insufficient_funds",
+                           lambda: ledger.reserve("quota:pw_agent", 80, order_id="o2", currency="USD"))
+            ledger_refuses("a_release_without_a_reserve_is_refused", "reserve_required",
+                           lambda: ledger.release("quota:pw_agent", 5, order_id="o9", currency="USD"))
+            ledger_refuses("a_refund_without_a_capture_is_refused", "capture_required",
+                           lambda: ledger.refund("quota:pw_agent", 30, order_id="o1", currency="USD"))
+
+            ledger.capture("quota:pw_agent", 30, order_id="o1", currency="USD")
+            captured = ledger.wallet("quota:pw_agent")
+            check("a_capture_consumes_the_held_half",
+                  captured["reserved_minor"] == 0 and captured["available_minor"] == 70)
+            check("a_retried_capture_books_once",
+                  ledger.capture("quota:pw_agent", 30, order_id="o1", currency="USD")["created"] is False)
+            ledger_refuses("a_release_after_capture_is_refused", "already_captured",
+                           lambda: ledger.release("quota:pw_agent", 30, order_id="o1", currency="USD"))
+
+            ledger.reserve("quota:pw_agent", 10, order_id="o3", currency="USD")
+            ledger.release("quota:pw_agent", 10, order_id="o3", currency="USD")
+            released = ledger.wallet("quota:pw_agent")
+            check("a_release_returns_the_held_half",
+                  released["reserved_minor"] == 0 and released["available_minor"] == 70)
+            ledger_refuses("a_capture_after_release_is_refused", "already_released",
+                           lambda: ledger.capture("quota:pw_agent", 10, order_id="o3", currency="USD"))
+
+            refunded = ledger.refund("quota:pw_agent", 30, order_id="o1", currency="USD", reason="self-test")
+            check("a_refund_restores_the_wallet",
+                  refunded["created"] is True and ledger.wallet("quota:pw_agent")["available_minor"] == 100)
+            check("a_retried_refund_books_once",
+                  ledger.refund("quota:pw_agent", 30, order_id="o1", currency="USD")["created"] is False)
+            check("one_refund_record_exists_per_order",
+                  ledger_db.scalar("SELECT COUNT(*) FROM ledger_refund_records WHERE order_id = 'o1'") == 1)
+
+            update_refused = delete_refused = False
+            try:
+                ledger_db.execute("UPDATE ledger_transactions SET amount_minor = 1 WHERE kind = 'grant'")
+            except sqlite3.IntegrityError:
+                update_refused = True
+            try:
+                ledger_db.execute("DELETE FROM ledger_entries")
+            except sqlite3.IntegrityError:
+                delete_refused = True
+            check("the_ledger_refuses_an_update", update_refused)
+            check("the_ledger_refuses_a_delete", delete_refused)
+
+            ledger_state = ledger.summary()
+            check("every_transaction_has_balancing_entries", ledger_state["balanced"] is True)
+            check("the_hash_chain_verifies", ledger_state["chain_valid"] is True)
+            check("the_ledger_counts_five_movements_plus_the_retry_safe_ones",
+                  ledger_state["transactions"] == 6)
+            check("entries_come_back_per_transaction",
+                  len(ledger.entries(refunded["transaction"]["txn_id"])) == 2)
+
+            hot_ledger_db = Database(Path(root) / "platform-ledger-hot.db")
+            try:
+                hot_ledger = PlatformLedger(hot_ledger_db)
+                hot_ledger.ensure_wallet("quota:pw_hot", owner="pw_hot", currency="USD")
+                hot_ledger.grant("quota:pw_hot", 50, idempotency_key="hot-grant")
+                outcomes: List[str] = []
+
+                def _race(worker: int) -> None:
+                    try:
+                        hot_ledger.reserve("quota:pw_hot", 10, order_id="hot-%d" % worker, currency="USD")
+                        outcomes.append("ok")
+                    except LedgerError as exc:
+                        outcomes.append(exc.code)
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(_race, range(8)))
+                check("concurrent_reserves_settle_exactly_five",
+                      sorted(outcomes) == ["insufficient_funds"] * 3 + ["ok"] * 5)
+                hot_wallet = hot_ledger.wallet("quota:pw_hot")
+                check("contention_never_drives_a_wallet_negative",
+                      hot_wallet["available_minor"] == 0 and hot_wallet["reserved_minor"] == 50)
+                check("the_contended_chain_still_verifies", hot_ledger.verify_chain() is True)
+            finally:
+                hot_ledger_db.close()
+        finally:
+            ledger_db.close()
     finally:
         shutil.rmtree(root, ignore_errors=True)
     return checks

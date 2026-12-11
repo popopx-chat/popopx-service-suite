@@ -73,9 +73,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3813`). What a standard-library-only machine *can* do is
-  run 43 of the 46 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3501 checks across 43 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3832`). What a standard-library-only machine *can* do is
+  run 48 of the 51 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3621 checks across 48 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -958,9 +958,91 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   audit-without-token rule. The self-test groups `app.pap` (66 with the crypto wheel / 58
   without) and `security.agent_identity` (27, wheel-free) run on both 3.9.6 and 3.11.18.
 
+## Self-hosted store node and the no-registration federation
+
+- **The model**: one merchant is one independently deployed `popopx-service-suite` instance —
+  its own SQLite file, its own Ed25519 merchant identity, its own payment configuration. Two
+  merchants share nothing but signed manifests; there is no central marketplace database and
+  no consumer account anywhere. A buyer is an opaque `pairwise_uid` the caller chooses, quoted,
+  ordered against, and never registered — the schema has no `users` table and there is no
+  email/phone/password route to create one. The full design, threat notes and refusal table
+  live in [`docs/FEDERATED_STORE_COMMERCE.md`](docs/FEDERATED_STORE_COMMERCE.md).
+- **Identity and manifest**: the first profile write mints a persistent Ed25519 identity
+  (private half vault-sealed at rest, public half at `GET /api/v1/store/identity`).
+  `GET /api/v1/store/manifest` returns canonical-JSON bytes, their signature and the public
+  key; `store_id` is derived from the key (`store_<24 hex>`), so a different key cannot claim
+  a listed id. The manifest carries name, URL, currency and product summaries only — no
+  orders, no buyer data.
+- **Products and inventory**: `POST/PUT /api/v1/store/admin/products*` upsert SKUs; stock
+  changes go through `POST …/{product_id}/stock` and leave an append-only
+  `store_inventory_movements` row. Order submission reserves stock with a single conditional
+  `UPDATE … WHERE on_hand - reserved >= ?`, so oversell is a state machine refusal, not a
+  race.
+- **Quotes → approval → orders (Module 2)**: `POST /api/v1/store/quote` snapshots price,
+  currency and terms into immutable signed bytes plus a one-shot `pxst1.` HMAC approval token
+  bound to the same terms (30–86400 s TTL, `POPOPX_STORE_QUOTE_TTL_SECONDS`).
+  `POST /api/v1/store/orders` verifies the merchant signature against the stored payload
+  byte-for-byte, checks the approval token, then transition the order
+  `quoted → pending_approval → authorized` with an event per step. A tampered amount is
+  `invalid_signature`, an expired quote is persisted as `expired` and answers `409
+  quote_expired`, a resubmission of the same quote returns `created: false` with the same
+  order, and another store's quote never verifies here.
+- **Zero-PII fulfilment**: digital deliveries are sealed through the vault; the buyer collects
+  the payload exactly once via `GET /api/v1/store/orders/{order_id}/delivery` (the seal is
+  wiped on read; a second pull is `409 already_delivered`, and `delivery_sha256` lets the
+  caller verify what it received). A physical order accepts `POST …/address`, sealed and
+  never echoed; the merchant reveals it exactly once
+  (`POST /api/v1/store/admin/orders/{order_id}/address/reveal`), and the public order view only
+  ever says `address_received` / `address_revealed`.
+- **Payment**: provider configuration (`sandbox` / `btcpay` / `webhook`) is written once
+  through the admin route and the webhook secret is vault-sealed, never echoed.
+  `POST /api/v1/store/payment/callback` authenticates with the provider's
+  `X-Popopx-Signature: t=<ms>,v1=<hex>` HMAC over the exact body bytes (300 s window); the
+  `sandbox` provider is an explicitly unsigned simulation for local flows. Settlement is
+  `POST …/pay` with the provider reference; replaying the same reference is idempotent and a
+  different one is `already_paid`. **No sandbox or internal event here is a fiat bank
+  settlement** — see the honest ledger note below.
+- **Ledger (Module 4, opt-in)**: with `POPOPX_COMMERCIAL_BILLING=1` an order also moves the
+  caller's quota wallet through the double-entry `PlatformLedger`
+  (`reserve → capture`, `release` on cancel, `refund` on refund), in integer minor units, with
+  an append-only hash chain (UPDATE/DELETE are blocked by triggers) and a pricing snapshot per
+  order. With the default `0` the same flow books **zero** ledger rows: the store runs in
+  voucher-compatible mode. The ledger is internal quota bookkeeping, not a bank or PSP
+  substitute — the exact guarantees and non-guarantees are in
+  [`docs/BILLING_AND_LEDGER.md`](docs/BILLING_AND_LEDGER.md).
+- **MCP (Module 1 surface)**: `POST /api/v1/store/mcp` speaks JSON-RPC 2.0
+  (`initialize`/`ping`/`tools/list`/`tools/call`) over five tools — `store.catalog.list`,
+  `store.quote.create`, `store.order.create`, `store.order.get`, `store.order.delivery` — so
+  an external agent drives the same engine as the console. Tool failures are `isError` results
+  with stable codes; `store_mcp_audit` records only tool name, the caller's pairwise uid,
+  ok/error code — never SKUs, prices or payloads. Tool schemas and a worked session:
+  [`docs/MCP_DEVELOPER_GUIDE.md`](docs/MCP_DEVELOPER_GUIDE.md).
+- **Directory (Module 3)**: `POST /api/v1/directory/stores` ingests another merchant's
+  *self-signed* manifest after verifying the envelope and signature; the entry pins the key
+  (a different key for the same `store_id` is `409 key_pinned`), a node cannot list itself
+  (`409 self_ingest_refused`), and same-key refreshes update in place.
+  `GET /api/v1/directory/stores` / `…/{store_id}` serve only those signed summaries.
+- **Storage**: `PRAGMA user_version` moves 8 → 9. Seventeen additive tables: eleven
+  `store_*` (identity, profile, products, inventory, inventory movements, quotes, orders,
+  order events, refunds, payment config, MCP audit), `directory_stores`, and five `ledger_*`
+  (wallets, transactions, entries, pricing snapshots, refund records). Existing rows untouched.
+- **Console**: 开放生态 → 「线上店铺与账本」 covers all 37 routes — profile and products,
+  the buyer drill (quote → signed order → pay → fulfil → one-shot delivery), payment config,
+  the directory, and the ledger views. Every call is declared in the console API table, so the
+  drift gate covers them like every other route.
+- **Tests**: `gateway/tests/test_federated_store.py` (13 cases) builds **two independent
+  Gateways over separate SQLite files** in one process (node A voucher-mode, node B
+  billing-on) and walks E2E A/B/C over real HTTP: manifest signing/verification both ways,
+  tamper/self-ingest/key-pinning refusals, physical database isolation; an anonymous buyer
+  comparing both nodes' signed quotes, cross-node signature rejection, atomic reservation,
+  ledger reserve→capture and one-shot delivery; tampered amount, expired quote persistence,
+  refund (inventory restored, ledger reversed, second refund idempotent) and cancel. The
+  commerce self-test groups (ed25519 15/12, storefront 24, trading 35, directory 6, mcp 12)
+  run on both tiers.
+
 ## API overview
 
-183 routes. The 113 declared in this file's tree are printed by
+220 routes. The 150 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -985,11 +1067,17 @@ root token. The PAP batch added five routes: register, the capability view, disp
 lookup and the result callback. This batch adds eight: the bare heartbeat
 `POST /api/v1/pap/heartbeat`, the pull pair `POST /api/v1/pap/lease` and `POST
 /api/v1/pap/tasks/{task_id}/ack`, the four root-only agent-credential routes (list, mint,
-revoke, audit) and the signed-approval mint `POST /api/v1/compute/approvals`. Nine
+revoke, audit) and the signed-approval mint `POST /api/v1/compute/approvals`. The store-node
+batch adds thirty-seven: thirteen public routes (catalog, identity, signed manifest, quote,
+order create/get, one-shot delivery, address submit, the provider callback, the MCP endpoint,
+and the three directory paths), eighteen admin routes (profile, products ×5, orders ×4 plus
+events/pay/fulfill/refund/cancel, address reveal, payment config ×2, summary) and the six
+`/api/v1/ledger/*` routes. Twenty-two
 routes are public: the two catalog
-`GET`s remain the only token-free data reads, this batch's two webhooks authenticate with the
-provider's HMAC (no admin token), and the other five are pages, health, and the device-signed
-and workflow-token entries.
+`GET`s, the thirteen store/directory entries (anonymous pairwise trade, one-shot delivery,
+provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
+with the provider's HMAC (no admin token), and the other five are pages, health, and the
+device-signed and workflow-token entries.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
@@ -1002,7 +1090,7 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3923`, `:4111`) instead of each assembling its own header test;
+(`gateway/app/main.py:3942`, `:4141`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
@@ -1037,7 +1125,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (72 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (75 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -1070,7 +1158,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 46 groups in total, run in one command:
+Every module ships a `self_test()`; 51 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1082,18 +1170,18 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-11
+The authoritative count is the last line that command prints. On this machine on 2026-12-12
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **3501 checks across 43 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **3621 checks across 48 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measured **3780 checks across 46 groups**, and the
+`gateway/requirements.txt` installed measured **3903 checks across 51 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
-4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, and the PAP group's
-8 real-signature checks: the runner prints `crypto_self_test 11 checks`,
+4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
+8 real-signature checks, and the commerce Ed25519 group's 3 wheel-only checks: the runner prints `crypto_self_test 11 checks`,
 `http_self_test 123 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
 group, while `app.vault` reports 44 checks with `cryptography` present and only 13 without it
 (31 real seal/open/rotation checks are replaced by named `VaultUnavailable` assertions),
@@ -1102,15 +1190,20 @@ group, while `app.vault` reports 44 checks with `cryptography` present and only 
 with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
 52-versus-50, and `app.pap` is 66-versus-58 (its pinned vector, verify/tamper/foreign-key and
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
-assertion without the wheel), so
-`3501 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 = 3780`. The protocol layer is the same
+assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
+signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
+`3621 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 3903`. The protocol layer is the same
 317 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-11 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **3780 checks across 46 groups, exit 0** with the wheels installed
-and **3501 / 43** in wheel-less venvs (measured on both 3.9.6 and 3.11.18), while a second
-3.11.18 venv with the same requirements (fastapi 0.167.0) measured **3780 / 46** identically;
+being skipped. Every figure above was re-measured on 2026-12-12 in the repository `.venv`'s
+3.9.6 (fastapi 0.128.8): **3903 checks across 51 groups, exit 0** with the wheels installed
+and **3621 / 48** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
+The five store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
+`commerce.storefront` (24), `commerce.trading` (35), `commerce.directory` (6) and
+`commerce.mcp` (12); manifest signing/verification, atomic reservation, the quote →
+approval → order state machine, one-shot delivery/address seals and the JSON-RPC tool
+surface are executable assertions on both tiers.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
 refusal, token expiry and revocation, vCard stripping, zero CalDAV title leakage, per-workspace
@@ -1261,8 +1354,8 @@ carries no body or URL.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 46 groups green, no SKIPPED (3780 here)
-../.venv/bin/python -m pytest                                # 266 passed across 20 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 46
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 51 groups green, no SKIPPED (3903 here)
+../.venv/bin/python -m pytest                                # 284 passed across 21 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 51, federated store E2E 13
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1272,11 +1365,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 46 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3780 checks passed across 46 groups` with no
-  `group(s) skipped`, and pytest `266 passed`.
+  requires the self-test line `3903 checks passed across 51 groups` with no
+  `group(s) skipped`, and pytest `284 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3501 checks passed across 43 groups` with exactly 3 named SKIPPED groups
+  `3621 checks passed across 48 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).
