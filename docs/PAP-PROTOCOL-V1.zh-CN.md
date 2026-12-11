@@ -27,8 +27,8 @@ service-suite 网关是中枢：校验签名、登记 nonce、按能力路由、
    回调不能让它完成。
 
 非目标：PAP 不是传输加密方案（载荷在中枢处是明文 JSON），不是发现协议（注册是
-管理员对中枢的动作，不是八卦协议），也不是带服务端推送的工作队列——中枢把每次
-派发作为一条出站 HTTP POST 投递。
+管理员对中枢的动作，不是八卦协议），也不是通用工作队列：默认投递是对目标 agent
+的一条出站 HTTP POST；拉取通道（§7.5）只为目标 agent 停放任务，别人领不走。
 
 ## 2. 产品与能力
 
@@ -134,23 +134,31 @@ service-suite 网关是中枢：校验签名、登记 nonce、按能力路由、
 
 ## 6. HTTP 面
 
-五条路由都位于 `/api/v1/pap/` 之下，要求网关管理员凭证（`X-Admin-Token`），
-缺失即 401。请求与响应均为 JSON。
+路由位于 `/api/v1/pap/` 之下，接受网关管理员凭证（`X-Admin-Token`）；agent
+路由另接受带 scope 的 `pxag_` 凭据（§6.3），且只在这些路由上。两者都没有即
+401。请求与响应均为 JSON。
 
-| 方法 | 路径 | 用途 |
-|------|------|------|
-| POST | `/api/v1/pap/register` | 注册一个 agent 或为其打心跳 |
-| GET  | `/api/v1/pap/agents` | 能力视图：agent、健康、熔断、路由 |
-| POST | `/api/v1/pap/dispatch` | 接受一个签名信封并投递 |
-| GET  | `/api/v1/pap/tasks/{task_id}` | 单个任务的状态（读取可能翻为 `timed_out`） |
-| POST | `/api/v1/pap/callback` | 记录目标 agent 的签名裁决 |
+| 方法 | 路径 | 用途 | 凭证 |
+|------|------|------|------|
+| POST | `/api/v1/pap/register` | 注册一个 agent 或为其打心跳 | 管理员；`pap:register` 仅限自刷新 |
+| GET  | `/api/v1/pap/agents` | 能力视图：agent、健康、熔断、路由 | 管理员 |
+| POST | `/api/v1/pap/dispatch` | 接受一个签名信封并投递 | 管理员；`pap:dispatch` |
+| GET  | `/api/v1/pap/tasks/{task_id}` | 单个任务的状态（读取可能翻为 `timed_out`） | 管理员；`pap:status` |
+| POST | `/api/v1/pap/callback` | 记录目标 agent 的签名裁决 | 管理员；`pap:callback` |
+| POST | `/api/v1/pap/heartbeat` | 为已存在的 agent 打一次裸心跳 | 管理员；`pap:heartbeat` |
+| POST | `/api/v1/pap/lease` | 拉取通道：按租约领走一个停放任务 | 管理员；`pap:lease` |
+| POST | `/api/v1/pap/tasks/{task_id}/ack` | 拉取通道：上报该租约任务的裁决 | 管理员；`pap:lease` |
+| GET  | `/api/v1/pap/agent-credentials` | 列示凭据（仅前缀） | 仅 root |
+| POST | `/api/v1/pap/agent-credentials` | 铸发一条凭据（明文只出现一次） | 仅 root |
+| POST | `/api/v1/pap/agent-credentials/{credential_id}/revoke` | 撤销 | 仅 root |
+| GET  | `/api/v1/pap/agent-credentials/audit` | 凭据审计 | 仅 root |
 
 错误共用一个形状：`{"ok": false, "error": "<code>", "detail": "<text>"}`，
 `detail` 只点名字段或规则——绝不回显载荷取值。
 
 ### 6.1 注册
 
-请求体字段全部必填，多余字段按 `register_field_unknown` 拒绝：
+上表前五个字段必填，多余字段按 `register_field_unknown` 拒绝：
 
 | 字段           | 约束 |
 |----------------|------|
@@ -159,12 +167,18 @@ service-suite 网关是中枢：校验签名、登记 nonce、按能力路由、
 | `public_key`   | base64url 32 字节 Ed25519 点（有 crypto wheel 时还会校验其可解析） |
 | `capabilities` | 1–32 个能力名的数组（重复项合并） |
 | `endpoint`     | 见下，≤ 512 字符 |
+| `transport`    | 可选；`"push"`（默认）或 `"pull"`（§7.5） |
+| `org_id`       | 可选；必须是 active 组织（`org_unknown`/`org_suspended`） |
+| `display_name` | 可选；≤ 128 字符 |
 
 成功返回：`{"ok": true, "agent": {…}, "heartbeat_at_ms": <now>}`。
 
 对已存在的 `agent_id` 再次注册**即心跳**：能力与端点被替换、失败计数清零，而
 `agent_id`/`product`/`public_key` 不可变——在已有 id 下改产品或改钥返回
-`409 agent_identity_conflict`；轮换请注册新 id。
+`409 agent_identity_conflict`；轮换请注册新 id。用 `pxag_` 凭据认证的调用者
+只能刷新**自己**的记录（否则 `agent_credential_mismatch`），不能新建 agent，
+也不能扩大自己的能力清单。被禁用的 agent（`status: "disabled"`）心跳与领租约
+都回答 `409 agent_disabled`。
 
 `endpoint` 规则：绝对 `https` URL；`http` 仅接受回环或私有网络主机（公网端点
 必须 `https`）；不得携带凭证（`user:pass@`）、片段或空白字符。
@@ -200,6 +214,30 @@ service-suite 网关是中枢：校验签名、登记 nonce、按能力路由、
 
 指纹为 `sha256:` + 公钥原始字节 SHA-256 的前 32 个十六进制字符——一个稳定标签，
 绝不泄露公钥本身。
+
+### 6.3 Agent 凭据（`pxag_`）
+
+凭据由根令牌为一个已注册的 `agent_id` 铸发，scope 必须是封闭词表的非空显式
+子集：
+
+| scope | 路由类别 |
+|-------|----------|
+| `pap:register` | `POST /register`（仅自身事实） |
+| `pap:heartbeat` | `POST /heartbeat` |
+| `pap:dispatch` | `POST /dispatch` |
+| `pap:callback` | `POST /callback` |
+| `pap:status` | `GET /tasks/{task_id}` |
+| `pap:lease` | `POST /lease` 与 `POST /tasks/{task_id}/ack` |
+
+规则：
+
+- 只存 SHA-256 哈希与 8 字符展示前缀；明文令牌只在铸发响应里出现一次。
+- 每条路由只认自己的 scope，任一 scope 不隐含另一个；`pxag_` 凭据永远到不了
+  `/api/v1/admin/*` 与凭据管理路由。
+- 未知、已撤销或 scope 不足的出示是具名 401/403（`unauthorized` 带 `detail`，
+  或 `insufficient_scope`）并落一条不含令牌材料的审计行。`last_used_ms` 最多
+  每分钟刷新一次。
+- 撤销立即生效且幂等。
 
 ## 7. 派发语义
 
@@ -260,10 +298,11 @@ SHA-256（`request_sha256`）。nonce 台账以 `(source_agent_id, nonce)` 为�
 
 ### 7.4 生命周期
 
-`queued`（任务行刚建立，仅存在于派发调用内部）→ `dispatched` →
-`succeeded` | `failed`，或在任意读取任务时发现 `now_ms ≥ expires_at_ms` 而
-惰性翻为 `timed_out`；`delivery_failed` 是这条主线旁的可重试失败态。过期翻态
-发生在读取时——没有后台清扫器，状态从存储的时间戳推导，而不是靠定时器。
+`queued`（任务行刚建立：push agent 在派发调用内部瞬时经过，pull agent 在此
+停放）→ `dispatched` 或 `leased` → `succeeded` | `failed`，或在任意读取任务时
+发现 `now_ms ≥ expires_at_ms` 而惰性翻为 `timed_out`；`delivery_failed` 是这条
+主线旁的可重试失败态，被回收的拉取租约则把任务送回 `queued`。过期翻态发生在
+读取时——没有后台清扫器，状态从存储的时间戳推导，而不是靠定时器。
 
 `GET /api/v1/pap/tasks/{task_id}` 返回：
 
@@ -279,6 +318,34 @@ SHA-256（`request_sha256`）。nonce 台账以 `(source_agent_id, nonce)` 为�
 
 视图绝不包含信封或载荷字节；载荷只去了需要它的那个 agent，而不是任务表的每个
 读者。
+
+### 7.5 拉取通道
+
+注册为 `transport: "pull"` 的 agent **永不**被拨号：派发只把任务以 `queued`
+记下、`target_agent_id` 指向它，不做任何出站调用。agent 通过两条路由取活：
+
+- `POST /api/v1/pap/lease`（body 为 `{}` 或 `{"agent_id": …}`）返回一个任务——
+  路由到该 agent 已声明能力的最老停放任务——形如
+  `{"ok": true, "lease": {"lease_id": "pls_…", "task_id", "capability",
+  "envelope": {…}, "expires_at_ms"}}`；没有可领任务时为 `{"ok": true,
+  "lease": null}`。一次调用只发一个任务，所以并发的 N 个 agent 不会看到同一个
+  任务。租约在 `min(now + 60000, task.expires_at_ms)` 到期；领取本身是活着的
+  证据，会清零该 agent 的连续失败计数。
+- `POST /api/v1/pap/tasks/{task_id}/ack`（body 为 `{lease_id, status, result?,
+  error?}`）上报裁决。`status` 为 `"succeeded"` 或 `"failed"`；`failed` 必须
+  带 `error`。租约 id 就是占有证明：缺 id 是 `ack_lease_required`，拿别人的
+  租约是 `403 lease_foreign`，陈旧 id 是 `409 lease_superseded`，租约或任务
+  过期后的回执是 `409 lease_expired`/`409 task_expired`，且任务只会停在
+  `timed_out`，绝不会 `succeeded`。
+
+回执由 `pxag_` 凭据加租约 id 认证，而不是第二个 Ed25519 信封：签名信封仍是
+意图单元，租约把裁决绑定到中枢唯一交付过该任务的 agent。存下的裁决与结果视图
+和回调路径（§8）同一形状，消费方不必按通道分支。
+
+过期是惰性回收：下一次领取或读取把超过 `expires_at_ms` 的租约标为 `expired`，
+任务回 `queued` 且 `attempts + 1`，下一次领取换新租约 id。信封已过
+`expires_at_ms` 的任务不再被领取，而是在那次读取时翻为 `timed_out`。与 push
+路径一样，没有清扫器。
 
 ## 8. 回调
 
@@ -305,11 +372,12 @@ SHA-256（`request_sha256`）。nonce 台账以 `(source_agent_id, nonce)` 为�
 
 | 状态 | 代码 |
 |------|------|
-| 400 | 信封形状/语法/载荷：`envelope_not_object`、`envelope_field_missing`、`envelope_field_unknown`、`pap_version_unsupported`、`task_id_invalid`、`source_product_unknown`、`target_capability_invalid`、`target_capability_reserved`、`payload_not_object`、`payload_value_invalid`、`payload_float_refused`、`payload_key_invalid`、`payload_too_deep`、`payload_too_large`、`envelope_field_invalid`、`envelope_lifetime_invalid`、`envelope_issued_in_future`、`nonce_invalid`、`signature_invalid`¹、`public_key_invalid`、`callback_payload_invalid`、`callback_status_invalid`、`callback_capability_invalid`、`register_not_object`、`register_field_unknown`、`register_field_missing`、`agent_id_invalid`、`capabilities_invalid`、`capability_invalid`、`endpoint_invalid` |
-| 401/403 | `signature_invalid`（有注册公钥但无一验过）、`source_not_registered`（该产品没有任何 agent）、`source_product_mismatch`（回调）、缺失管理员凭证 |
-| 404 | `unknown_capability`、`task_not_found` |
-| 409 | `envelope_expired`、`replayed_nonce`、`task_id_conflict`、`task_state_conflict`、`task_expired`、`task_attempts_exhausted`、`agent_identity_conflict`、`task_agent_unknown` |
+| 400 | 信封形状/语法/载荷：`envelope_not_object`、`envelope_field_missing`、`envelope_field_unknown`、`pap_version_unsupported`、`task_id_invalid`、`source_product_unknown`、`target_capability_invalid`、`target_capability_reserved`、`payload_not_object`、`payload_value_invalid`、`payload_float_refused`、`payload_key_invalid`、`payload_too_deep`、`payload_too_large`、`envelope_field_invalid`、`envelope_lifetime_invalid`、`envelope_issued_in_future`、`nonce_invalid`、`signature_invalid`¹、`public_key_invalid`、`callback_payload_invalid`、`callback_status_invalid`、`callback_capability_invalid`、`register_not_object`、`register_field_unknown`、`register_field_missing`、`agent_id_invalid`、`capabilities_invalid`、`capability_invalid`、`endpoint_invalid`、`transport_invalid`、`org_id_invalid`、`org_unknown`、`ack_not_object`、`ack_field_unknown`、`ack_lease_required` |
+| 401/403 | `signature_invalid`（有注册公钥但无一验过）、`source_not_registered`（该产品没有任何 agent）、`source_product_mismatch`（回调）、`agent_credential_mismatch`（`pxag_` 调用者替别的 agent 行事）、`lease_foreign`（租约属于别的 agent）、缺失/不足凭证 |
+| 404 | `unknown_capability`、`task_not_found`、`agent_not_found` |
+| 409 | `envelope_expired`、`replayed_nonce`、`task_id_conflict`、`task_state_conflict`、`task_expired`、`task_attempts_exhausted`、`agent_identity_conflict`、`agent_disabled`、`org_suspended`、`task_agent_unknown`、`lease_invalid`、`lease_superseded`、`lease_expired` |
 | 413 | `body_too_large`（JSON 请求体 > 1 MiB） |
+| 500 | `lease_corrupt`（存下的信封已不是 JSON——坏行，不是客户端错误） |
 | 503 | `no_healthy_agent`、`pap_crypto_unavailable`（验证主机缺 crypto wheel） |
 
 ¹ 签名**编码/长度**畸形是 400；编码合法但验不过是 401。
@@ -323,9 +391,17 @@ SHA-256（`request_sha256`）。nonce 台账以 `(source_agent_id, nonce)` 为�
   新指令。
 - **无保密性**：中枢看到明文载荷；机密请放引用（id、密封块），不要放进 PAP
   载荷。
-- **端点纪律**：只向已注册的 `https` 端点投递（http 仅限回环/私有网络），不跟随
-  重定向，URL 不带凭证。注册受管理员闸保护；能注册端点的人已经拿到了管理员
-  凭证。
+- **端点纪律**：只向已注册的 `https` 端点投递（http 仅限回环/私有网络），URL
+  不带凭证。每次投递都重新解析一次主机；任一答案是元数据 link-local 就整段拒绝，
+  私有答案默认拒绝（除非运维设置 `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS=1`），然后
+  按校验过的 IP 拨号、保留原主机名做 `Host`/SNI（没有第二次解析，也就没有
+  rebinding）。3xx 是 `redirect_refused`，绝不跟随。失败以稳定代码
+  （`ssrf_blocked`、`resolve_failed`、`redirect_refused`、`connect_error` 等）
+  记进任务的 attempt 列表。注册受管理员闸保护；能注册端点的人已经拿到了管理员
+  凭证——传输层检查防的是**已注册**端点谎报它今天解析到哪里。
+- **凭据面**：一条 `pxag_` 令牌 = 一个 agent + 一份封闭 scope，静态只存哈希，
+  一次写即可撤销；它永远到不了管理与凭据管理路由，每次失效出示都留审计而不留
+  令牌材料。拉取回执由该凭据加租约 id 认证；签名信封仍是意图单元。
 - **最少数据**：任务视图与可复现哈希让运维在不读载荷内容的前提下审计路由；错误
   detail 点名规则，不回显取值。
 
@@ -340,8 +416,10 @@ SHA-256（`request_sha256`）。nonce 台账以 `(source_agent_id, nonce)` 为�
 | 主题 | 源码 |
 |------|------|
 | 信封、规范化 JSON、签名 | `gateway/app/pap/envelope.py` |
-| 注册表、路由、重放台账、回调 | `gateway/app/pap/scheduler.py` |
+| 注册表、路由、重放台账、回调、租约 | `gateway/app/pap/scheduler.py` |
+| 定址、免重定向的投递 | `gateway/app/pap/transport.py` |
+| agent 凭据、scope、审计 | `gateway/security/agent_identity.py` |
 | 路由与错误处理器 | `gateway/app/main.py`（`/api/v1/pap/…`） |
-| 表（`pap_agents`、`pap_tasks`、`pap_replays`） | `gateway/app/database.py`（schema v7） |
-| 一致性测试 | `gateway/tests/test_pap.py` |
-| 自检项（含 §4.1 向量） | `gateway/app/pap/__init__.py` |
+| 表（`pap_agents`、`pap_tasks`、`pap_replays`、`pap_leases`、`agent_credentials`、`agent_credential_audit`、`organizations`、`agent_grants`） | `gateway/app/database.py`（schema v8） |
+| 一致性测试 | `gateway/tests/test_pap.py`、`test_pap_pull.py`、`test_pap_ssrf.py`、`test_agent_identity.py` |
+| 自检项（含 §4.1 向量与凭据组） | `gateway/app/pap/__init__.py`、`gateway/security/agent_identity.py` |

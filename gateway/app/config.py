@@ -652,6 +652,12 @@ class Config:
     #: gateway does not manage this protocol"; an invalid value refuses boot.
     node_smp_servers: str
     node_xftp_servers: str
+    #: PAP delivery may dial loopback/RFC1918 endpoints (a self-hosted LAN
+    #: agent). Metadata/link-local stays refused either way; off by default.
+    pap_allow_private_endpoints: bool
+    #: HMAC key for ``pxca1.`` compute approval tokens. Empty derives the key
+    #: from the admin token, so approvals survive restarts and multiple workers.
+    compute_approval_key: str
     log_level: str
     #: Every key present in the merged env source (file plus process). The
     #: runtime-config layer needs presence separately from value: an explicitly
@@ -797,12 +803,24 @@ def load_config(env_path: Optional[Path] = None) -> Config:
 
     vault_key = _as_str(source, _ENV_PREFIX + "VAULT_KEY")
     if vault_key:
-        from app.vault import parse_vault_key
+        from app.vault import parse_vault_key, weak_key_reason
 
         try:
-            parse_vault_key(vault_key)
+            raw_vault_key = parse_vault_key(vault_key)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
+        weak_reason = weak_key_reason(raw_vault_key)
+        if weak_reason:
+            if production:
+                raise ConfigError(
+                    "POPOPX_VAULT_KEY is a placeholder (%s): every secret sealed under it "
+                    "is recoverable from the template alone. Generate one with: openssl rand -hex 32"
+                    % weak_reason
+                )
+            warnings.append(
+                "POPOPX_VAULT_KEY is a placeholder (%s); accepted for development, refused "
+                "when POPOPX_ENV=production" % weak_reason
+            )
     vault_keys_old = _as_vault_keys_old(source, vault_key)
     if vault_keys_old and not vault_key:
         raise ConfigError(
@@ -886,6 +904,8 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         commerce_webhook_secret=_as_str(source, _ENV_PREFIX + "COMMERCE_WEBHOOK_SECRET"),
         node_smp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[0], ""),
         node_xftp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[1], ""),
+        pap_allow_private_endpoints=_as_bool(source, _ENV_PREFIX + "PAP_ALLOW_PRIVATE_ENDPOINTS", False),
+        compute_approval_key=_as_str(source, _ENV_PREFIX + "COMPUTE_APPROVAL_KEY"),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,

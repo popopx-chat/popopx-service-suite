@@ -73,9 +73,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3800`). What a standard-library-only machine *can* do is
-  run 41 of the 44 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3439 checks across 41 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3813`). What a standard-library-only machine *can* do is
+  run 43 of the 46 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **3501 checks across 43 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -573,6 +573,11 @@ path beside the root token. The root token stays unstored and behaves exactly as
   unreadable; it is not derived from `POPOPX_ADMIN_TOKEN`, and it must not live in the same
   backup as the database directory. Without the `cryptography` wheel, an enabled key raises
   `VaultUnavailable` at the write/read boundary instead of falling back to plaintext.
+- A placeholder key — one repeated byte, or a short repeated unit such as `passwordpassword…`
+  — is refused when `POPOPX_ENV=production` and only appended to the boot warnings in
+  development: every secret sealed under a guessable key is recoverable from the template that
+  produced it. `POPOPX_VAULT_KEYS_OLD` entries are exempt, because they are read-only and
+  refusing one would strand ciphertext mid-rotation.
 
 **Scoped admin tokens (`gateway/app/admin_auth.py`, four `/api/v1/admin/tokens*` routes)**
 - The root token still comes from `POPOPX_ADMIN_TOKEN` and is never stored. A minted `pxa_…`
@@ -841,13 +846,20 @@ silently dropped. Health is derived from `last_heartbeat_ms`: ≤90 s `healthy`,
 `degraded`, then `offline`, and `unknown` before the first beat; registration is an operator
 action, and `POST /api/v1/compute/nodes/{node_id}/heartbeat` **never** registers a new node.
 
-`POST /api/v1/compute/allocate` has a fixed order: unknown policy 400 → unregistered node 404 →
-unhealthy node 409 → undeclared capability 403 → user approval missing 403 → at capacity 409;
-only then is an `active` row written to `compute_allocations`. Approval must be
-`{"approved": true, "approval_id": "…"}` — `"yes"` and `1` do not count; a truthy string is not
-a human pressing a button. Every refusal lands in `compute_audit` with a named reason and the
-principal, without copying the request body. `POST
-/api/v1/compute/workspaces/{workspace_id}/cleanup` releases allocations by workspace.
+`POST /api/v1/compute/allocate` refuses in a fixed order: malformed request 400 → unknown
+workspace/node id 400 → unknown policy 400 → unregistered node 404 → node that never
+heartbeat 409 → node `degraded`/`offline` 409 → undeclared capability 403 → bad task id 400 →
+missing approval 403 → gateway without an approval key 503 → a token that is tampered,
+expired, already consumed or bound to another task/workspace/node/capability 403/409 → at
+capacity 409; only then is an `active` row written to `compute_allocations`. Approval is a
+signed one-shot `pxca1.<payload>.<hmac>` token minted at `POST /api/v1/compute/approvals`:
+HMAC-SHA256 over a domain separator and the canonical payload, bound to
+task/workspace/node/capability with its own TTL, stored `pending` and consumed exactly once
+with the allocating principal's name. The old `{"approved": true, "approval_id": "…"}` object
+is not read at all — its every spelling lands on `approval_required`, like a missing token.
+Every refusal lands in `compute_audit` with a named reason and the principal, without copying
+the request body. `POST /api/v1/compute/workspaces/{workspace_id}/cleanup` releases
+allocations by workspace.
 
 Scoped tokens can now say `core:data-lifecycle:ro|rw` and `core:compute:ro|rw`: resource names
 allow hyphens, matching the URL segment. There is no HTTP registration endpoint yet —
@@ -881,9 +893,11 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   ≤90 s `healthy`, ≤300 s `degraded`, then `down`; the circuit opens after 3 consecutive
   delivery failures and closes on a success or a fresh registration. Routing is by
   capability, ordered fewest-failures → least-loaded → freshest-heartbeat → `agent_id`.
-- **Dispatch (`POST /api/v1/pap/dispatch`)**: the scheduler tries up to 3 capable agents and
-  delivers the **complete signed envelope, unmodified** (headers `X-Popopx-Pap-Version` and
-  `X-Popopx-Pap-Task`); one agent's fault falls through to the next. Idempotency is
+- **Dispatch (`POST /api/v1/pap/dispatch`)**: for push agents the scheduler tries up to 3
+  capable agents and delivers the **complete signed envelope, unmodified** (headers
+  `X-Popopx-Pap-Version` and `X-Popopx-Pap-Task`); one agent's fault falls through to the
+  next. A `transport: "pull"` agent is never dialled: the task is parked `queued` for it.
+  Idempotency is
   `task_id` + the SHA-256 of the request core (`source_product`, `target_capability`,
   `payload`); the nonce ledger is keyed `(source_agent_id, nonce)` so a captured envelope
   replays as a no-op and the same nonce on different bytes is `409 replayed_nonce`. A
@@ -894,22 +908,59 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   completion is once-only, an identical duplicate is idempotent (`duplicate: true`), a
   different verdict afterwards is `409 task_state_conflict`, and a verdict after expiry is
   `409 task_expired`.
-- **Storage**: three tables (`pap_agents`, `pap_tasks`, `pap_replays`) added under the same
-  additive migration path; `PRAGMA user_version` moves 6 → 7. The task view carries no
-  envelope and no payload bytes.
-- **Console**: 开放生态 → 「PAP 调度」 registers agents, shows the capability view and posts
-  dispatch/callback envelopes; its five routes are declared in the console API table so the
+- **Agent credentials (`pxag_…`)**: a fourth, deliberately narrow credential tier. The root
+  token mints a credential for one registered agent with an explicit subset of the closed
+  vocabulary `pap:register`/`pap:heartbeat`/`pap:dispatch`/`pap:callback`/`pap:status`/
+  `pap:lease`; only the SHA-256 hash and an 8-character prefix are stored, the plaintext is
+  shown by the mint reply and never again. The middleware resolves `pxag_` tokens on PAP
+  routes only, and each route demands exactly its own scope — `pap:status` cannot lease,
+  `pap:lease` cannot dispatch, and no spelling of an agent token reaches `/api/v1/admin/*`.
+  Every dead presentation (revoked, unknown, insufficient scope) is a named 401/403 and an
+  audit row without token material; mint, revoke and listing are root-only at
+  `GET`/`POST /api/v1/pap/agent-credentials`, `POST …/{credential_id}/revoke` and
+  `GET …/audit`. An agent credential may re-register *its own* facts; a new `agent_id` is
+  still an operator action.
+- **Pull transport (`transport: "pull"`)**: the queue for NAT-bound agents. `POST
+  /api/v1/pap/lease` hands the caller one parked task under a `pls_…` lease bounded by both a
+  60-second TTL and the envelope's own expiry, and moves the task to `leased`; `POST
+  /api/v1/pap/tasks/{task_id}/ack` must carry that lease id — a replay of the same verdict is
+  idempotent (`duplicate: true`), a different verdict is `409 task_state_conflict`, another
+  agent's lease is `403 lease_foreign`, a stale id is `409 lease_superseded`, and an ack after
+  the lease expired or the envelope expired is refused (`lease_invalid`/`task_expired`).
+  Expiry is reclaimed lazily on the next lease or read: the task returns to the queue with
+  `attempts + 1` and the new lease counts as evidence of liveness, resetting the agent's
+  failure counter; taking the lease while the envelope is past expiry leaves the task
+  `timed_out`, never `succeeded`.
+- **Outbound delivery is SSRF-hardened**: every push resolves the endpoint host **once**,
+  refuses the endpoint if *any* answer is a metadata link-local address, refuses RFC1918 /
+  loopback answers unless `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS=1`, then dials the validated
+  address with the host name kept for SNI/Host (no second DNS lookup, so no rebinding). A 3xx
+  is `redirect_refused`, never followed. The failure is recorded on the task as a stable code
+  (`ssrf_blocked`, `redirect_refused`, `connect_error`, …) inside its attempt list.
+- **Storage**: `PRAGMA user_version` moves 7 → 8. PAP gains `pap_leases` plus `transport`,
+  `org_id`, `display_name` and `status` on `pap_agents` and the `leased` state on
+  `pap_tasks`; the credential tier adds `organizations`, `agent_credentials`, `agent_grants`
+  and `agent_credential_audit`; signed compute approvals add `compute_approvals`. All
+  additive; existing agent rows read as `push`/`active`. The task view carries no envelope
+  and no payload bytes.
+- **Console**: 开放生态 → 「PAP 调度」 registers agents, shows the capability view, posts
+  dispatch/callback envelopes, records a bare heartbeat, leases and acknowledges pull work,
+  and mints/lists/revokes agent credentials with their audit trail; the compute card mints a
+  `pxca1.` approval before allocating. Every call is declared in the console API table so the
   drift gate covers them like every other route.
-- **Tests**: `gateway/tests/test_pap.py` (33 cases) pins the four guarantees separately —
+- **Tests**: `gateway/tests/test_pap.py` (32 cases) pins the envelope guarantees separately —
   signature/foreign-key/unregistered-source refusals, byte-identical vs nonce-only vs
   task-id conflicts, capability routing with the delivered body asserted, and the delivery
   fault → next-agent fallback, all-fail retry, circuit open/close and the timeout/late-
-  callback path. The self-test group `app.pap` reports 66 checks with the crypto wheel
-  (including the published vector) and 58 without it, on both 3.9.6 and 3.11.18.
+  callback path. `test_pap_pull.py` (6) and `test_pap_ssrf.py` (6) drive the lease/ack/reclaim
+  state machine and the real pinned-address fetcher with resolver and socket fakes;
+  `test_agent_identity.py` (12) pins hash-only storage, per-route scopes, revocation and the
+  audit-without-token rule. The self-test groups `app.pap` (66 with the crypto wheel / 58
+  without) and `security.agent_identity` (27, wheel-free) run on both 3.9.6 and 3.11.18.
 
 ## API overview
 
-175 routes. The 105 declared in this file's tree are printed by
+183 routes. The 113 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -917,8 +968,8 @@ the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops`
 `--print-routes`, so `every_plugin_*` plus a per-plugin
 `plugin_<id>_answers_status_at_its_own_prefix` cover the second half in the self-test. Of the
 declared routes, the three data-lifecycle routes (`GET`/`PUT` policies, `POST` erase), the
-four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup)
-and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
+five compute routes (`POST` allocate, `POST` approvals, `GET` nodes, `POST` heartbeat, `POST`
+workspace cleanup) and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
 loopback-admin writes: register, deregister, record a call, export the summary) were the
 previous batches. The previous batch added seven: the review view
 `GET /api/v1/admin/catalog/services` (root-only, including drafts/rejects/suspensions/
@@ -930,8 +981,11 @@ refund list, the public signed webhook, the root-only two-credential refund), ei
 docs (receiver register/list/toggle, push, pull). The runtime-config batch added two: the
 root-only `GET /api/v1/admin/runtime-config` status view (field names, per-source state,
 node counts and masked fingerprints — never a value) and its `PUT` writer behind the same
-root token. This batch adds five PAP routes: register, the capability view, dispatch, task
-lookup and the result callback. Nine
+root token. The PAP batch added five routes: register, the capability view, dispatch, task
+lookup and the result callback. This batch adds eight: the bare heartbeat
+`POST /api/v1/pap/heartbeat`, the pull pair `POST /api/v1/pap/lease` and `POST
+/api/v1/pap/tasks/{task_id}/ack`, the four root-only agent-credential routes (list, mint,
+revoke, audit) and the signed-approval mint `POST /api/v1/compute/approvals`. Nine
 routes are public: the two catalog
 `GET`s remain the only token-free data reads, this batch's two webhooks authenticate with the
 provider's HMAC (no admin token), and the other five are pages, health, and the device-signed
@@ -948,7 +1002,7 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3907`, `:4095`) instead of each assembling its own header test;
+(`gateway/app/main.py:3923`, `:4111`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
@@ -983,23 +1037,27 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (70 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (72 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
-orchestrator wins).
+orchestrator wins). This batch added two: `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS` (default `0`;
+metadata/link-local destinations stay refused even when it is `1`) and
+`POPOPX_COMPUTE_APPROVAL_KEY` (empty derives the approval HMAC key from the admin token, so
+minted approvals stay verifiable across restarts and workers; set it only to decouple the
+two).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
 line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
-pointing at it (`config.py:696` honours it), and never a port or an address — process env
-outranks the file's values (`config.py:707-713`), so a second copy in the plist would be a
+pointing at it (`config.py:702` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:719-724`), so a second copy in the plist would be a
 source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
 code-level rule rather than documentation style: `_warn_if_world_readable()`
 (`gateway/app/config.py:127-144`) counts **any** bit outside the owner, so a group-readable
 `0640` earns the same warning as a world-readable `0644`, because any group that can read the
-file can read the bearer token inside it — `config.py:1370`
+file can read the bearer token inside it — `config.py:1378`
 (`a_group_readable_env_file_warns_too`) is the assertion that pins that.
 
 `load_config()` refuses to start with a sentence rather than a traceback when
@@ -1012,7 +1070,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 44 groups in total, run in one command:
+Every module ships a `self_test()`; 46 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1024,19 +1082,19 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-10
+The authoritative count is the last line that command prints. On this machine on 2026-12-11
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **3439 checks across 41 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **3501 checks across 43 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measured **3695 checks across 44 groups**, and the
+`gateway/requirements.txt` installed measured **3780 checks across 46 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, and the PAP group's
 8 real-signature checks: the runner prints `crypto_self_test 11 checks`,
-`http_self_test 100 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
+`http_self_test 123 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
 group, while `app.vault` reports 44 checks with `cryptography` present and only 13 without it
 (31 real seal/open/rotation checks are replaced by named `VaultUnavailable` assertions),
 `app.runtime_config` is 37-versus-5 (32 real encrypt/decrypt/AAD checks need the wheel),
@@ -1045,24 +1103,26 @@ with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store
 52-versus-50, and `app.pap` is 66-versus-58 (its pinned vector, verify/tamper/foreign-key and
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
 assertion without the wheel), so
-`3439 + 11 + 50 + 100 + 31 + 32 + 18 + 4 + 2 + 8 = 3695`. The protocol layer is the same
+`3501 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 = 3780`. The protocol layer is the same
 317 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-10 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **3695 checks across 44 groups, exit 0** with the wheels installed
-and **3439 / 41** in a wheel-less 3.11.18 venv, while a second 3.11.18 venv with the same
-requirements (fastapi 0.165.2) measured **3695 / 44** identically; CI re-measures both 3.9
-and 3.11 on every push.
+being skipped. Every figure above was re-measured on 2026-12-11 in the repository `.venv`'s
+3.9.6 (fastapi 0.128.8): **3780 checks across 46 groups, exit 0** with the wheels installed
+and **3501 / 43** in wheel-less venvs (measured on both 3.9.6 and 3.11.18), while a second
+3.11.18 venv with the same requirements (fastapi 0.167.0) measured **3780 / 46** identically;
+CI re-measures both 3.9 and 3.11 on every push.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
 refusal, token expiry and revocation, vCard stripping, zero CalDAV title leakage, per-workspace
 signing and failed-delivery refunds are executable assertions. The scoped-token group is
 `app.admin_auth` (53; two new checks prove a hyphenated `core:data-lifecycle:ro|rw` resource
-parses and that `ro` covers GET only); encryption at rest is `app.vault` (44).
+parses and that `ro` covers GET only); the agent-credential tier is `security.agent_identity`
+(27, wheel-free — hash-only storage, per-route scopes, revocation, audit without token
+material); encryption at rest is `app.vault` (44).
 The five data-lifecycle groups are `app.data_lifecycle.policy` (26), `retention` (13), `audit`
-(14), `policy_engine` (20) and `cleanup` (14); the two compute groups are
-`app.compute.registry` (29) and `app.compute.authorizer` (23). Those seven groups hold 139
-checks and cover the four required scenarios directly: in-memory pass-through never reaching
+(14), `policy_engine` (20) and `cleanup` (14); the three compute groups are
+`app.compute.registry` (29), `app.compute.authorizer` (31) and `app.compute.approvals` (26).
+Those eight groups hold 173 checks and cover the four required scenarios directly: in-memory pass-through never reaching
 the database, policy-driven erasure, content-free auditing, and default-deny node permissions;
 the HTTP group added 15 checks that drive the seven new routes from 401/403 to real bodies,
 including read/write separation for a hyphenated scoped token; the catalog routes add 11 more:
@@ -1201,8 +1261,8 @@ carries no body or URL.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 44 groups green, no SKIPPED (3695 here)
-../.venv/bin/python -m pytest                                # 227 passed: 43 adapter + 184 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 35, outbound-IDNA 6, node pool 14, runtime config 11, PAP 33)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 46 groups green, no SKIPPED (3780 here)
+../.venv/bin/python -m pytest                                # 266 passed across 20 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 46
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1212,11 +1272,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 44 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3695 checks passed across 44 groups` with no
-  `group(s) skipped`, and pytest `227 passed`.
+  requires the self-test line `3780 checks passed across 46 groups` with no
+  `group(s) skipped`, and pytest `266 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3439 checks passed across 41 groups` with exactly 3 named SKIPPED groups
+  `3501 checks passed across 43 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).

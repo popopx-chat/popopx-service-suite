@@ -30221,8 +30221,8 @@ function RuntimePanel() {
 	const [apNode, setApNode] = (0, import_react.useState)("");
 	const [apPolicy, setApPolicy] = (0, import_react.useState)("zero_retention");
 	const [apCaps, setApCaps] = (0, import_react.useState)("");
-	const [apId, setApId] = (0, import_react.useState)("");
-	const [apApproved, setApApproved] = (0, import_react.useState)(false);
+	const [apTask, setApTask] = (0, import_react.useState)("");
+	const [apToken, setApToken] = (0, import_react.useState)("");
 	const [allocOut, setAllocOut] = (0, import_react.useState)([]);
 	function append(setter, title, payload) {
 		setter((rows) => [...rows, {
@@ -30291,19 +30291,33 @@ function RuntimePanel() {
 			toast(errorMessage(e), "bad");
 		}
 	}
+	async function mintApproval() {
+		const caps = apCaps.split(/[\s,]+/).filter(Boolean);
+		try {
+			const r = await call("computeApprovalMint", { body: {
+				task_id: apTask.trim(),
+				capability: caps[0] || "cpu",
+				workspace_id: apWs.trim(),
+				node_id: apNode.trim()
+			} });
+			setApToken(String(r.token || ""));
+			append(setAllocOut, "审批令牌已签发（一次性，绑定 task/工作区/节点/能力）", r);
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
 	async function allocate() {
 		const body = {
 			workspace_id: apWs.trim(),
 			node_id: apNode.trim(),
 			policy_id: apPolicy.trim() || "zero_retention",
-			capabilities: apCaps.split(/[\s,]+/).filter(Boolean)
-		};
-		if (apApproved) body.approval = {
-			approved: true,
-			approval_id: apId.trim()
+			capabilities: apCaps.split(/[\s,]+/).filter(Boolean),
+			task_id: apTask.trim(),
+			approval_token: apToken.trim()
 		};
 		try {
 			const r = await call("computeAllocate", { body });
+			setApToken("");
 			append(setAllocOut, "分配结果", r);
 			await loadNodes();
 		} catch (e) {
@@ -30543,7 +30557,7 @@ function RuntimePanel() {
 		}),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
 			title: "分配与工作区清理",
-			note: "默认拒绝：策略、健康节点、已声明能力与用户显式批准，缺一不可",
+			note: "默认拒绝：策略、健康节点、已声明能力与一次性签名审批（绑定 task_id），缺一不可",
 			children: [
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "grid2",
@@ -30577,6 +30591,7 @@ function RuntimePanel() {
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "能力",
+							hint: "空格分隔；审批令牌覆盖其中的第一个能力",
 							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
 								mono: true,
 								value: apCaps,
@@ -30585,32 +30600,45 @@ function RuntimePanel() {
 							})
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
-							label: "审批单号",
+							label: "task_id",
+							hint: "审批与分配绑定同一个 task_id",
 							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
 								mono: true,
-								value: apId,
-								placeholder: "approval_id（用户审批单号）",
-								onChange: (e) => setApId(e.target.value)
+								value: apTask,
+								placeholder: "compute_task_0001",
+								onChange: (e) => setApTask(e.target.value)
 							})
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, {
-							label: "用户已明确批准这次分配",
-							checked: apApproved,
-							onChange: setApApproved
 						})
 					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "审批令牌",
+					hint: "由「签发审批令牌」生成；一次性，消费后立即失效",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 3,
+						value: apToken,
+						placeholder: "pxca1.…",
+						onChange: (e) => setApToken(e.target.value)
+					})
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "row",
 					style: { marginTop: 10 },
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
-						variant: "filled",
-						onClick: allocate,
-						children: "申请分配"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
-						onClick: cleanupWorkspace,
-						children: "清理工作区"
-					})]
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							onClick: mintApproval,
+							children: "签发审批令牌"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							onClick: allocate,
+							children: "申请分配"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							onClick: cleanupWorkspace,
+							children: "清理工作区"
+						})
+					]
 				}),
 				allocOut.map((item, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
 					title: item.title,
@@ -32132,6 +32160,15 @@ function PapPanel() {
 	const [envelope, setEnvelope] = (0, import_react.useState)("");
 	const [taskId, setTaskId] = (0, import_react.useState)("");
 	const [callback, setCallback] = (0, import_react.useState)("");
+	const [leaseAgent, setLeaseAgent] = (0, import_react.useState)("");
+	const [ackLease, setAckLease] = (0, import_react.useState)("");
+	const [ackBody, setAckBody] = (0, import_react.useState)("");
+	const [credAgent, setCredAgent] = (0, import_react.useState)("");
+	const [credScopes, setCredScopes] = (0, import_react.useState)("pap:lease pap:status");
+	const [credLabel, setCredLabel] = (0, import_react.useState)("");
+	const [credId, setCredId] = (0, import_react.useState)("");
+	const [creds, setCreds] = (0, import_react.useState)(null);
+	const [credAudit, setCredAudit] = (0, import_react.useState)(null);
 	const [out, setOut] = (0, import_react.useState)([]);
 	async function loadView() {
 		try {
@@ -32194,6 +32231,89 @@ function PapPanel() {
 			toast("回调已记录", "good");
 			show("回调结果", r);
 			await loadView();
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function heartbeatOnly() {
+		try {
+			const r = await call("papHeartbeat", { body: { agent_id: agentId.trim() } });
+			toast("心跳已记录", "good");
+			show("心跳结果", r);
+			await loadView();
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function lease() {
+		try {
+			const r = await call("papLease", { body: { agent_id: leaseAgent.trim() || agentId.trim() } });
+			if (r && r.lease) {
+				setTaskId(String(r.lease.task_id || ""));
+				setAckLease(String(r.lease.lease_id || ""));
+				toast("已领取任务", "good");
+			} else toast("队列为空", "good");
+			show("租约结果", r);
+			await loadView();
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function acknowledge() {
+		try {
+			const body = {
+				...JSON.parse(ackBody || "{}"),
+				lease_id: ackLease.trim()
+			};
+			if (!body.lease_id) throw new Error("先领取租约，或填写 lease_id");
+			const r = await call("papAck", {
+				params: { task_id: taskId.trim() },
+				body
+			});
+			toast("回执已记录", "good");
+			show("回执结果", r);
+			await loadView();
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function loadCredentials() {
+		try {
+			const r = await call("papAgentCredList", { query: { agent_id: credAgent.trim() } });
+			setCreds(r.credentials || []);
+			setCredAudit(null);
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function mintCredential() {
+		try {
+			show("凭据已签发（令牌只显示这一次）", await call("papAgentCredMint", { body: {
+				agent_id: (credAgent || agentId).trim(),
+				scopes: credScopes.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean),
+				label: credLabel.trim()
+			} }));
+			toast("凭据已签发", "good");
+			await loadCredentials();
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function revokeCredential() {
+		try {
+			const r = await call("papAgentCredRevoke", { params: { credential_id: credId.trim() } });
+			toast("已吊销", "good");
+			show("吊销结果", r);
+			await loadCredentials();
+		} catch (e) {
+			toast(errorMessage(e), "bad");
+		}
+	}
+	async function loadCredentialAudit() {
+		try {
+			const r = await call("papAgentCredAudit", { query: { limit: 100 } });
+			setCredAudit(r.audit || []);
+			setCreds(null);
 		} catch (e) {
 			toast(errorMessage(e), "bad");
 		}
@@ -32263,14 +32383,21 @@ function PapPanel() {
 			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "row",
 				style: { marginTop: 10 },
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
-					variant: "filled",
-					onClick: register,
-					children: "注册 / 心跳"
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
-					onClick: loadView,
-					children: "刷新能力视图"
-				})]
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						variant: "filled",
+						onClick: register,
+						children: "注册 / 心跳"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						onClick: heartbeatOnly,
+						children: "仅心跳（agent_id）"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						onClick: loadView,
+						children: "刷新能力视图"
+					})
+				]
 			})]
 		}),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
@@ -32432,6 +32559,220 @@ function PapPanel() {
 					children: "提交回调"
 				})]
 			})]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "拉取队列（pull）",
+			note: "NAT 后的 agent 用租约取任务：租约 60 秒有效、以信封到期为上限；回执必须携带同一 lease_id",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "agent_id",
+						hint: "留空则用上方注册表单里的 agent_id",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: leaseAgent,
+							placeholder: "mac-node-1",
+							onChange: (e) => setLeaseAgent(e.target.value)
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "lease_id",
+						hint: "领取后自动填入；也可手工粘贴",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: ackLease,
+							placeholder: "pls_…",
+							onChange: (e) => setAckLease(e.target.value)
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "回执 JSON",
+					hint: "status 为 succeeded 或 failed；result/error 会原样记录",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 5,
+						value: ackBody,
+						placeholder: pretty({
+							status: "succeeded",
+							result: { text: "ok" }
+						}),
+						onChange: (e) => setAckBody(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 10 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						variant: "filled",
+						onClick: lease,
+						children: "领取任务"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						onClick: acknowledge,
+						children: "提交回执"
+					})]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "agent 凭据（root）",
+			note: "pxag_ 令牌按 pap:* 范围授权，只存 SHA-256 哈希；吊销立即生效，令牌明文只在签发响应里出现一次",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "agent_id",
+							hint: "凭据只能用于该 agent 自己的路由",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: credAgent,
+								placeholder: "mac-node-1",
+								onChange: (e) => setCredAgent(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "label",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: credLabel,
+								placeholder: "node client",
+								onChange: (e) => setCredLabel(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "范围",
+							hint: "pap:register pap:heartbeat pap:dispatch pap:callback pap:status pap:lease",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: credScopes,
+								onChange: (e) => setCredScopes(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "credential_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: credId,
+								placeholder: "agc_…",
+								onChange: (e) => setCredId(e.target.value)
+							})
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 10 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							onClick: mintCredential,
+							children: "签发凭据"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							onClick: loadCredentials,
+							children: "刷新凭据列表"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							onClick: loadCredentialAudit,
+							children: "查看审计"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							className: "danger",
+							onClick: () => {
+								if (!window.confirm("确认吊销该凭据？使用它的 agent 会立即收到 401。")) return;
+								revokeCredential();
+							},
+							children: "吊销"
+						})
+					]
+				}),
+				creds !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: creds,
+					empty: "（没有凭据）",
+					cols: [
+						{
+							label: "credential_id",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: c.credential_id
+							})
+						},
+						{
+							label: "agent",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: c.agent_id
+							})
+						},
+						{
+							label: "前缀",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: c.token_prefix
+							})
+						},
+						{
+							label: "范围",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "row",
+								children: (c.scopes || []).map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, { children: s }, s))
+							})
+						},
+						{
+							label: "状态",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: c.status === "active" ? "g" : "w",
+								children: c.status
+							})
+						},
+						{
+							label: "最近使用",
+							render: (c) => ago(c.last_used_ms)
+						}
+					]
+				}),
+				credAudit !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: credAudit,
+					empty: "（还没有审计记录）",
+					cols: [
+						{
+							label: "时间",
+							render: (a) => ago(a.ts_ms)
+						},
+						{
+							label: "动作",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: a.action === "auth" ? "w" : "b",
+								children: a.action
+							})
+						},
+						{
+							label: "agent",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: a.agent_id
+							})
+						},
+						{
+							label: "credential",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: a.credential_id
+							})
+						},
+						{
+							label: "操作者",
+							render: (a) => a.actor || "—"
+						},
+						{
+							label: "详情",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: pretty(a.detail)
+							})
+						}
+					]
+				})
+			]
 		}),
 		out.map((item, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
 			title: item.title,
@@ -33769,9 +34110,16 @@ var API = {
   /* —— 跨产品调度（PAP v1） —— */
   papAgents:    ["GET", "/api/v1/pap/agents"],
   papRegister:  ["POST", "/api/v1/pap/register"],
+  papHeartbeat: ["POST", "/api/v1/pap/heartbeat"],
   papDispatch:  ["POST", "/api/v1/pap/dispatch"],
+  papLease:     ["POST", "/api/v1/pap/lease"],
+  papAck:       ["POST", "/api/v1/pap/tasks/{task_id}/ack"],
   papTask:      ["GET", "/api/v1/pap/tasks/{task_id}"],
   papCallback:  ["POST", "/api/v1/pap/callback"],
+  papAgentCredList:   ["GET", "/api/v1/pap/agent-credentials"],
+  papAgentCredMint:   ["POST", "/api/v1/pap/agent-credentials"],
+  papAgentCredRevoke: ["POST", "/api/v1/pap/agent-credentials/{credential_id}/revoke"],
+  papAgentCredAudit:  ["GET", "/api/v1/pap/agent-credentials/audit"],
 
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],
@@ -33890,6 +34238,7 @@ var API = {
   computeNodes:   ["GET", "/api/v1/compute/nodes"],
   nodeHeartbeat:  ["POST", "/api/v1/compute/nodes/{node_id}/heartbeat"],
   computeAllocate:["POST", "/api/v1/compute/allocate"],
+  computeApprovalMint:["POST", "/api/v1/compute/approvals"],
   workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"]
 };
 

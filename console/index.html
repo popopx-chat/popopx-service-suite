@@ -126,9 +126,16 @@ var API = {
   /* —— 跨产品调度（PAP v1） —— */
   papAgents:    ["GET", "/api/v1/pap/agents"],
   papRegister:  ["POST", "/api/v1/pap/register"],
+  papHeartbeat: ["POST", "/api/v1/pap/heartbeat"],
   papDispatch:  ["POST", "/api/v1/pap/dispatch"],
+  papLease:     ["POST", "/api/v1/pap/lease"],
+  papAck:       ["POST", "/api/v1/pap/tasks/{task_id}/ack"],
   papTask:      ["GET", "/api/v1/pap/tasks/{task_id}"],
   papCallback:  ["POST", "/api/v1/pap/callback"],
+  papAgentCredList:   ["GET", "/api/v1/pap/agent-credentials"],
+  papAgentCredMint:   ["POST", "/api/v1/pap/agent-credentials"],
+  papAgentCredRevoke: ["POST", "/api/v1/pap/agent-credentials/{credential_id}/revoke"],
+  papAgentCredAudit:  ["GET", "/api/v1/pap/agent-credentials/audit"],
 
   /* —— 运维 —— */
   plugins:      ["GET", "/api/v1/plugins"],
@@ -247,6 +254,7 @@ var API = {
   computeNodes:   ["GET", "/api/v1/compute/nodes"],
   nodeHeartbeat:  ["POST", "/api/v1/compute/nodes/{node_id}/heartbeat"],
   computeAllocate:["POST", "/api/v1/compute/allocate"],
+  computeApprovalMint:["POST", "/api/v1/compute/approvals"],
   workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"]
 };
 

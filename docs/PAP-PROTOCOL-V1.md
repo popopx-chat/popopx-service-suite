@@ -30,8 +30,9 @@ in `gateway/tests/test_pap.py`:
 
 Non-goals: PAP is not a transport encryption scheme (payloads are plaintext JSON
 at the hub), not a discovery protocol (registration is an admin action against
-the hub, not a gossip protocol), and not a work queue with server-side pushing —
-the hub delivers each dispatch as one outbound HTTP POST.
+the hub, not a gossip protocol), and not a general work queue: default delivery
+is one outbound HTTP POST; the pull transport (§7.5) parks a task only for the
+agent it targets, and nobody else can lease it.
 
 ## 2. Products and capabilities
 
@@ -148,16 +149,25 @@ A receiver evaluating a stored task later compares `now_ms` against the task's
 
 ## 6. HTTP surface
 
-All five routes live under `/api/v1/pap/` and require the gateway admin
-credential (`X-Admin-Token`); without it they answer 401. Bodies are JSON.
+The routes live under `/api/v1/pap/` and accept the gateway admin credential
+(`X-Admin-Token`); the agent routes additionally accept a scoped `pxag_`
+credential (§6.3), and only those. Without either they answer 401. Bodies are
+JSON.
 
-| method | path | purpose |
-|--------|------|---------|
-| POST | `/api/v1/pap/register` | register or heartbeat one agent |
-| GET  | `/api/v1/pap/agents` | capability view: agents, health, circuit, routing |
-| POST | `/api/v1/pap/dispatch` | accept one signed envelope and deliver it |
-| GET  | `/api/v1/pap/tasks/{task_id}` | one task's state (may flip it to `timed_out`) |
-| POST | `/api/v1/pap/callback` | record the target agent's signed verdict |
+| method | path | purpose | credential |
+|--------|------|---------|------------|
+| POST | `/api/v1/pap/register` | register or heartbeat one agent | admin; `pap:register` for self-refresh |
+| GET  | `/api/v1/pap/agents` | capability view: agents, health, circuit, routing | admin |
+| POST | `/api/v1/pap/dispatch` | accept one signed envelope and deliver it | admin; `pap:dispatch` |
+| GET  | `/api/v1/pap/tasks/{task_id}` | one task's state (may flip it to `timed_out`) | admin; `pap:status` |
+| POST | `/api/v1/pap/callback` | record the target agent's signed verdict | admin; `pap:callback` |
+| POST | `/api/v1/pap/heartbeat` | bare heartbeat of an existing agent | admin; `pap:heartbeat` |
+| POST | `/api/v1/pap/lease` | pull transport: take one parked task under a lease | admin; `pap:lease` |
+| POST | `/api/v1/pap/tasks/{task_id}/ack` | pull transport: report the leased task's verdict | admin; `pap:lease` |
+| GET  | `/api/v1/pap/agent-credentials` | list credentials (prefixes only) | root only |
+| POST | `/api/v1/pap/agent-credentials` | mint one credential (plaintext shown once) | root only |
+| POST | `/api/v1/pap/agent-credentials/{credential_id}/revoke` | revoke | root only |
+| GET  | `/api/v1/pap/agent-credentials/audit` | credential audit trail | root only |
 
 Errors share one shape: `{"ok": false, "error": "<code>", "detail": "<text>"}`,
 with `detail` naming the field or rule — never echoing payload values.
@@ -173,13 +183,20 @@ Body fields, all required, unknown fields refused (`register_field_unknown`):
 | `public_key`   | base64url 32-byte Ed25519 point (checked to parse when the crypto wheel is present) |
 | `capabilities` | array of 1–32 capability names (duplicates collapse) |
 | `endpoint`     | see below, ≤ 512 chars |
+| `transport`    | optional; `"push"` (default) or `"pull"` (§7.5) |
+| `org_id`       | optional; must name an active organisation (`org_unknown`/`org_suspended`) |
+| `display_name` | optional; ≤ 128 chars |
 
 Success: `{"ok": true, "agent": {…}, "heartbeat_at_ms": <now>}`.
 
 Registering an existing `agent_id` again **is the heartbeat**: capabilities and
 endpoint are replaced, the failure counter resets to 0, and `agent_id`/`product`/
 `public_key` are immutable — changing the product or the key under an existing id
-is `409 agent_identity_conflict`; rotate by registering a new id.
+is `409 agent_identity_conflict`; rotate by registering a new id. A caller that
+authenticated with a `pxag_` credential may only refresh **its own** record
+(`agent_credential_mismatch` otherwise), may not create a new agent, and may not
+widen its capability list. A disabled agent (`status: "disabled"`) answers
+`409 agent_disabled` to heartbeat and lease.
 
 `endpoint` rules: absolute `https` URL; `http` is accepted only for loopback or
 private-network hosts (a public endpoint must use `https`); no credentials
@@ -217,6 +234,32 @@ it. `dispatchable` = `healthy` **and** circuit closed.
 
 Fingerprints are `sha256:` + the first 32 hex chars of SHA-256 over the raw
 public key — a stable label that never reveals the key itself.
+
+### 6.3 Agent credentials (`pxag_`)
+
+A credential is minted by the root token for one registered `agent_id` with an
+explicit, non-empty subset of the closed scope vocabulary:
+
+| scope | route class |
+|-------|-------------|
+| `pap:register` | `POST /register` (own facts only) |
+| `pap:heartbeat` | `POST /heartbeat` |
+| `pap:dispatch` | `POST /dispatch` |
+| `pap:callback` | `POST /callback` |
+| `pap:status` | `GET /tasks/{task_id}` |
+| `pap:lease` | `POST /lease` and `POST /tasks/{task_id}/ack` |
+
+Rules:
+
+- Only the SHA-256 hash and an 8-character display prefix are stored; the
+  plaintext token appears in the mint reply and never again.
+- Each route requires exactly its own scope; no scope implies another, and a
+  `pxag_` credential never reaches `/api/v1/admin/*` or the credential
+  management routes.
+- An unknown, revoked or scope-less presentation is a named 401/403
+  (`unauthorized` with a `detail`, or `insufficient_scope`) and an audit row that
+  carries no token material. `last_used_ms` is refreshed at most once a minute.
+- Revocation is immediate and idempotent.
 
 ## 7. Dispatch semantics
 
@@ -285,11 +328,13 @@ intent.
 
 ### 7.4 Lifecycle
 
-`queued` (row created; transient within the dispatch call) → `dispatched` →
-`succeeded` | `failed`, or lazily `timed_out` once `now_ms ≥ expires_at_ms` on
-any read of the task; `delivery_failed` sits beside that path as the retryable
-failure state. Reading an expired task is what flips it — there is no background
-sweeper, and the flag is derived from stored timestamps, not a timer.
+`queued` (row created; transient within the dispatch call for a push agent,
+parked for a pull agent) → `dispatched` or `leased` → `succeeded` | `failed`,
+or lazily `timed_out` once `now_ms ≥ expires_at_ms` on any read of the task;
+`delivery_failed` sits beside that path as the retryable failure state, and a
+reclaimed pull lease returns the task to `queued`. Reading an expired task is
+what flips it — there is no background sweeper, and the flag is derived from
+stored timestamps, not a timer.
 
 `GET /api/v1/pap/tasks/{task_id}` returns:
 
@@ -305,6 +350,40 @@ sweeper, and the flag is derived from stored timestamps, not a timer.
 
 The view never includes the envelope or the payload bytes; the payload went to
 the agent that needed it, not to every reader of the task table.
+
+### 7.5 Pull transport
+
+An agent registered with `transport: "pull"` is **never dialled**: dispatch
+records the task `queued` with that agent as `target_agent_id` and performs no
+outbound call. The agent takes work over two routes:
+
+- `POST /api/v1/pap/lease` (body `{}`, or `{"agent_id": …}`) returns one task —
+  the oldest parked task routed to a capability the agent declared — as
+  `{"ok": true, "lease": {"lease_id": "pls_…", "task_id", "capability",
+  "envelope": {…}, "expires_at_ms"}}`, or `{"ok": true, "lease": null}` when
+  nothing is waiting. One call hands out one task, so N agents racing do not see
+  the same task. The lease expires at `min(now + 60000, task.expires_at_ms)`;
+  taking a lease is evidence of liveness and resets the agent's consecutive
+  failure counter.
+- `POST /api/v1/pap/tasks/{task_id}/ack` (body `{lease_id, status, result?,
+  error?}`) reports the verdict. `status` is `"succeeded"` or `"failed"`; a
+  `failed` verdict must carry `error`. The lease id is the proof of possession:
+  a missing id is `ack_lease_required`, another agent's lease is `403
+  lease_foreign`, a superseded id is `409 lease_superseded`, and an ack after the
+  lease or the task expired is `409 lease_expired`/`409 task_expired` and leaves
+  the task `timed_out`, never `succeeded`.
+
+An ack is authenticated by the `pxag_` credential and the lease id, not by a
+second Ed25519 envelope: the signed envelope remains the unit of intent, and the
+lease ties the verdict to the one agent the hub handed the work to. The stored
+verdict and result view have the same shape as the callback path (§8), so a
+consumer does not branch on transport.
+
+Expiry is reclaimed lazily: the next lease or read marks a lease past its
+`expires_at_ms` as `expired`, returns the task to `queued` with `attempts + 1`,
+and the next lease is a fresh id. A task whose envelope is already past
+`expires_at_ms` is not leased; it flips to `timed_out` on that read. As on the
+push path, there is no sweeper.
 
 ## 8. Callbacks
 
@@ -333,11 +412,12 @@ Refusals use one code per named rule; the HTTP status tells you the class.
 
 | status | codes |
 |--------|-------|
-| 400 | envelope shape/grammar/payload: `envelope_not_object`, `envelope_field_missing`, `envelope_field_unknown`, `pap_version_unsupported`, `task_id_invalid`, `source_product_unknown`, `target_capability_invalid`, `target_capability_reserved`, `payload_not_object`, `payload_value_invalid`, `payload_float_refused`, `payload_key_invalid`, `payload_too_deep`, `payload_too_large`, `envelope_field_invalid`, `envelope_lifetime_invalid`, `envelope_issued_in_future`, `nonce_invalid`, `signature_invalid`¹, `public_key_invalid`, `callback_payload_invalid`, `callback_status_invalid`, `callback_capability_invalid`, `register_not_object`, `register_field_unknown`, `register_field_missing`, `agent_id_invalid`, `capabilities_invalid`, `capability_invalid`, `endpoint_invalid` |
-| 401/403 | `signature_invalid` (registered keys but none verifies), `source_not_registered` (no agent of that product), `source_product_mismatch` (callback), missing admin credential |
-| 404 | `unknown_capability`, `task_not_found` |
-| 409 | `envelope_expired`, `replayed_nonce`, `task_id_conflict`, `task_state_conflict`, `task_expired`, `task_attempts_exhausted`, `agent_identity_conflict`, `task_agent_unknown` |
+| 400 | envelope shape/grammar/payload: `envelope_not_object`, `envelope_field_missing`, `envelope_field_unknown`, `pap_version_unsupported`, `task_id_invalid`, `source_product_unknown`, `target_capability_invalid`, `target_capability_reserved`, `payload_not_object`, `payload_value_invalid`, `payload_float_refused`, `payload_key_invalid`, `payload_too_deep`, `payload_too_large`, `envelope_field_invalid`, `envelope_lifetime_invalid`, `envelope_issued_in_future`, `nonce_invalid`, `signature_invalid`¹, `public_key_invalid`, `callback_payload_invalid`, `callback_status_invalid`, `callback_capability_invalid`, `register_not_object`, `register_field_unknown`, `register_field_missing`, `agent_id_invalid`, `capabilities_invalid`, `capability_invalid`, `endpoint_invalid`, `transport_invalid`, `org_id_invalid`, `org_unknown`, `ack_not_object`, `ack_field_unknown`, `ack_lease_required` |
+| 401/403 | `signature_invalid` (registered keys but none verifies), `source_not_registered` (no agent of that product), `source_product_mismatch` (callback), `agent_credential_mismatch` (a `pxag_` caller acting for another agent), `lease_foreign` (the lease belongs to another agent), missing/insufficient credential |
+| 404 | `unknown_capability`, `task_not_found`, `agent_not_found` |
+| 409 | `envelope_expired`, `replayed_nonce`, `task_id_conflict`, `task_state_conflict`, `task_expired`, `task_attempts_exhausted`, `agent_identity_conflict`, `agent_disabled`, `org_suspended`, `task_agent_unknown`, `lease_invalid`, `lease_superseded`, `lease_expired` |
 | 413 | `body_too_large` (JSON body > 1 MiB) |
+| 500 | `lease_corrupt` (the stored envelope is no longer JSON — a damaged row, not a client error) |
 | 503 | `no_healthy_agent`, `pap_crypto_unavailable` (no crypto wheel on the verifying host) |
 
 ¹ malformed signature *encoding/length* is a 400; a well-formed signature that
@@ -355,9 +435,22 @@ does not verify is a 401.
 - **No confidentiality**: the hub sees payloads in plaintext; put secrets in
   references (ids, sealed blobs), not in PAP payloads.
 - **Endpoint discipline**: delivery only to registered `https` endpoints (http
-  only on loopback/private networks), no redirects followed, no credentials in
-  URLs. Registration is admin-gated; an attacker who can register an endpoint
-  has already won the admin credential.
+  only on loopback/private networks), no credentials in URLs. Every delivery
+  re-resolves the host once, refuses the endpoint if any answer is a
+  metadata/link-local address, refuses private answers unless the operator set
+  `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS=1`, then dials the validated address with
+  the original host for `Host`/SNI (no second lookup, so no rebinding). A 3xx is
+  `redirect_refused`, never followed. Failures are recorded as stable codes
+  (`ssrf_blocked`, `resolve_failed`, `redirect_refused`, `connect_error`, …)
+  inside the task's attempt list. Registration is admin-gated; an attacker who
+  can register an endpoint has already won the admin credential — the transport
+  checks are defence against a *registered* endpoint that lies about where its
+  name resolves today.
+- **Credential surface**: a `pxag_` token is one agent, one closed scope list,
+  hash-only at rest, revocable in one write; it can never reach admin or
+  credential-management routes, and every dead presentation is audited without
+  token material. The pull ack is authenticated by that credential plus the
+  lease id; the signed envelope stays the unit of intent.
 - **Least data**: the task view and the reproducibility hashes let operators
   audit routing without reading payload content; error details name rules, not
   values.
@@ -375,8 +468,10 @@ reporting out of the dispatch namespace forever.
 | topic | source |
 |-------|--------|
 | envelope, canonical JSON, signing | `gateway/app/pap/envelope.py` |
-| registry, routing, replay ledger, callbacks | `gateway/app/pap/scheduler.py` |
+| registry, routing, replay ledger, callbacks, leases | `gateway/app/pap/scheduler.py` |
+| pinned, redirect-free delivery | `gateway/app/pap/transport.py` |
+| agent credentials, scopes, audit | `gateway/security/agent_identity.py` |
 | routes and error handler | `gateway/app/main.py` (`/api/v1/pap/…`) |
-| tables (`pap_agents`, `pap_tasks`, `pap_replays`) | `gateway/app/database.py` (schema v7) |
-| conformance tests | `gateway/tests/test_pap.py` |
-| self-test checks (incl. the §4.1 vector) | `gateway/app/pap/__init__.py` |
+| tables (`pap_agents`, `pap_tasks`, `pap_replays`, `pap_leases`, `agent_credentials`, `agent_credential_audit`, `organizations`, `agent_grants`) | `gateway/app/database.py` (schema v8) |
+| conformance tests | `gateway/tests/test_pap.py`, `test_pap_pull.py`, `test_pap_ssrf.py`, `test_agent_identity.py` |
+| self-test checks (incl. the §4.1 vector and the credential group) | `gateway/app/pap/__init__.py`, `gateway/security/agent_identity.py` |
