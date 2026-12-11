@@ -9,17 +9,23 @@ call each other's capabilities without each pair inventing its own transport.
 PAP v1 makes the unit a signed envelope (see :mod:`app.pap.envelope`) and this
 module is the control plane in front of it:
 
-* **registration** (admin token) publishes an agent, its product, the closed
-  list of capabilities it implements, and the one HTTPS endpoint that accepts
-  its tasks. Registration doubles as the heartbeat — the brief asks for one
-  route, and a fresh registration is exactly the evidence that the agent is
-  alive;
+* **registration** publishes an agent, its product, the closed list of
+  capabilities it implements, its delivery mode (``push``/``pull``) and the one
+  endpoint that accepts its tasks. Registration doubles as the heartbeat, and
+  the dedicated heartbeat route exists for credentials that hold only
+  ``pap:heartbeat``;
 * **dispatch** verifies the envelope signature against a key registered for the
   claimed ``source_product``, records the nonce, resolves the capability to the
-  healthiest agent, and delivers the signed envelope over HTTP with a bounded
-  timeout. A delivery that times out or answers non-2xx is retried on the next
-  eligible agent in the same dispatch (the timeout fallback), and three
-  consecutive failures open that agent's circuit until its next heartbeat;
+  healthiest agent, and either POSTs the signed envelope (``push``) or parks it
+  targeted at the agent for a lease (``pull``). A push delivery that times out
+  or answers non-2xx is retried on the next eligible agent in the same
+  dispatch; three consecutive failures open that agent's circuit until its next
+  heartbeat;
+* **lease/acknowledge** is the NAT-friendly half of the queue: a pull agent
+  leases the oldest task targeted at it, gets the signed envelope, and reports
+  the result with the lease id. A lease has a short TTL; an expired lease
+  returns the task to the queue (bounded by ``MAX_TASK_ATTEMPTS``) so a crashed
+  agent cannot strand work. The task lifecycle therefore gains ``leased``;
 * **callback** accepts the target agent's signed result envelope for one task.
   A task is completed once; a byte-identical callback is an idempotent
   duplicate, a different verdict is a refusal.
@@ -53,6 +59,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import secrets
 import sqlite3
 import time
 import urllib.error
@@ -81,6 +88,7 @@ __all__ = [
     "AGENT_DEGRADED_WINDOW_MS",
     "CIRCUIT_FAILURE_THRESHOLD",
     "DELIVERY_TIMEOUT_SECONDS",
+    "LEASE_TTL_MS",
     "MAX_DELIVERY_ATTEMPTS",
     "MAX_TASK_ATTEMPTS",
     "PapService",
@@ -110,14 +118,23 @@ MAX_TASK_ATTEMPTS = 8
 #: this bounds a request rather than the gateway's event loop.
 DELIVERY_TIMEOUT_SECONDS = 4.0
 
+#: One pull lease's lifetime. Short enough that a crashed agent strands a task
+#: for a minute, long enough that a slow task is not re-queued mid-flight. The
+#: envelope's own ``expires_at`` still caps it, so a lease never outlives the
+#: signature that created the task.
+LEASE_TTL_MS = 60_000
+
 #: How long an accepted nonce is remembered past its envelope's expiry. The
 #: envelope itself cannot be replayed after ``expires_at``, so this only keeps
 #: the "seen this nonce" evidence long enough to explain a late replay.
 REPLAY_RETENTION_MS = 24 * 60 * 60 * 1000
 
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+ORG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MAX_CAPABILITIES = 32
 MAX_ENDPOINT_CHARS = 512
+MAX_DISPLAY_NAME_CHARS = 64
+TRANSPORTS = ("push", "pull")
 
 
 def _now(now_ms_value: Optional[int]) -> int:
@@ -246,27 +263,55 @@ class PapService:
         clock: Optional[Any] = None,
     ) -> None:
         self.db = db
-        self.fetcher = fetcher if fetcher is not None else http_fetcher
+        if fetcher is None:
+            # Hardened default: pinned DNS, no redirects, private destinations
+            # refused. `main.py` passes an explicitly configured fetcher.
+            from .transport import pinned_fetcher
+
+            fetcher = pinned_fetcher()
+        self.fetcher = fetcher
         self._clock = clock if clock is not None else (lambda: int(time.time() * 1000))
 
     # ── agents ──────────────────────────────────────────────────────────────
 
-    def register(self, body: Any, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
-        """Create or heartbeat one agent. The only admin-side registry write."""
+    def register(
+        self,
+        body: Any,
+        *,
+        now_ms_value: Optional[int] = None,
+        signer_agent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create or heartbeat one agent. The only admin-side registry write.
+
+        ``signer_agent_id`` is set when the caller authenticated with a ``pxag_``
+        credential. Such a caller may only refresh *its own* record, may not
+        create an agent (that is the operator's grant), and may not widen its
+        own capability list — a self-declared capability is a claim on work the
+        operator never routed to it.
+        """
         now = self._now(now_ms_value)
         if not isinstance(body, Mapping):
             raise PapError("register_not_object", "the registration body must be a JSON object")
-        allowed = {"agent_id", "product", "public_key", "capabilities", "endpoint"}
+        allowed = {
+            "agent_id", "product", "public_key", "capabilities", "endpoint",
+            "transport", "org_id", "display_name",
+        }
         unknown = sorted(set(body) - allowed)
         if unknown:
             raise PapError("register_field_unknown", "unknown registration field(s): %s" % ", ".join(unknown))
-        missing = sorted(allowed - set(body))
+        missing = sorted({"agent_id", "product", "public_key", "capabilities", "endpoint"} - set(body))
         if missing:
             raise PapError("register_field_missing", "missing registration field(s): %s" % ", ".join(missing))
 
         agent_id = body.get("agent_id")
         if not isinstance(agent_id, str) or not AGENT_ID_RE.match(agent_id):
             raise PapError("agent_id_invalid", "agent_id must match %s" % AGENT_ID_RE.pattern)
+        if signer_agent_id is not None and str(agent_id) != str(signer_agent_id):
+            raise PapError(
+                "agent_credential_mismatch",
+                "this credential belongs to %r, not %r" % (signer_agent_id, agent_id),
+                status_code=403,
+            )
         product = body.get("product")
         if product not in SOURCE_PRODUCTS:
             raise PapError("source_product_unknown", "product must be one of %s" % ", ".join(SOURCE_PRODUCTS))
@@ -275,9 +320,42 @@ class PapService:
         capabilities = normalize_capabilities(body.get("capabilities"))
         endpoint = validate_endpoint(body.get("endpoint"))
 
+        transport = body.get("transport", "push")
+        if transport not in TRANSPORTS:
+            raise PapError("transport_invalid", "transport must be one of %s" % ", ".join(TRANSPORTS))
+        org_id = str(body.get("org_id") or "")
+        if org_id and not ORG_ID_RE.match(org_id):
+            raise PapError("org_id_invalid", "org_id must match %s" % ORG_ID_RE.pattern)
+        display_name = str(body.get("display_name") or "")
+        if len(display_name) > MAX_DISPLAY_NAME_CHARS or any(ord(ch) < 32 for ch in display_name):
+            raise PapError(
+                "display_name_invalid",
+                "display_name must be at most %d printable characters" % MAX_DISPLAY_NAME_CHARS,
+            )
+
         with self.db.transaction() as conn:
+            if org_id:
+                org = conn.execute(
+                    "SELECT status FROM organizations WHERE org_id = ?", (org_id,)
+                ).fetchone()
+                if org is None:
+                    raise PapError("org_unknown", "organisation %r does not exist" % org_id)
+                if str(org["status"]) != "active":
+                    raise PapError("org_suspended", "organisation %r is not active" % org_id, status_code=409)
             row = conn.execute("SELECT * FROM pap_agents WHERE agent_id = ?", (agent_id,)).fetchone()
             if row is not None:
+                if signer_agent_id is not None:
+                    try:
+                        granted = set(json.loads(str(row["capabilities_json"] or "[]")))
+                    except ValueError:
+                        granted = set()
+                    if granted != set(capabilities):
+                        raise PapError(
+                            "capabilities_locked",
+                            "an agent credential cannot change its capability list;"
+                            " ask the operator to re-register the agent",
+                            status_code=409,
+                        )
                 if str(row["product"]) != product:
                     raise PapError(
                         "agent_identity_conflict",
@@ -290,17 +368,37 @@ class PapService:
                         "agent %r already has a different public key; register a new agent id to rotate" % agent_id,
                         status_code=409,
                     )
+                keep_transport = transport if "transport" in body else str(row["transport"] or "push")
+                keep_org = org_id if "org_id" in body else str(row["org_id"] or "")
+                keep_name = display_name if "display_name" in body else str(row["display_name"] or "")
+                if keep_org and keep_org != str(row["org_id"] or ""):
+                    org = conn.execute(
+                        "SELECT status FROM organizations WHERE org_id = ?", (keep_org,)
+                    ).fetchone()
+                    if org is None or str(org["status"]) != "active":
+                        raise PapError("org_unknown", "organisation %r is missing or suspended" % keep_org)
                 conn.execute(
-                    "UPDATE pap_agents SET capabilities_json = ?, endpoint = ?, consecutive_failures = 0,"
+                    "UPDATE pap_agents SET capabilities_json = ?, endpoint = ?, transport = ?,"
+                    " org_id = ?, display_name = ?, consecutive_failures = 0,"
                     " last_heartbeat_ms = ?, updated_at_ms = ? WHERE agent_id = ?",
-                    (json.dumps(capabilities), endpoint, now, now, agent_id),
+                    (json.dumps(capabilities), endpoint, keep_transport, keep_org, keep_name,
+                     now, now, agent_id),
                 )
             else:
+                if signer_agent_id is not None:
+                    raise PapError(
+                        "agent_not_found",
+                        "an agent credential cannot create agent %r; the operator registers it"
+                        % agent_id,
+                        status_code=404,
+                    )
                 conn.execute(
                     "INSERT INTO pap_agents (agent_id, product, public_key, capabilities_json, endpoint,"
-                    " consecutive_failures, last_heartbeat_ms, registered_at_ms, updated_at_ms)"
-                    " VALUES (?,?,?,?,?,0,?,?,?)",
-                    (agent_id, product, public_key, json.dumps(capabilities), endpoint, now, now, now),
+                    " transport, org_id, display_name, status, consecutive_failures,"
+                    " last_heartbeat_ms, registered_at_ms, updated_at_ms)"
+                    " VALUES (?,?,?,?,?,?,?,?,'active',0,?,?,?)",
+                    (agent_id, product, public_key, json.dumps(capabilities), endpoint,
+                     transport, org_id, display_name, now, now, now),
                 )
             row = conn.execute("SELECT * FROM pap_agents WHERE agent_id = ?", (agent_id,)).fetchone()
 
@@ -309,6 +407,24 @@ class PapService:
             "agent": self._agent_view(row, now),
             "heartbeat_at_ms": now,
         }
+
+    def heartbeat(self, agent_id: str, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
+        """Record liveness only. A heartbeat is evidence of recovery, so it
+        closes the delivery circuit; it never changes identity or capabilities."""
+        now = self._now(now_ms_value)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM pap_agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            if row is None:
+                raise PapError("agent_not_found", "no agent %r" % agent_id, status_code=404)
+            if str(row["status"]) != "active":
+                raise PapError("agent_disabled", "agent %r is disabled" % agent_id, status_code=409)
+            conn.execute(
+                "UPDATE pap_agents SET last_heartbeat_ms = ?, consecutive_failures = 0,"
+                " updated_at_ms = ? WHERE agent_id = ?",
+                (now, now, agent_id),
+            )
+            row = conn.execute("SELECT * FROM pap_agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        return {"ok": True, "agent": self._agent_view(row, now), "heartbeat_at_ms": now}
 
     def capabilities(self, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
         """The capability view: every agent, plus one row per capability name."""
@@ -332,14 +448,32 @@ class PapService:
 
     # ── dispatch ────────────────────────────────────────────────────────────
 
-    def dispatch(self, raw_envelope: Any, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
-        """Verify, switch-once-record, route, deliver. Idempotent by task_id."""
+    def dispatch(
+        self,
+        raw_envelope: Any,
+        *,
+        now_ms_value: Optional[int] = None,
+        signer_agent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verify, switch-once-record, route, deliver. Idempotent by task_id.
+
+        ``signer_agent_id`` is set when the caller authenticated with a
+        ``pxag_`` credential: the envelope's signing key must belong to that
+        agent, not merely to the claimed product.
+        """
         now = self._now(now_ms_value)
         envelope = validate_envelope(raw_envelope, now_ms_value=now)
         if envelope["target_capability"] == CALLBACK_CAPABILITY:
             raise PapError("target_capability_reserved", "%s is reserved for callbacks" % CALLBACK_CAPABILITY)
 
         source = self._resolve_signer(envelope)
+        if signer_agent_id is not None and str(source["agent_id"]) != str(signer_agent_id):
+            raise PapError(
+                "agent_credential_mismatch",
+                "this credential belongs to %r, but the envelope was signed by %r"
+                % (signer_agent_id, source["agent_id"]),
+                status_code=403,
+            )
         request_sha = _request_sha256(envelope)
         envelope_sha = _envelope_sha256(envelope)
 
@@ -455,6 +589,17 @@ class PapService:
         made = 0
         for agent in list(candidates)[:MAX_DELIVERY_ATTEMPTS]:
             made += 1
+            if str(agent["transport"] or "push") == "pull":
+                # A NAT-bound agent pulls. Routing still picks the agent; the
+                # envelope stays parked until that agent leases it.
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE pap_tasks SET status = 'queued', target_agent_id = ?,"
+                        " dispatched_at_ms = COALESCE(dispatched_at_ms, ?), attempts = ?,"
+                        " error_json = NULL, updated_at_ms = ? WHERE task_id = ?",
+                        (agent["agent_id"], now, base_attempts + made, now, task_id),
+                    )
+                return
             failure = self._post(agent, envelope)
             if failure is None:
                 with self.db.transaction() as conn:
@@ -505,7 +650,10 @@ class PapService:
                 "agent_id": str(agent["agent_id"]),
                 "host": _endpoint_host(endpoint),
                 "outcome": "network_error",
-                "error": type(exc).__name__,
+                # The hardened transport carries a stable code (`ssrf_blocked`,
+                # `redirect_refused`, `timeout`); a bare exception name would
+                # put class names into the audit trail instead.
+                "error": str(getattr(exc, "code", "") or type(exc).__name__),
             }
         if 200 <= int(status_code) < 300:
             return None
@@ -514,6 +662,231 @@ class PapService:
             "host": _endpoint_host(endpoint),
             "outcome": "http_%d" % int(status_code),
         }
+
+    # ── pull queue ──────────────────────────────────────────────────────────
+
+    def _reclaim_leases(self, conn: sqlite3.Connection, now: int) -> None:
+        """Expire leases past their TTL and put their tasks back on the queue.
+
+        This runs inside the caller's write transaction, on every lease, ack
+        and task read. There is no background thread: a lease left by a crashed
+        agent is reclaimed by the next thing that looks, and the task's attempt
+        counter is what bounds how long a crash loop can keep requeueing.
+        """
+        leases = conn.execute(
+            "SELECT * FROM pap_leases WHERE status = 'active' AND expires_at_ms <= ?",
+            (now,),
+        ).fetchall()
+        for lease in leases:
+            conn.execute(
+                "UPDATE pap_leases SET status = 'expired'"
+                " WHERE task_id = ? AND lease_id = ? AND status = 'active'",
+                (lease["task_id"], lease["lease_id"]),
+            )
+            task = conn.execute(
+                "SELECT * FROM pap_tasks WHERE task_id = ?", (lease["task_id"],)
+            ).fetchone()
+            if task is None or str(task["status"]) != "leased":
+                continue
+            if str(task["target_agent_id"]) != str(lease["agent_id"]):
+                continue
+            attempts = int(task["attempts"]) + 1
+            conn.execute(
+                "UPDATE pap_agents SET consecutive_failures = consecutive_failures + 1,"
+                " last_failure_ms = ?, updated_at_ms = ? WHERE agent_id = ?",
+                (now, now, lease["agent_id"]),
+            )
+            if now >= int(task["expires_at_ms"]):
+                conn.execute(
+                    "UPDATE pap_tasks SET status = 'timed_out', attempts = ?, completed_at_ms = ?,"
+                    " updated_at_ms = ? WHERE task_id = ?",
+                    (attempts, now, now, task["task_id"]),
+                )
+            elif attempts >= MAX_TASK_ATTEMPTS:
+                conn.execute(
+                    "UPDATE pap_tasks SET status = 'delivery_failed', attempts = ?,"
+                    " error_json = ?, updated_at_ms = ? WHERE task_id = ?",
+                    (
+                        attempts,
+                        json.dumps(
+                            {"code": "lease_expired", "attempts": attempts},
+                            separators=(",", ":"),
+                        ),
+                        now,
+                        task["task_id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE pap_tasks SET status = 'queued', attempts = ?, updated_at_ms = ?"
+                    " WHERE task_id = ?",
+                    (attempts, now, task["task_id"]),
+                )
+
+    def lease(self, agent_id: str, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
+        """Take the oldest queued task targeted at this agent, or answer none.
+
+        A pull agent registers once and polls; nothing dials it, so it can live
+        behind NAT. The lease is bounded by both the TTL and the envelope's own
+        expiry, and the acknowledgement must carry the lease id that was issued.
+        """
+        now = self._now(now_ms_value)
+        agent = self._agent_row(str(agent_id))
+        if agent is None:
+            raise PapError("agent_not_found", "no agent %r" % agent_id, status_code=404)
+        if str(agent["status"]) != "active":
+            raise PapError("agent_disabled", "agent %r is disabled" % agent_id, status_code=409)
+
+        with self.db.transaction() as conn:
+            self._reclaim_leases(conn, now)
+            task = conn.execute(
+                "SELECT * FROM pap_tasks WHERE target_agent_id = ? AND status = 'queued'"
+                " AND expires_at_ms > ? ORDER BY issued_at_ms, task_id LIMIT 1",
+                (str(agent_id), now),
+            ).fetchone()
+            if task is None:
+                return {"ok": True, "lease": None}
+            lease_id = "pls_" + secrets.token_urlsafe(12)
+            expires = min(now + LEASE_TTL_MS, int(task["expires_at_ms"]))
+            existing = conn.execute(
+                "SELECT task_id FROM pap_leases WHERE task_id = ?", (task["task_id"],)
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO pap_leases (task_id, lease_id, agent_id, status,"
+                    " leased_at_ms, expires_at_ms) VALUES (?,?,?,'active',?,?)",
+                    (task["task_id"], lease_id, str(agent_id), now, expires),
+                )
+            else:
+                conn.execute(
+                    "UPDATE pap_leases SET lease_id = ?, agent_id = ?, status = 'active',"
+                    " leased_at_ms = ?, expires_at_ms = ? WHERE task_id = ?",
+                    (lease_id, str(agent_id), now, expires, task["task_id"]),
+                )
+            conn.execute(
+                "UPDATE pap_tasks SET status = 'leased', target_agent_id = ?,"
+                " dispatched_at_ms = COALESCE(dispatched_at_ms, ?), updated_at_ms = ?"
+                " WHERE task_id = ? AND status = 'queued'",
+                (str(agent_id), now, now, task["task_id"]),
+            )
+            conn.execute(
+                "UPDATE pap_agents SET consecutive_failures = 0, updated_at_ms = ? WHERE agent_id = ?",
+                (now, str(agent_id)),
+            )
+            task = conn.execute(
+                "SELECT * FROM pap_tasks WHERE task_id = ?", (task["task_id"],)
+            ).fetchone()
+
+        try:
+            envelope = json.loads(str(task["envelope_json"]))
+        except ValueError:
+            raise PapError("lease_corrupt", "the stored envelope is not JSON", status_code=500) from None
+        return {
+            "ok": True,
+            "lease": {
+                "lease_id": lease_id,
+                "agent_id": str(agent_id),
+                "task_id": str(task["task_id"]),
+                "capability": str(task["target_capability"]),
+                "attempts": int(task["attempts"]),
+                "expires_at_ms": int(expires),
+                "envelope": envelope,
+            },
+        }
+
+    def acknowledge(
+        self,
+        agent_id: str,
+        task_id: str,
+        body: Any,
+        *,
+        now_ms_value: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Complete a leased task with ``{lease_id, status, result|error}``.
+
+        The lease id is the proof of possession: an ack from another agent, or
+        for a lease that was superseded or expired, completes nothing.
+        """
+        now = self._now(now_ms_value)
+        if not isinstance(body, Mapping):
+            raise PapError("ack_not_object", "the acknowledgement body must be a JSON object")
+        allowed = {"lease_id", "status", "result", "error"}
+        unknown = sorted(set(body) - allowed)
+        if unknown:
+            raise PapError("ack_field_unknown", "unknown acknowledgement field(s): %s" % ", ".join(unknown))
+        lease_id = str(body.get("lease_id") or "")
+        if not lease_id:
+            raise PapError("ack_lease_required", "lease_id is required")
+        payload = normalize_callback_payload(
+            {key: value for key, value in dict(body).items() if key != "lease_id"}
+        )
+        payload_sha = _payload_sha256(payload)
+
+        expired = ""
+        with self.db.transaction() as conn:
+            self._reclaim_leases(conn, now)
+            task = conn.execute("SELECT * FROM pap_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task is None:
+                raise PapError("task_not_found", "no task %r" % task_id, status_code=404)
+            duplicate = self._completion_verdict(task, payload_sha)
+            if duplicate is not None:
+                return self._task_body(task, now=now, idempotent=True, duplicate=duplicate)
+
+            lease = conn.execute(
+                "SELECT * FROM pap_leases WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if lease is None or str(lease["status"]) != "active":
+                raise PapError("lease_invalid", "this task has no active lease", status_code=409)
+            if str(lease["agent_id"]) != str(agent_id):
+                raise PapError(
+                    "lease_foreign",
+                    "the lease belongs to %r" % lease["agent_id"],
+                    status_code=403,
+                )
+            if str(lease["lease_id"]) != lease_id:
+                raise PapError(
+                    "lease_superseded",
+                    "the lease id does not match the active lease",
+                    status_code=409,
+                )
+            if now >= int(lease["expires_at_ms"]):
+                conn.execute(
+                    "UPDATE pap_leases SET status = 'expired' WHERE task_id = ? AND lease_id = ?",
+                    (task_id, lease_id),
+                )
+                expired = "lease_expired"
+            elif now >= int(task["expires_at_ms"]):
+                conn.execute(
+                    "UPDATE pap_leases SET status = 'expired' WHERE task_id = ? AND lease_id = ?",
+                    (task_id, lease_id),
+                )
+                conn.execute(
+                    "UPDATE pap_tasks SET status = 'timed_out', completed_at_ms = ?, updated_at_ms = ?"
+                    " WHERE task_id = ?",
+                    (now, now, task_id),
+                )
+                expired = "task_expired"
+            else:
+                conn.execute(
+                    "UPDATE pap_tasks SET status = ?, result_json = ?, completed_at_ms = ?,"
+                    " error_json = NULL, updated_at_ms = ? WHERE task_id = ?",
+                    (payload["status"], canonical_json(payload).decode("utf-8"), now, now, task_id),
+                )
+                conn.execute(
+                    "UPDATE pap_leases SET status = 'acked' WHERE task_id = ? AND lease_id = ?",
+                    (task_id, lease_id),
+                )
+                conn.execute(
+                    "UPDATE pap_agents SET consecutive_failures = 0, updated_at_ms = ? WHERE agent_id = ?",
+                    (now, str(agent_id)),
+                )
+                task = conn.execute(
+                    "SELECT * FROM pap_tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+
+        if expired:
+            raise PapError(expired, "the lease or task expired before this acknowledgement", status_code=409)
+        return self._task_body(task, now=now, idempotent=False)
 
     # ── tasks and callbacks ─────────────────────────────────────────────────
 
@@ -526,7 +899,13 @@ class PapService:
         row = self._expire_if_due(row, now)
         return self._task_body(row, now=now, idempotent=False)
 
-    def callback(self, raw_envelope: Any, *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:
+    def callback(
+        self,
+        raw_envelope: Any,
+        *,
+        now_ms_value: Optional[int] = None,
+        agent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Record one signed result. Completion is once; an identical retry is not a conflict."""
         now = self._now(now_ms_value)
         envelope = validate_envelope(raw_envelope, now_ms_value=now)
@@ -542,6 +921,13 @@ class PapService:
         agent = self._agent_row(str(task["target_agent_id"]))
         if agent is None:
             raise PapError("task_agent_unknown", "the task's target agent is not registered", status_code=409)
+        if agent_id is not None and str(agent["agent_id"]) != str(agent_id):
+            raise PapError(
+                "agent_credential_mismatch",
+                "this credential belongs to %r, but the task's target is %r"
+                % (agent_id, agent["agent_id"]),
+                status_code=403,
+            )
         if str(envelope["source_product"]) != str(agent["product"]):
             raise PapError("source_product_mismatch", "this task belongs to a %s agent" % agent["product"], status_code=401)
         if not verify_signature(envelope, agent["public_key"]):
@@ -577,6 +963,10 @@ class PapService:
                     "UPDATE pap_tasks SET status = ?, result_json = ?, completed_at_ms = ?,"
                     " error_json = NULL, updated_at_ms = ? WHERE task_id = ?",
                     (payload["status"], canonical_json(payload).decode("utf-8"), now, now, current["task_id"]),
+                )
+                conn.execute(
+                    "UPDATE pap_leases SET status = 'acked' WHERE task_id = ? AND status = 'active'",
+                    (current["task_id"],),
                 )
         if expired:
             raise PapError("task_expired", "task %r expired at %d" % (task["task_id"], task["expires_at_ms"]), status_code=409)
@@ -643,8 +1033,8 @@ class PapService:
         rows = self.db.query(
             "SELECT a.*,"
             " (SELECT COUNT(*) FROM pap_tasks t WHERE t.target_agent_id = a.agent_id"
-            "  AND t.status IN ('queued','dispatched')) AS active_tasks"
-            " FROM pap_agents a ORDER BY a.agent_id"
+            "  AND t.status IN ('queued','leased','dispatched')) AS active_tasks"
+            " FROM pap_agents a WHERE a.status = 'active' ORDER BY a.agent_id"
         )
         known = False
         eligible: List[Mapping[str, Any]] = []
@@ -728,16 +1118,21 @@ class PapService:
             ) from None
 
     def _expire_if_due(self, row: Mapping[str, Any], now: int) -> Mapping[str, Any]:
-        if str(row["status"]) in ("queued", "dispatched") and now >= int(row["expires_at_ms"]):
-            with self.db.transaction() as conn:
-                conn.execute(
-                    "UPDATE pap_tasks SET status = 'timed_out', completed_at_ms = ?, updated_at_ms = ?"
-                    " WHERE task_id = ? AND status IN ('queued','dispatched')",
-                    (now, now, row["task_id"]),
-                )
-            refreshed = self._task_row(str(row["task_id"]))
-            return refreshed if refreshed is not None else row
-        return row
+        status = str(row["status"])
+        if status not in ("queued", "dispatched", "leased"):
+            return row
+        if status != "leased" and now < int(row["expires_at_ms"]):
+            return row
+        with self.db.transaction() as conn:
+            self._reclaim_leases(conn, now)
+            conn.execute(
+                "UPDATE pap_tasks SET status = 'timed_out', completed_at_ms = ?, updated_at_ms = ?"
+                " WHERE task_id = ? AND status IN ('queued','dispatched','leased')"
+                " AND expires_at_ms <= ?",
+                (now, now, row["task_id"], now),
+            )
+        refreshed = self._task_row(str(row["task_id"]))
+        return refreshed if refreshed is not None else row
 
     def _agent_view(self, row: Mapping[str, Any], now: int) -> Dict[str, Any]:
         capabilities = json.loads(str(row["capabilities_json"] or "[]"))
@@ -745,7 +1140,8 @@ class PapService:
         health = health_for(row["last_heartbeat_ms"], now)
         active = int(
             self.db.scalar(
-                "SELECT COUNT(*) FROM pap_tasks WHERE target_agent_id = ? AND status IN ('queued','dispatched')",
+                "SELECT COUNT(*) FROM pap_tasks WHERE target_agent_id = ?"
+                " AND status IN ('queued','leased','dispatched')",
                 (row["agent_id"],),
                 default=0,
             )
@@ -756,6 +1152,10 @@ class PapService:
             "product": str(row["product"]),
             "capabilities": capabilities,
             "endpoint": str(row["endpoint"]),
+            "transport": str(row["transport"] or "push"),
+            "org_id": str(row["org_id"] or ""),
+            "display_name": str(row["display_name"] or ""),
+            "status": str(row["status"] or "active"),
             "endpoint_host": _endpoint_host(str(row["endpoint"])),
             "public_key_fingerprint": public_key_fingerprint(row["public_key"]),
             "health": health,
@@ -791,6 +1191,11 @@ class PapService:
                 error = json.loads(str(row["error_json"]))
             except ValueError:
                 error = None
+        lease_row = self.db.query_one(
+            "SELECT lease_id, agent_id, expires_at_ms FROM pap_leases"
+            " WHERE task_id = ? AND status = 'active'",
+            (row["task_id"],),
+        )
         task = {
             "task_id": str(row["task_id"]),
             "status": str(row["status"]),
@@ -806,6 +1211,11 @@ class PapService:
             "completed_at_ms": row["completed_at_ms"],
             "result": result,
             "error": error,
+            "lease": None if lease_row is None else {
+                "lease_id": str(lease_row["lease_id"]),
+                "agent_id": str(lease_row["agent_id"]),
+                "expires_at_ms": int(lease_row["expires_at_ms"]),
+            },
         }
         body: Dict[str, Any] = {"ok": True, "idempotent": bool(idempotent), "task": task}
         if duplicate is not None:

@@ -175,6 +175,7 @@ from app.crypto_service import (
     epoch_secret_plaintext,
 )
 from app.database import Database
+from app.compute import approvals as compute_approvals
 from app.compute import authorizer as compute_authorizer
 from app.compute import registry as compute_registry
 from app.data_lifecycle import cleanup as lifecycle_cleanup
@@ -188,7 +189,7 @@ from connectors import AdapterError as ConnectorAdapterError
 from connectors import commerce_adapter as commerce_connector
 from connectors import docs_adapter as docs_connector
 from connectors import payment_adapter as payment_connector
-from security import scoped_acl
+from security import agent_identity, scoped_acl
 from presets.booking_concierge import adapter as booking_adapter_module
 from marketplace import errors as marketplace_errors
 from marketplace import is_loopback_host
@@ -196,6 +197,7 @@ from marketplace import metering as catalog_metering
 from marketplace import store as catalog_store
 from app.vault import SecretBox, VaultError, vault_for
 from app.pap import PapError, PapService
+from app.pap.transport import pinned_fetcher as pap_pinned_fetcher
 from app.opaque_invite_codec import (
     LINK_PREFIX,
     InviteCodecError,
@@ -3270,9 +3272,20 @@ class Gateway:
         # restart. Construction also upgrades the schema to v7.
         self.runtime = RuntimeConfigService(self.db, config, bridge=self.bridge)
         # The cross-product scheduler. It holds no state of its own — agents,
-        # tasks and accepted nonces are rows — and its delivery transport is
-        # replaced in tests, which is why construction needs no configuration.
-        self.pap = PapService(self.db)
+        # tasks and accepted nonces are rows. Delivery resolves DNS once and
+        # pins the validated address; private destinations are an explicit
+        # operator opt-in (`POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS`).
+        self.pap = PapService(
+            self.db,
+            fetcher=pap_pinned_fetcher(
+                allow_private=bool(config.pap_allow_private_endpoints)
+            ),
+        )
+        # One 32-byte key for signed compute approvals, stable across workers
+        # and restarts. Configured explicitly, else derived from the root token.
+        self.compute_approval_key = compute_approvals.derive_key(
+            config.compute_approval_key, config.admin_token
+        )
         # The commercial connectors share one approval gate: an order is the only
         # high-risk action that also needs a place to park a pending verdict, and a
         # second in-memory registry would let two receipts for the same order
@@ -3896,6 +3909,9 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         service-account grant is named by its ``service_id``, which is the
         identity the catalog and the audit columns are keyed by.
         """
+        agent = agent_identity.grant_from_request(request)
+        if agent is not None:
+            return "agent:%s" % (agent.get("agent_id") or "unknown")
         grant = admin_auth.grant_from_request(request)
         if grant is None:
             service = scoped_acl.grant_from_request(request) or {}
@@ -4119,6 +4135,41 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         presented = admin_auth.presented_credential(
             request.headers, request.query_params.get("token") or ""
         )
+        # The agent tier is checked first on PAP routes only. A `pxag_` token
+        # is the narrowest credential in the suite: it names one agent and one
+        # closed set of `pap:*` scopes, and it can never reach admin surfaces
+        # (including the credential-management routes under the same prefix).
+        if path.startswith("/api/v1/pap/") and presented.startswith(agent_identity.TOKEN_PREFIX):
+            agent_grant, agent_rejected = agent_identity.resolve_presented(
+                gw.db, presented, path=path
+            )
+            if agent_grant is not None:
+                setattr(request.state, agent_identity.STATE_ATTR, agent_grant)
+                verdict = agent_identity.authorize_route(agent_grant, request.method, path)
+                if not verdict["allowed"]:
+                    agent_identity.record_audit(
+                        gw.db,
+                        credential_id=str(agent_grant.get("credential_id") or ""),
+                        agent_id=str(agent_grant.get("agent_id") or ""),
+                        action="request",
+                        detail={
+                            "path": path[:128],
+                            "outcome": "deny",
+                            "reason": verdict["reason"],
+                        },
+                    )
+                    return JSONResponse(
+                        {"ok": False, "error": "insufficient_scope", "detail": verdict["reason"]},
+                        status_code=403,
+                    )
+                return await call_next(request)
+            if agent_rejected is not None:
+                return JSONResponse(
+                    {"ok": False, "error": "unauthorized",
+                     "detail": "this agent credential is %s" % agent_rejected.get("reason")},
+                    status_code=401,
+                )
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         # The service-account tier is checked before the admin tier: a `pxs_`
         # token is not a credential `admin_auth` knows, and returning 401 from
         # there would hide the scoped decision this branch exists to make.
@@ -5244,14 +5295,33 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             raise bad_request("erase_invalid", str(exc)) from exc
         return {"ok": True, "result": result}
 
+    @app.post("/api/v1/compute/approvals")
+    async def compute_approval_mint(request: Request) -> Dict[str, Any]:
+        """Mint one signed, single-use approval token bound to a task."""
+        admin_required(request)
+        body = await json_body(request)
+        try:
+            result = compute_approvals.mint(
+                gw.db,
+                body,
+                key=gw.compute_approval_key,
+                principal=request_principal(request),
+            )
+        except compute_approvals.ApprovalError as exc:
+            raise GatewayError(exc.status, exc.code, exc.detail)
+        return result
+
     @app.post("/api/v1/compute/allocate")
     async def compute_allocate(request: Request) -> Dict[str, Any]:
-        """Default deny: a policy, a healthy node, a granted capability and the
-        user's explicit approval, or no allocation. Every refusal is audited."""
+        """Default deny: a policy, a healthy node, a granted capability and a
+        signed single-use approval, or no allocation. Every refusal is audited."""
         admin_required(request)
         body = await json_body(request)
         decision = compute_authorizer.authorize_allocation(
-            gw.db, body, principal=request_principal(request)
+            gw.db,
+            body,
+            principal=request_principal(request),
+            approval_key=gw.compute_approval_key,
         )
         if not decision["allowed"]:
             raise GatewayError(decision["status_code"], decision["reason"], decision["detail"])
@@ -5291,18 +5361,46 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 
     # ── cross-product scheduler (PAP v1) ────────────────────────────────────
     #
-    # The wire contract is docs/PAP-PROTOCOL-V1.md. All five routes sit behind
-    # the admin token: the token is what keeps the route table closed, and the
-    # envelope signature is what authorises an individual call, verifies who
-    # sent it and makes a replay detectable. Registration is the one write an
-    # operator makes; everything else is the protocol itself.
+    # The wire contract is docs/PAP-PROTOCOL-V1.md. Two credential tiers reach
+    # these routes: the operator (root/pxa_) and a registered agent's own
+    # `pxag_` token. The admin token keeps the whole table reachable; an agent
+    # credential is narrowed twice — the middleware maps its route to one
+    # `pap:*` scope, and the handlers below refuse a body that names a different
+    # agent. The envelope signature is what authorises an individual call,
+    # verifies who sent it and makes a replay detectable; the credential is what
+    # decides whether that agent was allowed on this route at all.
+    #
+    # Credential management is root-only and admin-only: an agent cannot mint,
+    # list or revoke credentials, its own included.
+
+    def pap_caller(request: Request) -> Optional[Dict[str, Any]]:
+        """The resolved ``pxag_`` grant, or ``None`` for the admin tier."""
+        return agent_identity.grant_from_request(request)
+
+    def pap_target(caller: Optional[Mapping[str, Any]], body: Mapping[str, Any]) -> str:
+        """The agent a heartbeat/lease/ack acts for, refusing a foreign name."""
+        wanted = str(body.get("agent_id") or "")
+        if caller is not None:
+            own = str(caller.get("agent_id") or "")
+            if wanted and wanted != own:
+                raise GatewayError(
+                    403,
+                    "agent_credential_mismatch",
+                    "this credential belongs to %r, not %r" % (own, wanted),
+                )
+            return own
+        if not wanted:
+            raise bad_request("agent_id_invalid", "agent_id is required")
+        return wanted
 
     @app.post("/api/v1/pap/register")
     async def pap_register(request: Request) -> Dict[str, Any]:
         """Publish (or heartbeat) one agent: product, capabilities, endpoint, key."""
-        admin_required(request)
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
         body = await json_body(request)
-        return gw.pap.register(body)
+        return gw.pap.register(body, signer_agent_id=(caller or {}).get("agent_id"))
 
     @app.get("/api/v1/pap/agents")
     async def pap_agents(request: Request) -> Dict[str, Any]:
@@ -5310,28 +5408,135 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         admin_required(request)
         return gw.pap.capabilities()
 
+    @app.post("/api/v1/pap/heartbeat")
+    async def pap_heartbeat(request: Request) -> Dict[str, Any]:
+        """Liveness only: records the beat and closes the delivery circuit."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        unknown = sorted(set(body) - {"agent_id"})
+        if unknown:
+            raise bad_request(
+                "heartbeat_field_unknown", "unknown heartbeat field(s): %s" % ", ".join(unknown)
+            )
+        return gw.pap.heartbeat(pap_target(caller, body))
+
     @app.post("/api/v1/pap/dispatch")
     async def pap_dispatch(request: Request) -> Dict[str, Any]:
         """Accept one signed envelope, record its nonce and deliver it to a capable agent."""
-        admin_required(request)
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
         body = await json_body(request)
         # Delivery is bounded per candidate, but it is still a blocking socket
         # call: off the event loop so one slow agent cannot stall every other
         # request this gateway is answering.
-        return await asyncio.to_thread(gw.pap.dispatch, body)
+        return await asyncio.to_thread(
+            gw.pap.dispatch, body, signer_agent_id=(caller or {}).get("agent_id")
+        )
+
+    @app.post("/api/v1/pap/lease")
+    async def pap_lease(request: Request) -> Dict[str, Any]:
+        """Pull transport: take the oldest task targeted at this agent."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        unknown = sorted(set(body) - {"agent_id"})
+        if unknown:
+            raise bad_request("lease_field_unknown", "unknown lease field(s): %s" % ", ".join(unknown))
+        return gw.pap.lease(pap_target(caller, body))
+
+    @app.post("/api/v1/pap/tasks/{task_id}/ack")
+    async def pap_ack(task_id: str, request: Request) -> Dict[str, Any]:
+        """Complete a leased task; the lease id is the proof of possession."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        agent_id = pap_target(caller, body)
+        return gw.pap.acknowledge(
+            agent_id, task_id, {key: value for key, value in body.items() if key != "agent_id"}
+        )
 
     @app.get("/api/v1/pap/tasks/{task_id}")
     async def pap_task(task_id: str, request: Request) -> Dict[str, Any]:
         """One task's state. Reading an expired task flips it to `timed_out`."""
-        admin_required(request)
-        return gw.pap.task(task_id)
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        result = gw.pap.task(task_id)
+        if caller is not None:
+            task = result.get("task") or {}
+            if str(caller.get("agent_id") or "") not in (
+                str(task.get("source_agent_id") or ""),
+                str(task.get("target_agent_id") or ""),
+            ):
+                # The caller is neither the signer nor the assignee: refuse
+                # without confirming the task exists.
+                raise not_found("task_not_found", "no task %r for this agent" % task_id)
+        return result
 
     @app.post("/api/v1/pap/callback")
     async def pap_callback(request: Request) -> Dict[str, Any]:
         """Record the target agent's signed verdict; completion happens once."""
-        admin_required(request)
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
         body = await json_body(request)
-        return gw.pap.callback(body)
+        return gw.pap.callback(body, agent_id=(caller or {}).get("agent_id"))
+
+    # ── agent credentials (root only) ───────────────────────────────────────
+    #
+    # A `pxag_` token is minted here, shown once, and stored as a SHA-256 hash.
+    # Revocation is immediate: the next presentation resolves to a named 401.
+    # The audit trail records lifecycle actions and dead-token presentations,
+    # never token material.
+
+    @app.get("/api/v1/pap/agent-credentials")
+    async def pap_agent_credentials(request: Request) -> Dict[str, Any]:
+        """List credentials (hashes' prefixes only), optionally filtered by agent."""
+        admin_required(request, root_only=True)
+        agent_id = str(request.query_params.get("agent_id") or "")
+        return {"ok": True, "credentials": agent_identity.list_credentials(gw.db, agent_id)}
+
+    @app.post("/api/v1/pap/agent-credentials")
+    async def pap_agent_credential_mint(request: Request) -> Dict[str, Any]:
+        """Mint one agent credential; the plaintext token appears in this reply only."""
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        try:
+            minted = agent_identity.mint(
+                gw.db,
+                agent_id=str(body.get("agent_id") or ""),
+                scopes=body.get("scopes"),
+                label=str(body.get("label") or ""),
+                org_id=str(body.get("org_id") or ""),
+                actor=request_principal(request),
+            )
+        except ValueError as exc:
+            raise bad_request("agent_credential_invalid", str(exc)) from exc
+        return {"ok": True, "token": minted["token"], "credential": minted["credential"]}
+
+    @app.post("/api/v1/pap/agent-credentials/{credential_id}/revoke")
+    async def pap_agent_credential_revoke(credential_id: str, request: Request) -> Dict[str, Any]:
+        """Revoke one credential; revoking twice is the same state."""
+        admin_required(request, root_only=True)
+        credential = agent_identity.revoke(gw.db, credential_id, actor=request_principal(request))
+        if credential is None:
+            raise not_found("credential_not_found", "no credential %r" % credential_id)
+        return {"ok": True, "credential": credential}
+
+    @app.get("/api/v1/pap/agent-credentials/audit")
+    async def pap_agent_credential_audit(request: Request) -> Dict[str, Any]:
+        """Credential lifecycle and dead-token presentations, newest first."""
+        admin_required(request, root_only=True)
+        try:
+            limit = int(request.query_params.get("limit") or 100)
+        except ValueError:
+            raise bad_request("limit_invalid", "limit must be an integer") from None
+        return {"ok": True, "audit": agent_identity.list_audit(gw.db, limit)}
 
     # ── diagnostics ─────────────────────────────────────────────────────────
 
@@ -7817,22 +8022,72 @@ def http_self_test() -> List[str]:
         missing_approval = client.post(
             "/api/v1/compute/allocate",
             json={"workspace_id": "http-ws-compute", "node_id": "http-node",
-                  "policy_id": "zero_retention", "capabilities": ["gpu"]},
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_1"},
             headers=headers,
         )
-        check("allocation_without_user_approval_is_refused_over_HTTP",
+        check("allocation_without_a_signed_approval_is_refused_over_HTTP",
               missing_approval.status_code == 403
               and missing_approval.json().get("error") == "approval_required")
+        old_approval = client.post(
+            "/api/v1/compute/allocate",
+            json={"workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_1",
+                  "approval": {"approved": True, "approval_id": "http-approval-1"}},
+            headers=headers,
+        )
+        check("the_approved_true_object_is_no_longer_an_approval_over_HTTP",
+              old_approval.status_code == 403
+              and old_approval.json().get("error") == "approval_required")
+        unauth_mint = client.post(
+            "/api/v1/compute/approvals",
+            json={"task_id": "http_compute_task_1", "capability": "gpu",
+                  "workspace_id": "http-ws-compute", "node_id": "http-node"},
+        )
+        check("the_approval_mint_needs_the_admin_token", unauth_mint.status_code == 401)
+        minted_approval = client.post(
+            "/api/v1/compute/approvals",
+            json={"task_id": "http_compute_task_1", "capability": "gpu",
+                  "workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "ttl_seconds": 120},
+            headers=headers,
+        )
+        approval_token = str(
+            (minted_approval.json() if minted_approval.status_code == 200 else {}).get("token") or ""
+        )
+        check("the_signed_approval_is_minted_over_HTTP",
+              minted_approval.status_code == 200 and approval_token.startswith("pxca1."))
+        wrong_task_alloc = client.post(
+            "/api/v1/compute/allocate",
+            json={"workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_2", "approval_token": approval_token},
+            headers=headers,
+        )
+        check("an_approval_for_another_task_is_refused_over_HTTP",
+              wrong_task_alloc.status_code == 403
+              and wrong_task_alloc.json().get("error") == "approval_task_mismatch")
         allowed_alloc = client.post(
             "/api/v1/compute/allocate",
             json={"workspace_id": "http-ws-compute", "node_id": "http-node",
                   "policy_id": "zero_retention", "capabilities": ["gpu"],
-                  "approval": {"approved": True, "approval_id": "http-approval-1"}},
+                  "task_id": "http_compute_task_1", "approval_token": approval_token},
             headers=headers,
         )
-        check("policy_capability_and_approval_together_allocate_over_HTTP",
+        check("policy_capability_and_a_signed_approval_together_allocate_over_HTTP",
               allowed_alloc.status_code == 200
               and allowed_alloc.json()["decision"]["allocation"]["allocation_id"].startswith("cal_"))
+        reused_approval = client.post(
+            "/api/v1/compute/allocate",
+            json={"workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_1", "approval_token": approval_token},
+            headers=headers,
+        )
+        check("a_consumed_approval_is_refused_on_the_second_use_over_HTTP",
+              reused_approval.status_code == 409
+              and reused_approval.json().get("error") == "approval_consumed")
         nodes_list = client.get("/api/v1/compute/nodes", headers=headers)
         check("the_node_list_reports_the_live_allocation",
               nodes_list.status_code == 200
@@ -7928,6 +8183,183 @@ def http_self_test() -> List[str]:
               and completed.json()["task"]["result"]["result"] == {"text": "ok"})
         unauthenticated_pap = client.get("/api/v1/pap/agents")
         check("the_PAP_registry_needs_the_admin_token", unauthenticated_pap.status_code == 401)
+
+        # Agent identity and the pull queue: a `pxag_` credential is minted by
+        # the root, narrowed to `pap:*` scopes, and can only act for its own
+        # agent. The pull transport parks a task until that agent leases it.
+        pap_pull_key = Ed25519PrivateKey.generate()
+        pull_public_key = encode_public_key(pap_pull_key.public_key().public_bytes_raw())
+        registered_pull = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-pull-node", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull"],
+                  "endpoint": "https://pull-node.example/pap",
+                  "transport": "pull"},
+            headers=headers,
+        )
+        check("a_pull_agent_registers_with_its_transport_over_HTTP",
+              registered_pull.status_code == 200
+              and registered_pull.json()["agent"]["transport"] == "pull")
+        minted_agent = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node",
+                  "scopes": ["pap:heartbeat", "pap:lease", "pap:status"],
+                  "label": "http pull node"},
+            headers=headers,
+        )
+        minted_agent_body = minted_agent.json() if minted_agent.status_code == 200 else {}
+        agent_token = str(minted_agent_body.get("token") or "")
+        agent_credential_id = str((minted_agent_body.get("credential") or {}).get("credential_id") or "")
+        agent_headers = {"x-admin-token": agent_token}
+        check("the_root_mints_a_pxag_credential_over_HTTP",
+              minted_agent.status_code == 200 and agent_token.startswith("pxag_")
+              and agent_credential_id.startswith("agc_"))
+        check("an_agent_credential_cannot_read_the_capability_view",
+              client.get("/api/v1/pap/agents", headers=agent_headers).status_code == 403)
+        check("an_agent_credential_cannot_manage_credentials",
+              client.get("/api/v1/pap/agent-credentials", headers=agent_headers).status_code == 403)
+        scoped_creds = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node", "scopes": ["pap:status"]},
+            headers=lifecycle_headers,
+        )
+        check("a_scoped_admin_token_cannot_mint_an_agent_credential",
+              scoped_creds.status_code == 403)
+        self_beat = client.post("/api/v1/pap/heartbeat", json={}, headers=agent_headers)
+        check("an_agent_credential_heartbeats_its_own_agent_over_HTTP",
+              self_beat.status_code == 200
+              and self_beat.json()["agent"]["agent_id"] == "http-pull-node")
+        foreign_beat = client.post(
+            "/api/v1/pap/heartbeat", json={"agent_id": "http-mac-node"}, headers=agent_headers
+        )
+        check("an_agent_credential_cannot_heartbeat_another_agent",
+              foreign_beat.status_code == 403
+              and foreign_beat.json().get("error") == "agent_credential_mismatch")
+
+        register_cred = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node", "scopes": ["pap:register"],
+                  "label": "http pull node register"},
+            headers=headers,
+        )
+        register_token = str(
+            (register_cred.json() if register_cred.status_code == 200 else {}).get("token") or ""
+        )
+        register_headers = {"x-admin-token": register_token}
+        self_register = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-pull-node", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull"],
+                  "endpoint": "https://pull-node.example/pap",
+                  "transport": "pull"},
+            headers=register_headers,
+        )
+        check("an_agent_credential_may_refresh_its_own_registration",
+              self_register.status_code == 200
+              and self_register.json()["agent"]["agent_id"] == "http-pull-node")
+        widened = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-pull-node", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull", "mac-node.llm.inference"],
+                  "endpoint": "https://pull-node.example/pap"},
+            headers=register_headers,
+        )
+        check("an_agent_credential_cannot_widen_its_own_capabilities",
+              widened.status_code == 409
+              and widened.json().get("error") == "capabilities_locked")
+        new_agent = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-new-agent", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull"],
+                  "endpoint": "https://pull-node.example/pap"},
+            headers=register_headers,
+        )
+        check("an_agent_credential_cannot_register_another_agent",
+              new_agent.status_code == 403
+              and new_agent.json().get("error") == "agent_credential_mismatch")
+
+        pull_envelope = sign_envelope({
+            "pap_version": "1.0",
+            "task_id": "http-pap-pull-1",
+            "source_product": "bot-studio",
+            "target_capability": "mac-node.llm.pull",
+            "payload": {"model": "popopx-small", "max_tokens": 16},
+            "issued_at": pap_now - 1_000,
+            "expires_at": pap_now + 120_000,
+            "nonce": "http_pap_pull_nonce_1",
+        }, pap_source_key.private_bytes_raw())
+        pull_dispatch = client.post("/api/v1/pap/dispatch", json=pull_envelope, headers=headers)
+        check("a_pull_dispatch_parks_the_task_for_its_agent",
+              pull_dispatch.status_code == 200
+              and pull_dispatch.json()["task"]["status"] == "queued"
+              and pull_dispatch.json()["task"]["target_agent_id"] == "http-pull-node"
+              and len(delivered_pap) == 1)
+        leased = client.post("/api/v1/pap/lease", json={}, headers=agent_headers)
+        leased_body = leased.json() if leased.status_code == 200 else {}
+        lease = leased_body.get("lease") or {}
+        check("the_pull_agent_leases_its_task_with_its_own_credential",
+              leased.status_code == 200
+              and lease.get("task_id") == "http-pap-pull-1"
+              and str(lease.get("lease_id") or "").startswith("pls_")
+              and (lease.get("envelope") or {}).get("task_id") == "http-pap-pull-1")
+        acknowledged = client.post(
+            "/api/v1/pap/tasks/http-pap-pull-1/ack",
+            json={"lease_id": lease.get("lease_id"), "status": "succeeded",
+                  "result": {"text": "pulled"}},
+            headers=agent_headers,
+        )
+        check("the_lease_is_acknowledged_with_its_id_over_HTTP",
+              acknowledged.status_code == 200
+              and acknowledged.json()["task"]["status"] == "succeeded"
+              and acknowledged.json()["task"]["result"]["result"] == {"text": "pulled"})
+        own_read = client.get("/api/v1/pap/tasks/http-pap-pull-1", headers=agent_headers)
+        foreign_read = client.get("/api/v1/pap/tasks/http-pap-task-1", headers=agent_headers)
+        check("an_agent_reads_its_own_task_and_not_a_foreign_one",
+              own_read.status_code == 200 and foreign_read.status_code == 404)
+
+        # The dispatcher's own credential must name the envelope's signer.
+        source_cred = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node", "scopes": ["pap:dispatch"],
+                  "label": "mismatch probe"},
+            headers=headers,
+        )
+        source_cred_token = str(
+            (source_cred.json() if source_cred.status_code == 200 else {}).get("token") or ""
+        )
+        mismatch = client.post(
+            "/api/v1/pap/dispatch", json=pull_envelope,
+            headers={"x-admin-token": source_cred_token},
+        )
+        check("a_dispatch_signed_by_another_agent_is_refused",
+              mismatch.status_code == 403
+              and mismatch.json().get("error") == "agent_credential_mismatch")
+
+        agent_audit = client.get("/api/v1/pap/agent-credentials/audit?limit=200", headers=headers)
+        audit_actions = [row.get("action") for row in
+                         ((agent_audit.json() if agent_audit.status_code == 200 else {}).get("audit") or [])]
+        check("the_credential_audit_records_mint_and_denials_without_tokens",
+              agent_audit.status_code == 200
+              and audit_actions.count("minted") == 3
+              and agent_token not in agent_audit.text
+              and register_token not in agent_audit.text)
+        revoked_agent = client.post(
+            "/api/v1/pap/agent-credentials/%s/revoke" % agent_credential_id, headers=headers
+        )
+        dead_lease = client.post("/api/v1/pap/lease", json={}, headers=agent_headers)
+        check("a_revoked_agent_credential_is_a_401_on_the_next_request",
+              revoked_agent.status_code == 200
+              and revoked_agent.json()["credential"]["status"] == "revoked"
+              and dead_lease.status_code == 401)
+        dead_audit = client.get("/api/v1/pap/agent-credentials/audit?limit=200", headers=headers)
+        check("the_revoked_presentation_lands_in_the_audit",
+              dead_audit.status_code == 200
+              and any(row.get("action") == "auth"
+                      for row in (dead_audit.json().get("audit") or [])))
 
         served = client.get("/")
         check("the_console_is_served_at_the_root",
@@ -8299,6 +8731,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.data_lifecycle.cleanup",
     "app.compute.registry",
     "app.compute.authorizer",
+    "app.compute.approvals",
     "app.vault",
     "app.node_pool",
     "app.node_pool_preset",
@@ -8325,6 +8758,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "marketplace.metering",
     "presets.booking_concierge",
     "security.scoped_acl",
+    "security.agent_identity",
     "presets.action_approval",
     "connectors.payment_adapter",
     "connectors.commerce_adapter",

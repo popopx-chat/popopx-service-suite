@@ -65,8 +65,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3800`）。这种机器能做的是跑 44 组自检里的 41 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3439 条 / 41 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3813`）。这种机器能做的是跑 46 组自检里的 43 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3501 条 / 43 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -456,6 +456,10 @@ python -m presets activate booking_concierge                         # 会议室
   所有已封装的频道、会话和连接器凭据都不可恢复；它不从 `POPOPX_ADMIN_TOKEN` 派生，
   也不要和数据目录放在同一份备份里。没装 `cryptography` 时启用密钥会在写入/读取处抛
   `VaultUnavailable`，而不是退回明文。
+- 占位密钥（全同字节，或 `passwordpassword…` 这类短单元重复）在 `POPOPX_ENV=production`
+  下直接拒绝启动，开发模式只追加启动警告：用可猜的密钥封装，等于让模板本身就能恢复
+  全部秘密。`POPOPX_VAULT_KEYS_OLD` 中的旧钥不检查——它们只读，拒绝会让轮换中途的
+  密文永远打不开。
 
 **作用域管理令牌（`gateway/app/admin_auth.py`，四条 `/api/v1/admin/tokens*` 路由）**
 - 根令牌仍由 `POPOPX_ADMIN_TOKEN` 提供，不存数据库。新增的 `pxa_…` 令牌只存 SHA-256
@@ -678,11 +682,17 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 `degraded`，再久 `offline`，从未心跳 `unknown`；注册是运营动作，`POST
 /api/v1/compute/nodes/{node_id}/heartbeat` **永远不会**顺手注册一个新节点。
 
-`POST /api/v1/compute/allocate` 的顺序是固定的：未知策略 400 → 未注册节点 404 → 非健康节点
-409 → 未声明能力 403 → 缺用户批准 403 → 并发已满 409；全部通过才写一行 `active` 的
-`compute_allocations`。批准必须是 `{"approved": true, "approval_id": "…"}`——`"yes"` 和 `1`
-都不算，字符串真值不能代替人点过按钮。每次拒绝都进 `compute_audit`，带具名原因与授权主体，
-不复制请求正文。`POST /api/v1/compute/workspaces/{workspace_id}/cleanup` 按工作区释放分配。
+`POST /api/v1/compute/allocate` 的拒绝顺序固定：请求畸形 400 → 未知工作区/节点 id 400 →
+未知策略 400 → 未注册节点 404 → 从未心跳 409 → 节点 `degraded`/`offline` 409 → 未声明能力
+403 → 任务 id 非法 400 → 缺批准 403 → 网关未配置批准钥 503 → 令牌被篡改/过期/已消费/绑定
+到别的 task/workspace/node/capability 403/409 → 并发已满 409；全部通过才写一行 `active` 的
+`compute_allocations`。批准是 `POST /api/v1/compute/approvals` 铸出的签名一次性令牌
+`pxca1.<payload>.<hmac>`：HMAC-SHA256 覆盖域分隔符与规范化载荷，绑定
+task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只消费一次且记下执行分配的
+主体。旧的 `{"approved": true, "approval_id": "…"}` 对象完全不再读取——它的任何写法都落在
+`approval_required`，和根本没有令牌一样。每次拒绝都进 `compute_audit`，带具名原因与授权
+主体，不复制请求正文。`POST /api/v1/compute/workspaces/{workspace_id}/cleanup` 按工作区
+释放分配。
 
 范围令牌现在能写 `core:data-lifecycle:ro|rw` 与 `core:compute:ro|rw`：资源名允许连字符，
 与 URL 段一致。还没有 HTTP 注册端点——注册目前是运维侧调用 `registry.register_node`；
@@ -710,9 +720,10 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 - **能力视图（`GET /api/v1/pap/agents`）**：健康度是派生值，从不落库——≤90 秒 `healthy`、
   ≤300 秒 `degraded`、再久 `down`；连续 3 次投递失败熔断打开，一次成功或一次新注册即
   合上。路由按能力名，排序为连续失败最少 → 负载最小 → 心跳最新 → `agent_id`。
-- **派发（`POST /api/v1/pap/dispatch`）**：最多尝试 3 个有能力的 agent，投递的是**完整
-  签名信封、一字不改**（带头 `X-Popopx-Pap-Version` 与 `X-Popopx-Pap-Task`）；单台故障
-  顺延下一台。幂等键是 `task_id` + 请求核心（`source_product`、`target_capability`、
+- **派发（`POST /api/v1/pap/dispatch`）**：对 push agent 最多尝试 3 个有能力的实例，投递的是
+  **完整签名信封、一字不改**（带头 `X-Popopx-Pap-Version` 与 `X-Popopx-Pap-Task`）；单台
+  故障顺延下一台。注册为 `transport: "pull"` 的 agent 永不被拨号：任务以 `queued` 停放等
+  它来领。幂等键是 `task_id` + 请求核心（`source_product`、`target_capability`、
   `payload`）的 SHA-256；nonce 台账以 `(source_agent_id, nonce)` 为键，截获的信封重放只是
   空操作，同一 nonce 配不同字节是 `409 replayed_nonce`。`delivery_failed` 的任务接受新信封
   重试（累计 ≤8 次）；任务在读取时越过 `expires_at` 才惰性翻为 `timed_out`——没有清扫器、
@@ -721,24 +732,53 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
   值 `pap.callback`，由**该任务的目标 agent** 签名；完成只有一次，载荷相同的重复裁决幂等
   （`duplicate: true`），完成后的不同裁决是 `409 task_state_conflict`，过期之后的裁决是
   `409 task_expired`。
-- **存储**：三张表（`pap_agents`、`pap_tasks`、`pap_replays`）走同一条增量迁移路径；
-  `PRAGMA user_version` 从 6 升到 7。任务视图不携带信封，也不携带载荷字节。
-- **控制台**：开放生态 → 「PAP 调度」完成注册、能力视图与派发/回调信封的粘贴提交；它的
-  五条路由全部登记在控制台 API 表中，和其余路由一样被漂移闸覆盖。
-- **测试**：`gateway/tests/test_pap.py` 共 33 个用例，把四条保证分开钉住——签名/异钥/
-  未注册来源三种拒绝，字节相同、只换 nonce、只换 task_id 三种冲突语义，按能力路由且投递
-  体逐字断言，以及投递故障顺延、全败重试、熔断开合与超时/迟到回调路径。自检组 `app.pap`
-  在有 crypto wheel 时 66 条、无 wheel 时 58 条，3.9.6 与 3.11.18 上一致（含公布向量）。
+- **Agent 凭据（`pxag_…`）**：第四层、也是最窄的一层凭据。根令牌为一个已注册 agent 铸一条
+  凭据，scope 必须是封闭词表 `pap:register`/`pap:heartbeat`/`pap:dispatch`/`pap:callback`/
+  `pap:status`/`pap:lease` 的显式子集；只存 SHA-256 哈希与 8 字符前缀，明文只在铸发响应里
+  出现一次。中间件只在 PAP 路由上解析 `pxag_` 令牌，每条路由只认自己那一个 scope——
+  `pap:status` 不能领租约，`pap:lease` 不能派发，任何写法都到不了 `/api/v1/admin/*`。每次
+  失效出示（已撤销、未知、scope 不足）都是具名 401/403 并落一条不含令牌材料的审计行；
+  铸发、撤销与列示为 root-only：`GET`/`POST /api/v1/pap/agent-credentials`、
+  `POST …/{credential_id}/revoke`、`GET …/audit`。agent 凭据可以重新注册**自己的**事实；
+  新的 `agent_id` 仍是运营动作。
+- **拉取通道（`transport: "pull"`）**：给 NAT 之后的 agent 用的队列。`POST
+  /api/v1/pap/lease` 领走一个停放任务，租约 id 形如 `pls_…`，同时受 60 秒 TTL 与信封自身
+  过期时间约束，任务转 `leased`；`POST /api/v1/pap/tasks/{task_id}/ack` 必须带上该租约 id
+  ——同样的裁决重放幂等（`duplicate: true`），不同裁决 `409 task_state_conflict`，拿别人的
+  租约 `403 lease_foreign`，用陈旧 id `409 lease_superseded`，租约过期或信封过期后的回执被
+  拒（`lease_invalid`/`task_expired`）。过期是惰性回收：下一次领取或读取时任务回队列、
+  `attempts + 1`，而新租约本身就是活着的证据，会把该 agent 的连续失败计数清零；信封已过期
+  时领走的任务只会停在 `timed_out`，绝不会 `succeeded`。
+- **出站投递做了 SSRF 加固**：每次 push 只解析一次端点主机，任一答案是元数据 link-local
+  地址就整段拒绝；RFC1918/回环答案默认拒绝，除非 `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS=1`；
+  然后按校验过的 IP 拨号、保留 Host/SNI 用的主机名（没有第二次 DNS，也就没有 rebinding）。
+  3xx 是 `redirect_refused`，绝不跟随。失败以稳定代码（`ssrf_blocked`、`redirect_refused`、
+  `connect_error` 等）记进任务的 attempt 列表。
+- **存储**：`PRAGMA user_version` 从 7 升到 8。PAP 增加 `pap_leases`，`pap_agents` 增加
+  `transport`、`org_id`、`display_name`、`status`，`pap_tasks` 增加 `leased` 状态；凭据层
+  增加 `organizations`、`agent_credentials`、`agent_grants`、`agent_credential_audit`；签名
+  算力批准增加 `compute_approvals`。全部增量，既有 agent 行读作 `push`/`active`。任务视图
+  不携带信封，也不携带载荷字节。
+- **控制台**：开放生态 → 「PAP 调度」完成注册、能力视图、派发/回调信封粘贴，另可记录一次
+  心跳、领取并回执拉取任务、铸发/列示/撤销 agent 凭据并查看审计；算力卡片则先铸 `pxca1.`
+  批准再分配。每个调用都登记在控制台 API 表中，和其余路由一样被漂移闸覆盖。
+- **测试**：`gateway/tests/test_pap.py` 共 32 个用例，把信封的几条保证分开钉住——签名/
+  异钥/未注册来源三种拒绝，字节相同、只换 nonce、只换 task_id 三种冲突语义，按能力路由
+  且投递体逐字断言，以及投递故障顺延、全败重试、熔断开合与超时/迟到回调路径。
+  `test_pap_pull.py`（6）与 `test_pap_ssrf.py`（6）用假解析器与假 socket 驱动租约/回执/
+  回收状态机与真实的定址 fetcher；`test_agent_identity.py`（12）钉住只存哈希、逐路由
+  scope、撤销与「审计不含令牌」。自检组 `app.pap`（有 wheel 66 条 / 无 wheel 58 条）与
+  `security.agent_identity`（27 条，无需 wheel）在 3.9.6 与 3.11.18 上一致。
 
 ## 接口一览
 
-175 条路由。本文件声明的 105 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+183 条路由。本文件声明的 113 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
 所以自检里有 `every_plugin_*` 与逐插件的 `plugin_<id>_answers_status_at_its_own_prefix` 补上另一半。
-声明路由里，数据生命周期三条（`GET`/`PUT` 策略、`POST` 擦除）、算力四条
-（`POST` 分配、`GET` 节点、`POST` 心跳、`POST` 工作区清理）与开放服务目录六条
+声明路由里，数据生命周期三条（`GET`/`PUT` 策略、`POST` 擦除）、算力五条
+（`POST` 分配、`POST` 批准、`GET` 节点、`POST` 心跳、`POST` 工作区清理）与开放服务目录六条
 （两条公开只读 `GET /api/catalog/services*`，四条本机管理员写路由：上架、下架、记一次调用、
 汇总导出）是前几批新增；上一批加七条：目录审核视图 `GET /api/v1/admin/catalog/services`
 （root-only，含草稿/驳回/暂停/墓碑）、`POST /api/catalog/services/{service_id}/lifecycle`
@@ -747,8 +787,11 @@ curl -s $API/api/v1/admin/tokens/audit?limit=20 -H "X-Admin-Token: $TOKEN"
 公开签名 webhook、root 双凭据退款）、电商八条（SKU 上/查、订单建/查/回执确认/履约/退款、公开
 商城 webhook）与文档同步五条（接收方注册/列表/启停、推送、拉取）。运行时配置一批再加两条：
 root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名、逐字段来源状态、
-节点数量与脱敏指纹，绝不含值）与同一 root 令牌下的 `PUT` 写入端。本批加五条 PAP 路由：
-注册、能力视图、派发、任务查询与结果回调。公开路由共 9 条：两条目录
+节点数量与脱敏指纹，绝不含值）与同一 root 令牌下的 `PUT` 写入端。PAP 批次另加五条路由：
+注册、能力视图、派发、任务查询与结果回调。本批再加八条：裸心跳
+`POST /api/v1/pap/heartbeat`，拉取对 `POST /api/v1/pap/lease` 与 `POST
+/api/v1/pap/tasks/{task_id}/ack`，四条 root-only 的 agent 凭据路由（列出、铸造、吊销、
+审计），以及签名批准铸造 `POST /api/v1/compute/approvals`。公开路由共 9 条：两条目录
 `GET` 仍是唯一免令牌的数据读路由，本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
 其余五条是页面、健康检查、设备签名与工作流令牌入口。
 
@@ -761,7 +804,7 @@ root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名�
 三种凭据都接受 `x-admin-token`、`X-Popopx-Admin-Token`、`Authorization: Bearer` 与 `?token=`
 这四种写法（`admin_auth.presented_credential`，`gateway/app/admin_auth.py:205`）。核心
 `admin_required` 与插件中间件 `admin_gate` 都走同一个解析器
-（`gateway/app/main.py:3907`、`:4095`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
+（`gateway/app/main.py:3923`、`:4111`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
 路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
 控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
 一起发（`gateway/app/static/index.html:18618`–`:18620`），一个令牌不用按路由切换。六类例外：
@@ -791,19 +834,22 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（70 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（72 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
-仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。
+仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。本批新增两个键：
+`POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS`（默认 `0`；置 `1` 也只放行私有/回环，元数据 link-local
+仍然拒绝）与 `POPOPX_COMPUTE_APPROVAL_KEY`（留空则从管理令牌派生批准 HMAC 钥，铸出的批准
+跨重启和多 worker 依然可验；只有想和管理令牌解耦时才显式设置）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
 `/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
 macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `EnvironmentFile=` 这个键，
-所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:696` 认它），
-端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:707-713`），进了就是第二份会悄悄赢的真相源。
+所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:702` 认它），
+端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:719-724`），进了就是第二份会悄悄赢的真相源。
 两边都是 0600、属主为服务账号，这不是文档口径而是代码里的判定：`_warn_if_world_readable()`
 （`gateway/app/config.py:127-144`）把 owner 之外**任何**一位都算一件事，`0640` 组可读和 `0644`
-世界可读收到同一句警告，因为能读这个文件的组就能读里面的 bearer token——`config.py:1370` 的
+世界可读收到同一句警告，因为能读这个文件的组就能读里面的 bearer token——`config.py:1378` 的
 `a_group_readable_env_file_warns_too` 就是钉住这一条的断言。
 
 `load_config()` 拒绝启动的条件都会打成一句人话而不是 traceback：`POPOPX_ADMIN_TOKEN` 缺失、
@@ -814,7 +860,7 @@ macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `Environ
 
 ## 自检
 
-每个模块都自带 `self_test()`，共 44 组，用下面这条命令一次性跑完：
+每个模块都自带 `self_test()`，共 46 组，用下面这条命令一次性跑完：
 
 ```bash
 # 两个代码块都从仓库根目录起跑
@@ -825,16 +871,16 @@ cd gateway && python3 -m app.main --self-test
 token 盖住的_admin 路由就不该开始监听），完整套件是开发/发布前的入口，三条命令分别由
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
-权威计数是这条命令自己打出来的最后一行。本机 2026-12-10 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **3439 条 / 41 组**：
+权威计数是这条命令自己打出来的最后一行。本机 2026-12-11 用一个无 wheel 的 3.11.18 venv
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **3501 条 / 43 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3695 条 / 44 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3780 条 / 46 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条，以及 PAP 组里
-8 条真签名检查：运行器逐组打印 `crypto_self_test 11 checks`、`http_self_test 100 checks` 与
+8 条真签名检查：运行器逐组打印 `crypto_self_test 11 checks`、`http_self_test 123 checks` 与
 `opaque_invite_codec.opaque_invite_self_test 50 checks`，而 `app.vault` 在有 `cryptography` 时是 44 条、
 没有时只有 13 条（31 条真实封装/解封/轮换检查被换成具名的 `VaultUnavailable` 断言），
 `app.runtime_config` 是 37 对 5（32 条真实加解密/AAD 检查需要 wheel），
@@ -842,20 +888,22 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `marketplace.manifest` 是 34 对 30、`marketplace.store` 是 52 对 50，`app.pap` 是 66 对 58
 （公布向量、验签/篡改/异钥与 e2e 派发/回调/重放检查在无 wheel 时折成一条具名的
 `pap_crypto_unavailable` 503 断言），
-所以 3439 + 11 + 50 + 100 + 31 + 32 + 18 + 4 + 2 + 8 = 3695。协议层在两种解释器下
+所以 3501 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 = 3780。协议层在两种解释器下
 都是同样的 317 条；缺少 `cryptography` 时新增的 invite 断言改为验证
-`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-10 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **3695 条 / 44 组、exit 0**；
-无 wheel 的 3.11.18 venv 是 **3439 条 / 41 组**。另测得第二个 3.11.18 venv（装同一份
-requirements，fastapi 0.165.2）同样逐组一致（**3695 / 44**），CI 每次推送都会同时重测
-3.9 与 3.11。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
+`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-11 重测过：
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **3780 条 / 46 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **3501 条 / 43 组**。另测得第二个 3.11.18 venv
+（装同一份 requirements，fastapi 0.167.0）同样逐组一致（**3780 / 46**），CI 每次推送都会
+同时重测 3.9 与 3.11。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
 （57）、`carddav_connector`（43）、`caldav_connector`（48）与 `slack_discord_plugin`（27）；它们把
 HMAC/SSRF、令牌过期与撤销、vCard 敏感字段剥离、CalDAV 标题零泄漏、逐工作区签名与失败退款
 都放进了可执行断言。作用域令牌那组是 `app.admin_auth`（53，新增 2 条证明
-`core:data-lifecycle:ro|rw` 这种带连字符的资源名可以通过解析、且 `ro` 只覆盖 GET），静态加密是 `app.vault`（44）。
+`core:data-lifecycle:ro|rw` 这种带连字符的资源名可以通过解析、且 `ro` 只覆盖 GET），agent
+凭据层是 `security.agent_identity`（27 条，无需 wheel——只存哈希、逐路由 scope、撤销、
+审计不含令牌），静态加密是 `app.vault`（44）。
 数据生命周期五组是 `app.data_lifecycle.policy`（26）、`retention`（13）、`audit`（14）、
-`policy_engine`（20）与 `cleanup`（14）；算力授权两组是 `app.compute.registry`（29）与
-`app.compute.authorizer`（23）。七组合计 139 条，直接覆盖「内存直通不落库」「按策略擦除」
+`policy_engine`（20）与 `cleanup`（14）；算力授权三组是 `app.compute.registry`（29）、
+`app.compute.authorizer`（31）与 `app.compute.approvals`（26）。八组合计 173 条，直接覆盖「内存直通不落库」「按策略擦除」
 「审计无正文」与「节点权限默认拒绝」四个场景；HTTP 组新增的 15 条把七个新路由从 401/403
 一路打到真实返回体，包括带连字符作用域令牌的读/写分离；目录路由这次再补 11 条：匿名可浏览、
 无令牌写 401、注册→筛选→详情、配额 2 次后第 3 次被拒、身份字段具名拒绝
@@ -954,8 +1002,8 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 44 组全绿、无 SKIPPED（本机实测 3695 条）
-../.venv/bin/python -m pytest                                # 227 passed：43 条适配器 + 184 条专用断言（生命周期 9、算力 13、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 35、出站 IDNA 6、节点池 14、运行时配置 11、PAP 33）
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 46 组全绿、无 SKIPPED（本机实测 3780 条）
+../.venv/bin/python -m pytest                                # 266 passed，分布在 20 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 46
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -964,9 +1012,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 44 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `3695 checks passed across 44 groups` 且没有任何 `group(s) skipped`，pytest 要求 `227 passed`。
+  `3780 checks passed across 46 groups` 且没有任何 `group(s) skipped`，pytest 要求 `266 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `3439 checks passed across 41 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `3501 checks passed across 43 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

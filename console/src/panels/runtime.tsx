@@ -1,9 +1,9 @@
 import { Button } from "glisse";
 import { useEffect, useState } from "react";
 import { call, errorMessage } from "../api";
-import { Check, TInput, TSelect } from "../controls";
+import { TInput, TSelect } from "../controls";
 import { useConsole } from "../store";
-import { Chip, ErrorNote, Field, PanelHead, ResultBox, Section, Table } from "../ui";
+import { Chip, ErrorNote, Field, PanelHead, ResultBox, Section, Table, TextArea } from "../ui";
 
 interface ResultRow {
   title: string;
@@ -37,8 +37,8 @@ export function RuntimePanel() {
   const [apNode, setApNode] = useState("");
   const [apPolicy, setApPolicy] = useState("zero_retention");
   const [apCaps, setApCaps] = useState("");
-  const [apId, setApId] = useState("");
-  const [apApproved, setApApproved] = useState(false);
+  const [apTask, setApTask] = useState("");
+  const [apToken, setApToken] = useState("");
   const [allocOut, setAllocOut] = useState<ResultRow[]>([]);
 
   function append(setter: (fn: (rows: ResultRow[]) => ResultRow[]) => void, title: string, payload: unknown) {
@@ -107,16 +107,36 @@ export function RuntimePanel() {
     }
   }
 
+  async function mintApproval() {
+    const caps = apCaps.split(/[\s,]+/).filter(Boolean);
+    try {
+      const r = await call("computeApprovalMint", {
+        body: {
+          task_id: apTask.trim(),
+          capability: caps[0] || "cpu",
+          workspace_id: apWs.trim(),
+          node_id: apNode.trim(),
+        },
+      });
+      setApToken(String(r.token || ""));
+      append(setAllocOut, "审批令牌已签发（一次性，绑定 task/工作区/节点/能力）", r);
+    } catch (e) {
+      toast(errorMessage(e), "bad");
+    }
+  }
+
   async function allocate() {
     const body: any = {
       workspace_id: apWs.trim(),
       node_id: apNode.trim(),
       policy_id: apPolicy.trim() || "zero_retention",
       capabilities: apCaps.split(/[\s,]+/).filter(Boolean),
+      task_id: apTask.trim(),
+      approval_token: apToken.trim(),
     };
-    if (apApproved) body.approval = { approved: true, approval_id: apId.trim() };
     try {
       const r = await call("computeAllocate", { body });
+      setApToken("");
       append(setAllocOut, "分配结果", r);
       await loadNodes();
     } catch (e) {
@@ -261,7 +281,7 @@ export function RuntimePanel() {
         ))}
       </Section>
 
-      <Section title="分配与工作区清理" note="默认拒绝：策略、健康节点、已声明能力与用户显式批准，缺一不可">
+      <Section title="分配与工作区清理" note="默认拒绝：策略、健康节点、已声明能力与一次性签名审批（绑定 task_id），缺一不可">
         <div className="grid2">
           <Field label="工作区">
             <TInput mono value={apWs} placeholder="workspace_id" onChange={(e) => setApWs(e.target.value)} />
@@ -272,15 +292,18 @@ export function RuntimePanel() {
           <Field label="策略">
             <TInput mono value={apPolicy} placeholder="policy_id（默认 zero_retention）" onChange={(e) => setApPolicy(e.target.value)} />
           </Field>
-          <Field label="能力">
+          <Field label="能力" hint="空格分隔；审批令牌覆盖其中的第一个能力">
             <TInput mono value={apCaps} placeholder="能力，空格分隔（如 gpu label:llm）" onChange={(e) => setApCaps(e.target.value)} />
           </Field>
-          <Field label="审批单号">
-            <TInput mono value={apId} placeholder="approval_id（用户审批单号）" onChange={(e) => setApId(e.target.value)} />
+          <Field label="task_id" hint="审批与分配绑定同一个 task_id">
+            <TInput mono value={apTask} placeholder="compute_task_0001" onChange={(e) => setApTask(e.target.value)} />
           </Field>
-          <Check label="用户已明确批准这次分配" checked={apApproved} onChange={setApApproved} />
         </div>
+        <Field label="审批令牌" hint="由「签发审批令牌」生成；一次性，消费后立即失效">
+          <TextArea rows={3} value={apToken} placeholder="pxca1.…" onChange={(e) => setApToken(e.target.value)} />
+        </Field>
         <div className="row" style={{ marginTop: 10 }}>
+          <Button onClick={mintApproval}>签发审批令牌</Button>
           <Button variant="filled" onClick={allocate}>
             申请分配
           </Button>

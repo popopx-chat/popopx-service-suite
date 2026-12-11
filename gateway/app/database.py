@@ -63,7 +63,12 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: v7 adds the PAP v1 scheduler tables: ``pap_agents`` (the capability
 #: registry), ``pap_tasks`` (one row per dispatched envelope) and
 #: ``pap_replays`` (accepted nonces). All additive; no existing row changes.
-SCHEMA_VERSION = 7
+#: v8 adds agent identity (``organizations``, ``agent_credentials``,
+#: ``agent_grants``, ``agent_credential_audit``), the pull queue
+#: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
+#: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
+#: display name and status columns; existing rows read as push/active.
+SCHEMA_VERSION = 8
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1110,6 +1115,12 @@ CREATE TABLE IF NOT EXISTS pap_agents (
     public_key          TEXT NOT NULL,
     capabilities_json   TEXT NOT NULL,
     endpoint            TEXT NOT NULL,
+    transport           TEXT NOT NULL DEFAULT 'push'
+                        CHECK (transport IN ('push','pull')),
+    org_id              TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','disabled')),
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     last_heartbeat_ms   INTEGER NOT NULL,
     last_failure_ms     INTEGER,
@@ -1122,9 +1133,10 @@ CREATE INDEX IF NOT EXISTS pap_agents_product ON pap_agents(product);
 -- signed envelope is kept (`envelope_json`) so a retry can be compared, but
 -- the GET response never returns it: only metadata, the result and a delivery
 -- error summary leave the scheduler. `status` is the task lifecycle:
--- queued → dispatched → succeeded/failed, with delivery_failed (retryable by
--- a fresh envelope, bounded by MAX_TASK_ATTEMPTS) and timed_out (the
--- envelope's own expires_at passed) as the two failure states.
+-- queued → dispatched → succeeded/failed, with leased (a pull agent took the
+-- task under a lease), delivery_failed (retryable by a fresh envelope, bounded
+-- by MAX_TASK_ATTEMPTS) and timed_out (the envelope's own expires_at passed)
+-- as the failure states.
 CREATE TABLE IF NOT EXISTS pap_tasks (
     task_id             TEXT PRIMARY KEY,
     source_product      TEXT NOT NULL,
@@ -1132,7 +1144,7 @@ CREATE TABLE IF NOT EXISTS pap_tasks (
     target_capability   TEXT NOT NULL,
     target_agent_id     TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL DEFAULT 'queued'
-                        CHECK (status IN ('queued','dispatched','succeeded',
+                        CHECK (status IN ('queued','leased','dispatched','succeeded',
                                           'failed','timed_out','delivery_failed')),
     request_sha256      TEXT NOT NULL,
     envelope_json       TEXT NOT NULL,
@@ -1162,6 +1174,102 @@ CREATE TABLE IF NOT EXISTS pap_replays (
     PRIMARY KEY (source_agent_id, nonce)
 );
 CREATE INDEX IF NOT EXISTS pap_replays_expiry ON pap_replays(expires_at_ms);
+
+-- ───────────────────────── agent identity (v8) ───────────────────────────
+-- The organisation an agent belongs to. The suite never becomes a user
+-- identity server: this row is a tenant label for grants and ledger scoping,
+-- not an account a person logs into.
+CREATE TABLE IF NOT EXISTS organizations (
+    org_id              TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- One token per agent client. Only the SHA-256 hash and a short display
+-- prefix are stored, exactly like `pxa_`/`pxs_` credentials. `scopes_json`
+-- holds the closed `pap:*` vocabulary; revoking flips `status` and keeps the
+-- row so the audit trail still names the credential.
+CREATE TABLE IF NOT EXISTS agent_credentials (
+    credential_id       TEXT PRIMARY KEY,
+    agent_id            TEXT NOT NULL,
+    org_id              TEXT NOT NULL DEFAULT '',
+    token_hash          TEXT NOT NULL UNIQUE,
+    token_prefix        TEXT NOT NULL,
+    label               TEXT NOT NULL DEFAULT '',
+    scopes_json         TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    last_used_ms        INTEGER,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS agent_credentials_agent ON agent_credentials(agent_id);
+
+-- The capability allowlist an operator grants an agent. Registration states
+-- what an agent can do; a grant states what the organisation permits it to be
+-- asked. Dispatch routing does not consult grants (the signed envelope already
+-- names the capability); a deployment that needs hard allowlisting reads this
+-- table from the lease and dispatch handlers it adds.
+CREATE TABLE IF NOT EXISTS agent_grants (
+    grant_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id            TEXT NOT NULL,
+    capability          TEXT NOT NULL,
+    granted_by          TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    UNIQUE (agent_id, capability)
+);
+
+-- Credential lifecycle decisions. No token material is stored here.
+CREATE TABLE IF NOT EXISTS agent_credential_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    credential_id       TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    actor               TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS agent_credential_audit_ts
+    ON agent_credential_audit(ts_ms DESC);
+
+-- The pull queue's leases. One row per task: leasing again replaces the lease
+-- id, so an acknowledgement of a superseded lease is refused by value rather
+-- than by a timestamp guess. Expiry is derived from `expires_at_ms`; a lease
+-- left behind by a crashed agent is reclaimed lazily on the next lease,
+-- acknowledgement or task read.
+CREATE TABLE IF NOT EXISTS pap_leases (
+    task_id             TEXT PRIMARY KEY,
+    lease_id            TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','acked','expired')),
+    leased_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pap_leases_agent ON pap_leases(agent_id, status);
+
+-- Signed compute approvals. The row is the single-use record; the token is an
+-- HMAC over this row's terms, so "approved: true" cannot stand in for it.
+CREATE TABLE IF NOT EXISTS compute_approvals (
+    approval_id         TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL,
+    capability          TEXT NOT NULL,
+    workspace_id        TEXT NOT NULL,
+    node_id             TEXT NOT NULL DEFAULT '',
+    org_id              TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','consumed','revoked')),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    created_by          TEXT NOT NULL DEFAULT '',
+    consumed_at_ms      INTEGER,
+    consumed_by         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS compute_approvals_status
+    ON compute_approvals(status, expires_at_ms);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -1539,6 +1647,170 @@ class Database:
                     "CREATE INDEX IF NOT EXISTS pap_replays_expiry ON pap_replays(expires_at_ms)"
                 )
                 conn.execute("PRAGMA user_version=7")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 8:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` already created the v8 tables; the
+                # columns on `pap_agents` need ALTER because the table exists,
+                # and `pap_tasks` needs a rebuild because SQLite cannot widen a
+                # CHECK constraint in place. The rebuild copies every row and
+                # recreates the indexes the DROP took with it.
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(pap_agents)").fetchall()
+                }
+                for name, ddl in (
+                    ("transport",
+                     "ALTER TABLE pap_agents ADD COLUMN transport TEXT NOT NULL DEFAULT 'push'"
+                     " CHECK (transport IN ('push','pull'))"),
+                    ("org_id",
+                     "ALTER TABLE pap_agents ADD COLUMN org_id TEXT NOT NULL DEFAULT ''"),
+                    ("display_name",
+                     "ALTER TABLE pap_agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"),
+                    ("status",
+                     "ALTER TABLE pap_agents ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+                     " CHECK (status IN ('active','disabled'))"),
+                ):
+                    if name not in columns:
+                        conn.execute(ddl)
+                task_sql = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pap_tasks'"
+                ).fetchone()
+                if task_sql is None:
+                    raise RuntimeError("pap_tasks is missing; cannot apply schema v8")
+                if "'leased'" not in str(task_sql[0] or ""):
+                    conn.execute(
+                        "CREATE TABLE pap_tasks_v8 ("
+                        " task_id TEXT PRIMARY KEY,"
+                        " source_product TEXT NOT NULL,"
+                        " source_agent_id TEXT NOT NULL,"
+                        " target_capability TEXT NOT NULL,"
+                        " target_agent_id TEXT NOT NULL DEFAULT '',"
+                        " status TEXT NOT NULL DEFAULT 'queued'"
+                        "  CHECK (status IN ('queued','leased','dispatched','succeeded',"
+                        "                    'failed','timed_out','delivery_failed')),"
+                        " request_sha256 TEXT NOT NULL,"
+                        " envelope_json TEXT NOT NULL,"
+                        " result_json TEXT,"
+                        " error_json TEXT,"
+                        " attempts INTEGER NOT NULL DEFAULT 0,"
+                        " issued_at_ms INTEGER NOT NULL,"
+                        " expires_at_ms INTEGER NOT NULL,"
+                        " dispatched_at_ms INTEGER,"
+                        " completed_at_ms INTEGER,"
+                        " updated_at_ms INTEGER NOT NULL)"
+                    )
+                    conn.execute(
+                        "INSERT INTO pap_tasks_v8 (task_id, source_product, source_agent_id,"
+                        " target_capability, target_agent_id, status, request_sha256,"
+                        " envelope_json, result_json, error_json, attempts, issued_at_ms,"
+                        " expires_at_ms, dispatched_at_ms, completed_at_ms, updated_at_ms)"
+                        " SELECT task_id, source_product, source_agent_id, target_capability,"
+                        " target_agent_id, status, request_sha256, envelope_json, result_json,"
+                        " error_json, attempts, issued_at_ms, expires_at_ms, dispatched_at_ms,"
+                        " completed_at_ms, updated_at_ms FROM pap_tasks"
+                    )
+                    conn.execute("DROP TABLE pap_tasks")
+                    conn.execute("ALTER TABLE pap_tasks_v8 RENAME TO pap_tasks")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS pap_tasks_target"
+                        " ON pap_tasks(target_agent_id, status)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS pap_tasks_browse"
+                        " ON pap_tasks(status, updated_at_ms DESC)"
+                    )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS organizations ("
+                    " org_id TEXT PRIMARY KEY,"
+                    " display_name TEXT NOT NULL,"
+                    " status TEXT NOT NULL DEFAULT 'active'"
+                    "  CHECK (status IN ('active','suspended')),"
+                    " created_at_ms INTEGER NOT NULL,"
+                    " updated_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_credentials ("
+                    " credential_id TEXT PRIMARY KEY,"
+                    " agent_id TEXT NOT NULL,"
+                    " org_id TEXT NOT NULL DEFAULT '',"
+                    " token_hash TEXT NOT NULL UNIQUE,"
+                    " token_prefix TEXT NOT NULL,"
+                    " label TEXT NOT NULL DEFAULT '',"
+                    " scopes_json TEXT NOT NULL,"
+                    " status TEXT NOT NULL DEFAULT 'active'"
+                    "  CHECK (status IN ('active','revoked')),"
+                    " created_at_ms INTEGER NOT NULL,"
+                    " last_used_ms INTEGER,"
+                    " revoked_at_ms INTEGER)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS agent_credentials_agent"
+                    " ON agent_credentials(agent_id)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_grants ("
+                    " grant_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " agent_id TEXT NOT NULL,"
+                    " capability TEXT NOT NULL,"
+                    " granted_by TEXT NOT NULL DEFAULT '',"
+                    " created_at_ms INTEGER NOT NULL,"
+                    " UNIQUE (agent_id, capability))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_credential_audit ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " ts_ms INTEGER NOT NULL,"
+                    " credential_id TEXT NOT NULL,"
+                    " agent_id TEXT NOT NULL,"
+                    " action TEXT NOT NULL,"
+                    " actor TEXT NOT NULL DEFAULT '',"
+                    " detail_json TEXT NOT NULL DEFAULT '{}')"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS agent_credential_audit_ts"
+                    " ON agent_credential_audit(ts_ms DESC)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_leases ("
+                    " task_id TEXT PRIMARY KEY,"
+                    " lease_id TEXT NOT NULL,"
+                    " agent_id TEXT NOT NULL,"
+                    " status TEXT NOT NULL DEFAULT 'active'"
+                    "  CHECK (status IN ('active','acked','expired')),"
+                    " leased_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_leases_agent"
+                    " ON pap_leases(agent_id, status)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS compute_approvals ("
+                    " approval_id TEXT PRIMARY KEY,"
+                    " task_id TEXT NOT NULL,"
+                    " capability TEXT NOT NULL,"
+                    " workspace_id TEXT NOT NULL,"
+                    " node_id TEXT NOT NULL DEFAULT '',"
+                    " org_id TEXT NOT NULL DEFAULT '',"
+                    " status TEXT NOT NULL DEFAULT 'pending'"
+                    "  CHECK (status IN ('pending','consumed','revoked')),"
+                    " issued_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL,"
+                    " created_by TEXT NOT NULL DEFAULT '',"
+                    " consumed_at_ms INTEGER,"
+                    " consumed_by TEXT NOT NULL DEFAULT '')"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS compute_approvals_status"
+                    " ON compute_approvals(status, expires_at_ms)"
+                )
+                conn.execute("PRAGMA user_version=8")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

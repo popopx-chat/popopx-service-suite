@@ -6,8 +6,9 @@
 key, DEBUG logging, a short H5 fallback key, a `*` proxy trust). This module is
 the second, aggregating pass that runs once per app construction and:
 
-* re-asserts those rules as a safety net, so a future refactor of the loader
-  cannot silently drop one;
+* re-asserts those rules (including a placeholder vault key, not just a
+  missing one) as a safety net, so a future refactor of the loader cannot
+  silently drop one;
 * checks what only exists as a file on disk: database/directory permission
   bits (group- or world-writable is fatal; world-readable is a warning);
 * turns the "production is https" promise into a refusal for a non-loopback
@@ -73,8 +74,21 @@ def production_findings(config: Any) -> Tuple[List[str], List[str]]:
         return [], []
     problems: List[str] = []
     warnings: List[str] = []
-    if not getattr(config, "vault_key", ""):
+    vault_key = str(getattr(config, "vault_key", "") or "")
+    if not vault_key:
         problems.append("POPOPX_VAULT_KEY is empty; production must not store plaintext secrets")
+    else:
+        from app.vault import parse_vault_key, weak_key_reason
+
+        try:
+            weak_reason = weak_key_reason(parse_vault_key(vault_key))
+        except ValueError:
+            weak_reason = "it is not a valid 32-byte key"
+        if weak_reason:
+            problems.append(
+                "POPOPX_VAULT_KEY is a placeholder (%s); sealing secrets under it is "
+                "equivalent to storing them in plaintext" % weak_reason
+            )
     token = str(getattr(config, "admin_token", "") or "")
     if len(token) < 24:
         problems.append("POPOPX_ADMIN_TOKEN is shorter than 24 characters")
