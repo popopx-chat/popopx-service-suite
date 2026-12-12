@@ -7236,6 +7236,29 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         pairwise, _merchant = business_session(request)
         return {"ok": True, **gw.business.my_services(pairwise)}
 
+    @app.post("/api/v1/business/connect/disconnect")
+    async def business_connect_disconnect(request: Request) -> Dict[str, Any]:
+        # Deliberately not `business_session`: a retry after the first
+        # disconnect must still authenticate, or the client could never read
+        # its own receipt. The resolver accepts an already-revoked row, a
+        # forged token is a 401, and a token issued for another pair is a 403
+        # before any mutation — the handler only ever acts on the token's pair.
+        pairwise = str(request.headers.get("X-Business-Pairwise") or "").strip()
+        session = str(request.headers.get("X-Business-Session") or "").strip()
+        if not pairwise or not session:
+            raise GatewayError(
+                401, "business_session_required",
+                "send X-Business-Pairwise and X-Business-Session from /connect/redeem")
+        body = await json_body(request)
+        reason = body.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise GatewayError(400, "invalid_disconnect_reason",
+                               "reason must be a string")
+        gw.business.merchants.resolve_session(pairwise, session)
+        receipt = gw.business.disconnect_connection(pairwise,
+                                                    reason=str(reason or ""))
+        return {"ok": True, **receipt}
+
     @app.post("/api/v1/business/erp/inbound/{merchant_id}")
     async def business_erp_inbound(merchant_id: str, request: Request) -> Dict[str, Any]:
         try:
@@ -7566,6 +7589,7 @@ PUBLIC_ROUTE_KEYS = frozenset(
         # authenticated by that session plus an active per-merchant consent,
         # and scoped by the pairwise id so no global customer identity exists.
         ("POST", "/api/v1/business/connect/redeem"),
+        ("POST", "/api/v1/business/connect/disconnect"),
         ("GET", "/api/v1/business/merchant"),
         ("GET", "/api/v1/business/catalog"),
         ("POST", "/api/v1/business/cart"),

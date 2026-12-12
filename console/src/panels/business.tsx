@@ -67,7 +67,7 @@ type RouteKey =
   | "bizSlots" | "bizBook" | "bizBookCancel" | "bizBookMove"
   | "bizQuoteNew" | "bizQuoteDecide" | "bizWorkflows" | "bizFile"
   | "bizTicketList" | "bizTicketNew" | "bizTicketCancel" | "bizTicketProgress"
-  | "bizSupport" | "bizTask" | "bizMine" | "bizErpInbound";
+  | "bizSupport" | "bizTask" | "bizMine" | "bizDisconnect" | "bizErpInbound";
 
 /* 顾客侧协议演练：沙盒会话建立后，控制器带上 X-Business-Pairwise 与
  * X-Business-Session 直接调用这些真实公开路由，看到的是客户端会收到的
@@ -95,6 +95,7 @@ const CUSTOMER_ROUTES: { key: RouteKey; label: string }[] = [
   { key: "bizSupport", label: "AI 客服 POST /business/ai/support" },
   { key: "bizTask", label: "AI 任务 GET /business/ai/task" },
   { key: "bizMine", label: "我的服务 GET /business/mine" },
+  { key: "bizDisconnect", label: "断开并吊销授权 POST /business/connect/disconnect" },
   { key: "bizErpInbound", label: "ERP 回调 POST /business/erp/inbound/{merchant_id}" },
 ];
 

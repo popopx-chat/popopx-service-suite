@@ -509,6 +509,40 @@ class MerchantService:
         )
         return row is not None
 
+    def resolve_session(self, pairwise_connection_id: str,
+                        session_token: str) -> Dict[str, Any]:
+        """The stored session-token row behind a pair, active *or* revoked.
+
+        ``verify_session`` answers "may this request proceed?"; the customer
+        disconnect needs the narrower question "was this token really issued
+        for the pair it names?" — a retry after the first disconnect must
+        still read its own revocation receipt. A token that was never issued
+        is a 401; a token issued for another pair is a 403 and nothing is
+        revoked, because the caller only ever acts on the row's own pair.
+        """
+        pairwise = str(pairwise_connection_id or "").strip()
+        row = self.db.query_one(
+            "SELECT * FROM biz_connection_tokens WHERE token_hash = ?"
+            " AND kind = 'session'",
+            (_token_id_of(str(session_token or "")),),
+        )
+        if row is None:
+            raise BusinessError(401, "business_session_invalid",
+                                "the pairwise session does not exist")
+        if str(row["pairwise_connection_id"]) != pairwise:
+            raise BusinessError(403, "business_session_scope_mismatch",
+                                "the session token belongs to a different"
+                                " pairwise connection")
+        return {
+            "token_id": row["token_id"],
+            "merchant_id": row["merchant_id"],
+            "pairwise_connection_id": row["pairwise_connection_id"],
+            "state": row["state"],
+            "created_at_ms": int(row["created_at_ms"]),
+            "revoked_at_ms": (int(row["revoked_at_ms"])
+                              if row["revoked_at_ms"] is not None else None),
+        }
+
     def connection_uri(self, token: str, *, merchant: Optional[Dict[str, Any]] = None,
                        merchant_id: str = "") -> str:
         if merchant is None:
@@ -763,6 +797,22 @@ def self_test() -> List[str]:
         fresh = service.redeem(done["token"], "client-nonce-0003")
         check("the_merchant_channel_token_survives_a_customer_disconnect",
               fresh["consent"]["status"] == "active")
+
+        revoked_row = service.resolve_session(first["pairwise_connection_id"],
+                                              first["session_token"])
+        check("resolve_session_reads_a_revoked_row_for_the_replay",
+              revoked_row["state"] == "revoked"
+              and revoked_row["pairwise_connection_id"] == first["pairwise_connection_id"])
+        active_row = service.resolve_session(other["pairwise_connection_id"],
+                                             other["session_token"])
+        check("resolve_session_reads_an_active_row", active_row["state"] == "active")
+        refuses("resolve_session_refuses_a_forged_token", "business_session_invalid",
+                lambda: service.resolve_session(first["pairwise_connection_id"],
+                                                "bcs_forged"))
+        refuses("resolve_session_refuses_another_pairs_id",
+                "business_session_scope_mismatch",
+                lambda: service.resolve_session(other["pairwise_connection_id"],
+                                                first["session_token"]))
 
         shop = service.update(shop["merchant_id"], availability="offline",
                               routing_mode="hybrid")

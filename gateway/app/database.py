@@ -68,7 +68,10 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
 #: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
 #: display name and status columns; existing rows read as push/active.
-SCHEMA_VERSION = 12
+#: v13 adds ``biz_customer_consents.revoked_reason``: a customer self-service
+#: disconnect records on the consent row itself why it was revoked. Additive;
+#: rows revoked before v13 read as ''.
+SCHEMA_VERSION = 13
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -2200,7 +2203,8 @@ CREATE TABLE IF NOT EXISTS biz_customer_consents (
     status              TEXT NOT NULL DEFAULT 'active'
                         CHECK (status IN ('active','revoked')),
     created_at_ms       INTEGER NOT NULL,
-    revoked_at_ms       INTEGER
+    revoked_at_ms       INTEGER,
+    revoked_reason      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS biz_customer_consents_pair
     ON biz_customer_consents(pairwise_connection_id, status);
@@ -3121,6 +3125,29 @@ class Database:
                         % len(violations)
                     )
                 conn.execute("PRAGMA user_version=12")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 13:
+            # v13 is one additive column: ``executescript(_DDL)`` above already
+            # created it on a table this bootstrap made, while a v12 file still
+            # has the old shape. ADD COLUMN with a constant default rewrites no
+            # row, so the rebuild dance the CHECK-widening steps need is not
+            # needed here.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(biz_customer_consents)").fetchall()
+                }
+                if "revoked_reason" not in columns:
+                    conn.execute(
+                        "ALTER TABLE biz_customer_consents"
+                        " ADD COLUMN revoked_reason TEXT NOT NULL DEFAULT ''"
+                    )
+                conn.execute("PRAGMA user_version=13")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

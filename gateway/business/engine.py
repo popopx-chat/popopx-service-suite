@@ -173,6 +173,12 @@ class BusinessSuite:
         return self.consents.revoke(pairwise_connection_id,
                                     merchant_id=merchant_id)
 
+    def disconnect_connection(self, pairwise_connection_id: str, *,
+                              reason: str = "") -> Dict[str, Any]:
+        """The customer-facing disconnect: reason on the row, one chained event,
+        and an idempotent receipt a retrying client can finish on."""
+        return self.consents.disconnect(pairwise_connection_id, reason=reason)
+
     # ── interactive sandbox ─────────────────────────────────────────────────
 
     def sandbox_start(self, merchant_id: str) -> Dict[str, Any]:

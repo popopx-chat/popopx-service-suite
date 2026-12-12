@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 The first boot is the zero-config bootstrap (`gateway/app/bootstrap.py`): it mints a
 32-byte admin token, the vault master key, the merchant signing seed and the SQLite
 database under `POPOPX_DATA_DIR` (`~/.popopx` by default, directory `0700`, files
-`0600`), migrates the schema to v12 and prints the admin token **once** in the
+`0600`), migrates the schema to v13 and prints the admin token **once** in the
 terminal. Re-running reuses the same files and stays quiet.
 
 Then open `http://127.0.0.1:8080/#business`:
@@ -54,7 +54,7 @@ vault key itself). The engine never writes or edits `.env`.
 
 不需要 `.env`，不需要手写任何配置。`docker compose up -d`、`./scripts/quickstart.sh`
 或 `curl … | bash` 三选一即可。首次启动自动生成管理员令牌、保险库主密钥、商户签名
-种子与 v12 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录 0700、文件 0600），
+种子与 v13 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录 0700、文件 0600），
 并且只在这一条日志里打印一次管理员令牌。打开 `http://127.0.0.1:8080/#business`，
 三步免费开店：选行业模板 → 自动播种商品/预约时段/欢迎语 → 完成并签发企业身份卡片与
 `popopx://service/<id>?fp=<指纹>&channel=<令牌>` 连接二维码；也可以直接点「一键沙盒」
@@ -96,11 +96,22 @@ Customer routes carry the headers `X-Business-Pairwise` and `X-Business-Session`
 services). Consent scopes are `profile:read`, `catalog:read`, `order:write`,
 `workflow:write`, `after_sales:write`. `POST /api/v1/business/mine` is the unified
 "my services" view (connections, scopes, entitlements, subscriptions, orders,
-workflows, tickets, AI tasks); disconnecting revokes the pairwise consent, the session
-tokens and the customer's entitlements in one step.
+workflows, tickets, AI tasks).
+
+`POST /api/v1/business/connect/disconnect` is the customer's own "disconnect and
+revoke": it takes the same two headers, an optional JSON body
+(`{"reason": "user_initiated"}`, or none at all), and revokes the pairwise consent
+— storing the reason and `revoked_at_ms` on the consent row — the session tokens
+and the customer's entitlements in one step. The old session token is rejected by
+every customer door (`/mine`, cart, orders, …) on its next request. A retry after
+a successful disconnect is deliberately **idempotent**: it answers `200` with the
+original `revoked_at`, so a client whose network died mid-request can finish
+cleanly. Every state-changing call appends one hash-chained
+`business_customer_disconnected` event to `biz_audit` (the detail carries
+`prev_hash`/`entry_hash`; see the protocol doc).
 
 Admin routes (`/api/v1/admin/business/*`, 28 of them) require the admin token
-(`X-Admin-Token`); customer routes (24) require the pairwise/session pair, except
+(`X-Admin-Token`); customer routes (25) require the pairwise/session pair, except
 `POST /api/v1/business/erp/inbound/{merchant_id}`, which authenticates the merchant's
 ERP with HMAC (below).
 
