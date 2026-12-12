@@ -391,7 +391,12 @@ var API = {
   suiteCredentialNew:   ["POST", "/api/v1/suite/credentials"],
   suiteCredentialRevoke:["POST", "/api/v1/suite/credentials/{credential_id}/revoke"],
   suiteCredentialVerify:["POST", "/api/v1/suite/credentials/verify"],
-  suiteCredentialKey:   ["GET",  "/api/v1/suite/credentials/public-key"]
+  suiteCredentialKey:   ["GET",  "/api/v1/suite/credentials/public-key"],
+
+  /* —— 版本与安全更新（Signed Release Updates） —— */
+  suiteUpdateStatus:    ["GET",  "/api/v1/admin/update/status"],
+  suiteUpdateCheck:     ["POST", "/api/v1/admin/update/check"],
+  suiteUpdateApply:     ["POST", "/api/v1/admin/update/apply"]
 };
 
 var LINKS = {

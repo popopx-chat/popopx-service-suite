@@ -212,6 +212,7 @@ from suite.identity import IdentityService
 from suite.metering import MeteringEngine
 from suite.registry import RegistryService
 from suite.subscriptions import SubscriptionEngine
+from updater import UpdateError, UpdateManager, settings_from_config
 from app.opaque_invite_codec import (
     LINK_PREFIX,
     InviteCodecError,
@@ -3392,6 +3393,11 @@ class Gateway:
             vault=vault_for(config.vault_key, config.vault_keys_old),
             menu_sink=self.eco.store_menu,
         )
+        # The signed-release updater. Construction is offline — it only reads the
+        # configured mode, install layout and audit path; the first network touch
+        # happens on an explicit check, an automatic cycle, or nothing at all when
+        # POPOPX_UPDATE_MANIFEST_URL is empty.
+        self.updater = UpdateManager(settings_from_config(config))
         self.gate = PluginGate(config, self.billing, self.eco.bridge_connected)
         self.plugins: Dict[str, MountedPlugin] = {}
         # Zero-retention task bodies live here and nowhere else: a dict of
@@ -4155,6 +4161,27 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         status = 404 if exc.code == "unknown_wallet" else 400
         return JSONResponse({"ok": False, "error": exc.code, "detail": exc.detail}, status_code=status)
 
+    @app.exception_handler(UpdateError)
+    async def _update_error(_request: Request, exc: UpdateError) -> JSONResponse:
+        # The code is the console's and the audit log's contract. Disabled channel
+        # and busy updater are states, not bad requests; a release source that
+        # refuses or serves unverifiable bytes is upstream (502); everything else
+        # is this node refusing the transaction on its own terms (400).
+        if exc.code == "update_disabled":
+            status = 503
+        elif exc.code == "update_in_progress":
+            status = 409
+        elif exc.code == "audit_log_broken":
+            status = 500
+        elif exc.code in ("fetch_failed", "fetch_http_error", "download_failed",
+                          "download_http_error", "response_too_large"):
+            status = 502
+        else:
+            status = 400
+        return JSONResponse(
+            {"ok": False, "error": exc.code, "detail": exc.message}, status_code=status
+        )
+
     @app.exception_handler(ConnectorAdapterError)
     async def _connector_adapter_error(_request: Request, exc: ConnectorAdapterError) -> JSONResponse:
         # The code is the contract (`signature_missing`, `payment_mismatch`, …) and
@@ -4364,11 +4391,18 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         `install_macos.sh`, `install_ubuntu22.sh`, `docker-compose.yml`), so renaming it
         here would break the healthcheck of an existing deployment. `gateway/Dockerfile`
         names the path in a comment and deliberately ships no `HEALTHCHECK` of its own.
+
+        ``version`` is the code's own version literal: a post-restart probe compares it
+        with the release it just installed, so a server that answers from stale code
+        (or an old process that never exited) is caught instead of trusted.
         """
+        from app import __version__
+
         return {
             "ok": True,
             "node_connected": gw.eco.bridge_connected(),
             "service_id": gw.config.service_id,
+            "version": __version__,
         }
 
     @app.post("/api/v1/verifyH5Auth")
@@ -6922,6 +6956,37 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def suite_credential_public_key() -> Dict[str, Any]:
         return {"ok": True, "schema": "popopx.service.credential.v1",
                 "public_key": gw.suite_credentials.public_key}
+
+    # ── signed release updates ──────────────────────────────────────────────
+    # The memory resident half of `popopx-suite update` (docs/UPDATE_PROTOCOL.md).
+    # `status` never touches the network; `check` fetches, verifies the detached
+    # Ed25519 signature and reports, still without changing anything; `apply`
+    # spawns the detached transaction process and answers 202 so the request
+    # survives the restart it is asking for.
+
+    @app.get("/api/v1/admin/update/status")
+    async def update_status(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return gw.updater.status()
+
+    @app.post("/api/v1/admin/update/check")
+    async def update_check(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        result = await asyncio.to_thread(gw.updater.check, "manual")
+        return {"ok": True, "check": result}
+
+    @app.post("/api/v1/admin/update/apply")
+    async def update_apply(request: Request) -> JSONResponse:
+        admin_required(request)
+        body = await json_body(request)
+        if body.get("confirm") is not True:
+            raise bad_request(
+                "confirmation_required",
+                'send {"confirm": true}; the update restarts the gateway and '
+                "rolls back automatically if the new version fails /healthz",
+            )
+        started = gw.updater.start_apply(trigger="manual")
+        return JSONResponse(started, status_code=202)
 
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
@@ -9795,6 +9860,9 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "suite.channel",
     "suite.adapters",
     "suite.credentials",
+    "updater.manifest",
+    "updater.audit",
+    "updater.manager",
 )
 
 

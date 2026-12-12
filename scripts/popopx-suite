@@ -1,0 +1,58 @@
+#!/bin/sh
+# Copyright (c) 2026 POPOPX (popopx.chat)
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `popopx-suite` — the operator-facing entry point of a self-hosted node.
+#
+#   popopx-suite update status     current version, mode, layout, audit tail
+#   popopx-suite update check      fetch + verify the manifest (no changes)
+#   popopx-suite update apply      run the signed update transaction now
+#   popopx-suite update update     policy-driven one-shot (POPOPX_AUTO_UPDATE_MODE)
+#   popopx-suite update daemon     check on a loop (interval from config)
+#
+# It locates the gateway tree wherever this copy lives — a checkout, the
+# Ubuntu `src/` layout, or a managed `releases/<ver>` + `current` symlink —
+# and executes `python -m updater` there. Set POPOPX_SUITE_PYTHON to pin the
+# interpreter; otherwise an install's venv, then python3, is used.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(dirname -- "$here")
+
+gateway=""
+if [ -d "$root/current/gateway" ]; then
+  gateway="$root/current/gateway"
+elif [ -d "$root/src/gateway" ]; then
+  gateway="$root/src/gateway"
+elif [ -d "$root/gateway" ]; then
+  gateway="$root/gateway"
+else
+  echo "popopx-suite: no gateway tree under $root (looked for current/, src/, gateway/)" >&2
+  exit 2
+fi
+
+python=${POPOPX_SUITE_PYTHON:-}
+if [ -z "$python" ]; then
+  install_parent=$(dirname -- "$root")
+  case "$(basename -- "$root")" in
+    current|src)
+      if [ -x "$install_parent/venv/bin/python" ]; then
+        python="$install_parent/venv/bin/python"
+      fi
+      ;;
+  esac
+  if [ -z "$python" ] && [ -x "$root/venv/bin/python" ]; then
+    python="$root/venv/bin/python"
+  fi
+  if [ -z "$python" ]; then
+    python=python3
+  fi
+fi
+
+cd "$gateway"
+# `popopx-suite update status` reads as one command line; `update` alone is
+# the policy-driven one-shot. Drop the umbrella word when a subcommand follows.
+if [ "${1:-}" = "update" ] && [ "$#" -gt 1 ]; then
+  shift
+fi
+exec "$python" -m updater "$@"

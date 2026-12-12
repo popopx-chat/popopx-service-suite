@@ -239,6 +239,35 @@ export function SuitePanel() {
     if (r) setIssuerKey(r.public_key || "");
   }
 
+  /* —— 版本与安全更新 —— */
+  const [updateStatus, setUpdateStatus] = useState<any>(null);
+  const [updateChecked, setUpdateChecked] = useState<any>(null);
+
+  async function loadUpdateStatus() {
+    const r: any = await act("更新通道状态", () => call("suiteUpdateStatus"));
+    if (r) setUpdateStatus(r);
+    return r;
+  }
+  useEffect(() => {
+    if (tab === "privacy" && !updateStatus) loadUpdateStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+
+  async function runUpdateCheck() {
+    const r: any = await act("验签检查更新", () => call("suiteUpdateCheck"));
+    if (r) setUpdateChecked(r.check || null);
+    return r;
+  }
+
+  async function applyUpdate() {
+    if (!window.confirm(
+      "升级会先热备份数据库，然后原子切换代码树并重启网关；新版本 /healthz 探测失败会自动回滚。确认开始？",
+    )) return;
+    const r: any = await act("触发热更新", () => call("suiteUpdateApply", { body: { confirm: true } }));
+    if (r) setUpdateChecked(null);
+    return r;
+  }
+
   /* —— 渲染 —— */
   const tabChips = TABS.map((t) => (
     <button key={t.k} className={"tab" + (tab === t.k ? " on" : "")} onClick={() => setTab(t.k)}>
@@ -674,6 +703,46 @@ export function SuitePanel() {
               { label: "主体", render: (e: any) => <span className="mono">{e.subject_kind}:{short(e.subject_id, 24)}</span> },
               { label: "动作", render: (e: any) => e.action },
             ]} />
+          </Section>
+
+          <Section title="版本与安全更新"
+            note="签名 Release 清单：分离式 Ed25519 签名 + SHA-256 逐字节校验；检查只读验签，升级先热备份数据库再原子切换，/healthz 失败自动回滚">
+            <div className="row" style={{ marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
+              <Button size="sm" onClick={() => loadUpdateStatus()}>刷新更新状态</Button>
+              <Button size="sm" onClick={() => runUpdateCheck()}>验签检查更新</Button>
+              <Button size="sm" onClick={() => applyUpdate()}>安装更新</Button>
+            </div>
+            <Table rows={[
+              { k: "当前版本", v: updateStatus ? (updateStatus.current_version || "未知") : "…" },
+              { k: "更新通道", v: !updateStatus ? "…"
+                : updateStatus.enabled
+                  ? "已启用（" + (updateStatus.manifest_url_host || "?") + "）"
+                  : "未配置（POPOPX_UPDATE_MANIFEST_URL 为空）" },
+              { k: "自动更新模式", v: updateStatus ? String(updateStatus.mode) : "…" },
+              { k: "安装布局", v: updateStatus
+                ? String(updateStatus.layout) + " @ " + String(updateStatus.install_root) : "…" },
+              { k: "发布公钥指纹", v: updateStatus && updateStatus.public_key_fingerprint
+                ? short(updateStatus.public_key_fingerprint, 32) : "—" },
+              { k: "审计链", v: updateStatus
+                ? (updateStatus.audit.verified ? "已验证" : "BROKEN") +
+                  " · " + fmtInt(updateStatus.audit.events) + " 事件"
+                : "…" },
+              { k: "最近检查", v: !updateChecked ? "尚未检查"
+                : (updateChecked.newer
+                    ? "有新版 → " + updateChecked.latest.version
+                    : "已是最新") +
+                  " · 验签 " + updateChecked.verification +
+                  " · 策略 " + (updateChecked.policy_allowed ? "允许" : "拒绝：" + updateChecked.policy_reason) },
+            ]} cols={[
+              { label: "项", render: (r: any) => r.k },
+              { label: "值", render: (r: any) => <span className="mono">{r.v}</span> },
+            ]} />
+            <p className="hint">
+              升级在独立子进程中执行：拉取并验签清单 → 下载归档校验 SHA-256 →
+              热备份数据库（integrity_check 通过、0600）→ 原子切换双目录/暂存旧树 →
+              重启并探测 /healthz（比对版本号），任一步失败自动回滚代码与数据库。
+              本机没有更新通道时按钮只返回「未配置」，不会发起任何网络请求。
+            </p>
           </Section>
         </>
       ) : null}

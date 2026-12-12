@@ -45,8 +45,11 @@ popopx-service-suite/
 ├── start_macos.sh           one-command dev start (macOS, venv + local node)
 ├── docker-compose.yml       gateway + node, two services
 ├── .env.example             every configuration key, commented; copy to .env
+├── scripts/
+│   └── popopx-suite         operator CLI: popopx-suite update status|check|apply|update|daemon
 ├── official_tools/
 │   ├── gen_voucher.py       offline POPX-CP voucher minting and verification
+│   ├── sign_release_manifest.py   build / sign / verify release-manifest.json (keygen, self-test)
 │   ├── swift_crypto_oracle.swift   cross-checks the bytes against iOS via CryptoKit
 │   └── suite_channel_oracle.swift  CryptoKit cross-check of the suite channel key layering
 └── gateway/
@@ -57,7 +60,8 @@ popopx-service-suite/
     ├── marketplace/         open service catalog: manifest / store / metering (popopx.service.manifest.v1)
     ├── connectors/          commercial connectors: payment_adapter / commerce_adapter / docs_adapter
     ├── suite/               Service Suite 2.0: identity, registry, subscriptions, entitlements, metering, channel, adapters, credentials
-    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs/PAP unit tests
+    ├── updater/             signed release updates: manifest / audit / manager (python -m updater)
+    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs/PAP/updater unit tests
     └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
@@ -75,9 +79,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3889`). What a standard-library-only machine *can* do is
-  run 58 of the 61 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3988 checks across 58 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3895`). What a standard-library-only machine *can* do is
+  run 61 of the 64 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **4063 checks across 61 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -751,7 +755,7 @@ token without the required scope gets 403 rather than 401 (`admin_auth.py:205`).
 deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
 also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
 its own shared token (`alert_ops_plugin.py:1216`). The console sends all three header spellings
-at once (`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it
+at once (`gateway/app/static/index.html:18619`–`:18621`) so one token works whichever route it
 lands on.
 Field names below are the ones the handlers read.
 
@@ -760,7 +764,7 @@ TOKEN=$(grep '^POPOPX_ADMIN_TOKEN=' .env | cut -d= -f2-)
 API=http://127.0.0.1:8080
 CHANNEL_ID=ch_1a2b3c4d                                # replace with a real id from `GET /api/v1/channels`
 
-curl -s $API/healthz | python3 -m json.tool     # public: ok, node_connected, service_id
+curl -s $API/healthz | python3 -m json.tool     # public: ok, node_connected, service_id, version
 
 # 1. Redeem a POPX-CP voucher code into the account balance
 curl -s -X POST $API/api/v1/vouchers/redeem -H "X-Admin-Token: $TOKEN" \
@@ -1071,9 +1075,46 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   admin auth boundary. The seven commerce groups (ed25519 15/12, storefront 24, trading 35,
   booking 27, giftcards 18, directory 6, mcp 12) run on both tiers.
 
+## Signed release updates
+
+A self-hosted node updates from a **signed release manifest**, never a `git pull`:
+`gateway/updater/` verifies a detached Ed25519 signature over the raw bytes of
+`release-manifest.json` *before* the JSON parser sees them (unsigned bytes are never parsed),
+streams the artifact against its signed `size` and SHA-256, takes an online SQLite backup
+(`<db>.pre-update-<version>.bak`, `PRAGMA integrity_check` must say `ok`, mode 0600,
+`O_EXCL` — an existing backup is never overwritten) and switches the tree atomically: the
+managed layout stages into `releases/<version>` and swaps the `current` symlink with one
+`os.replace`, legacy layouts rename the live tree aside and the staged tree in. A restarted
+gateway must then answer `/healthz` with HTTP 200 **and** the version just installed inside
+`POPOPX_UPDATE_HEALTH_TIMEOUT_SECONDS`; any failure after the switch reverts the tree,
+restarts, restores the database from that backup, restarts again and probes the old version —
+each rollback step that itself fails is audited as `rollback_failed` instead of being
+pretended away. Every step lands in a hash-chained JSONL audit log
+(`sha256(prev + "\n" + canonical body)`) that `popopx-suite update status` reports as
+`verified` or `BROKEN`, and the manager refuses to append to a broken chain.
+
+`POPOPX_AUTO_UPDATE_MODE` (`manual` by default; `security_only` auto-applies only manifests
+marked `security_patch`; `auto` applies any newer verified release) governs unattended runs
+only — a manual CLI or console trigger is never refused by it. An empty
+`POPOPX_UPDATE_MANIFEST_URL` disables the channel entirely (no network call happens), and a
+verifying key is trusted only if it is `POPOPX_UPDATE_PUBLIC_KEY` (self-hosted mirror) or the
+built-in official key pinned in `gateway/updater/manifest.py` — the manifest can never supply
+its own key. The console card 「版本与安全更新」 under *Integration / Privacy & Audit* drives
+the same three admin doors (`GET /api/v1/admin/update/status`,
+`POST /api/v1/admin/update/{check,apply}`; apply requires `{"confirm": true}` and answers 202
+after spawning a detached child so the request survives the restart). The release workflow
+(`.github/workflows/release.yml`) attaches the manifest, its `.sig`, the artifact and
+`SHA256SUMS` to a release that already exists — it never creates a tag or a release — and
+without the `POPOPX_RELEASE_SIGNING_KEY` secret it uploads the manifest **unsigned**, which
+updating nodes refuse with `signature_invalid`: fail-closed by design. The manifest schema,
+the exact transaction ordering, the modes table and the honest limits (trusted restart
+command, legacy crash window, no downgrade path, the manual key ceremony) live in
+[`docs/UPDATE_PROTOCOL.md`](docs/UPDATE_PROTOCOL.md); the operator entry point is
+`scripts/popopx-suite` (`popopx-suite update status|check|apply|update|daemon`).
+
 ## API overview
 
-299 routes. The 229 declared in this file's tree are printed by
+302 routes. The 232 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1130,11 +1171,11 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3999`, `:4205`) instead of each assembling its own header test;
+(`gateway/app/main.py:4005`, `:4232`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
-(`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it lands on.
+(`gateway/app/static/index.html:18619`–`:18621`) so one token works whichever route it lands on.
 Six classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
@@ -1165,7 +1206,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (82 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (91 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -1183,20 +1224,30 @@ empty derives the channel master / signing seed from the admin token, so keys an
 stay stable across restarts; set them to decouple), `POPOPX_SUITE_PAYMENT_WEBHOOK_SECRET`
 (empty keeps the payment webhook refusing with 503 `webhook_unconfigured`, the safe default),
 `POPOPX_SUITE_PLATFORM_FEE_BPS` (default 500 = 5%) and
-`POPOPX_SUITE_SUBSCRIPTION_GRACE_HOURS` (default 72, range 1–720).
+`POPOPX_SUITE_SUBSCRIPTION_GRACE_HOURS` (default 72, range 1–720). The signed-update batch
+adds nine: `POPOPX_UPDATE_MANIFEST_URL` (empty disables the channel — no silent network
+calls), `POPOPX_UPDATE_PUBLIC_KEY` (the self-hosted mirror's verifying key; empty trusts the
+built-in official key only), `POPOPX_AUTO_UPDATE_MODE` (`manual` default; `security_only`
+applies only manifests marked `security_patch`; `auto` applies any newer release),
+`POPOPX_UPDATE_CHECK_INTERVAL_SECONDS` (default 21600, floor 300),
+`POPOPX_UPDATE_INSTALL_ROOT` (empty auto-detects the layout), `POPOPX_UPDATE_RESTART_COMMAND`
+(argv-style, no shell; empty detects the systemd unit or the launchd job),
+`POPOPX_UPDATE_HEALTH_URL` (empty uses `http://127.0.0.1:<port>/healthz`),
+`POPOPX_UPDATE_HEALTH_TIMEOUT_SECONDS` (default 30) and `POPOPX_UPDATE_AUDIT_LOG` (empty
+keeps the hash-chained JSONL next to the database).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
 line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
-pointing at it (`config.py:734` honours it), and never a port or an address — process env
-outranks the file's values (`config.py:751-756`), so a second copy in the plist would be a
+pointing at it (`config.py:816` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:833-836`), so a second copy in the plist would be a
 source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
 code-level rule rather than documentation style: `_warn_if_world_readable()`
 (`gateway/app/config.py:127-148`) counts **any** bit outside the owner, so a group-readable
 `0640` earns the same warning as a world-readable `0644`, because any group that can read the
-file can read the bearer token inside it — `config.py:1378`
-(`a_group_readable_env_file_warns_too`, `config.py:1447`) is the assertion that pins that.
+file can read the bearer token inside it — `config.py:828`
+(`a_group_readable_env_file_warns_too`, `config.py:1564`) is the assertion that pins that.
 
 `load_config()` refuses to start with a sentence rather than a traceback when
 `POPOPX_ADMIN_TOKEN` is missing, shorter than 24 characters or still the example value
@@ -1208,7 +1259,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 61 groups in total, run in one command:
+Every module ships a `self_test()`; 64 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1222,12 +1273,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-12
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **3988 checks across 58 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4063 checks across 61 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4270 checks across 61 groups**, and the
+`gateway/requirements.txt` installed measures **4345 checks across 64 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1242,19 +1293,31 @@ with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
-`3988 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4270`. The Phase 2.5 batch adds the
+`4063 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4345`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
 319 checks to both tiers: eight `suite.*` groups — identity 40, registry 55, subscriptions
 34, entitlements 41, metering 55, channel 32, adapters 32, credentials 28 (317) — plus 2
-config checks; none need a wheel. The protocol layer is the same
+config checks; none need a wheel. The signed-update batch adds the same 75 checks to both
+tiers: `updater.manifest` 37, `updater.audit` 9 and `updater.manager` 20 (66), plus 9
+config checks — a floored check interval (2), the mode default and an unknown mode's
+refusal, a URL-safe base64 key loading while a mistyped key is refused, the channel-off
+default (5), and the two new documented numeric defaults; none need a wheel. The protocol
+layer is the same
 317 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-12-12 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4270 checks across 61 groups, exit 0** with the wheels installed
-and **3988 / 58** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+3.9.6 (fastapi 0.128.8): **4345 checks across 64 groups, exit 0** with the wheels installed
+and **4063 / 61** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
+The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
+`updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
+JSON parser), product/format/version/schema floors, the streamed size+SHA-256 download, the
+hash-chained audit log (genesis, tamper detection, refusal to append to a broken chain), the
+SQLite hot backup (`integrity_check`, 0600, `O_EXCL`), both layout switches, argv-style
+restart parsing, the `/healthz` version gate, rollback ordering with `rollback_failed`
+reporting and the single-node lock are executable assertions on both tiers.
 The seven store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
 `commerce.storefront` (24), `commerce.trading` (35), `commerce.booking` (27),
 `commerce.giftcards` (18), `commerce.directory` (6) and
@@ -1357,7 +1420,7 @@ entry-URL re-check, and a sync log with counts but no body.
 `SELF_TEST_MODULES` and calls the same `self_test()`, uses `importorskip` for
 `crypto_self_test`, `opaque_invite_self_test` and `http_self_test` to keep the runner's
 SKIPPED semantics, then calls `assert_routes_are_gated()` once; it does not copy a single
-assertion. Eleven dedicated files bypass `self_test()` and re-prove the four scenarios at the
+assertion. Twelve dedicated files bypass `self_test()` and re-prove the four scenarios at the
 API level: `test_data_lifecycle.py` (9 cases) scans every `*.db*` file byte-wise with an
 ephemeral control that does reach disk, proves a failed delivery still wipes and audits
 `reject`, and proves erasure is idempotent with a fixed audit column set;
@@ -1407,13 +1470,24 @@ fulfilment→refund and proves a forged receipt and a replayed webhook change no
 `test_docs_adapter.py` (6 cases) proves PII is stripped before egress and never stored, an
 off-list URL is refused again at push time, an oversized menu is refused, and the sync log
 carries no body or URL.
+The signed-update batch adds one more: `test_updater_e2e.py` (7 cases) runs a real local HTTP
+release server, a real restart subprocess and a real health endpoint — no mock sits on the
+security path: a signed upgrade lands the new tree, swaps the symlink and leaves an
+`integrity_check`-clean 0600 backup; a tampered artifact is refused by SHA-256 with no switch
+and no backup; a forged signature is refused before the artifact URL is ever requested; a
+failing `/healthz` rolls the tree and the database back (the `.bak` is retained) after the
+new build's "migration" had already written to it; the checkout layout (install root == live
+tree) switches in place; the mode table (`manual` refuses automatic runs, `security_only`
+refuses a non-patch, a manual trigger is always allowed, a patch applies automatically) and
+the console doors (anonymous 401, disabled-channel 503, unconfirmed apply 400, dispatched
+apply 202) are exercised at the API level.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 61 groups green, no SKIPPED (4270 here)
-../.venv/bin/python -m pytest                                # 310 passed across 23 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 61, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 64 groups green, no SKIPPED (4345 here)
+../.venv/bin/python -m pytest                                # 320 passed across 24 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 64, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1423,11 +1497,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 61 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4270 checks passed across 61 groups` with no
-  `group(s) skipped`, and pytest `310 passed`.
+  requires the self-test line `4345 checks passed across 64 groups` with no
+  `group(s) skipped`, and pytest `320 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3988 checks passed across 58 groups` with exactly 3 named SKIPPED groups
+  `4063 checks passed across 61 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).

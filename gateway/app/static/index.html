@@ -34491,6 +34491,27 @@ function SuitePanel() {
 		const r = await act("凭证签发公钥", () => call("suiteCredentialKey"));
 		if (r) setIssuerKey(r.public_key || "");
 	}
+	const [updateStatus, setUpdateStatus] = (0, import_react.useState)(null);
+	const [updateChecked, setUpdateChecked] = (0, import_react.useState)(null);
+	async function loadUpdateStatus() {
+		const r = await act("更新通道状态", () => call("suiteUpdateStatus"));
+		if (r) setUpdateStatus(r);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "privacy" && !updateStatus) loadUpdateStatus();
+	}, [tab]);
+	async function runUpdateCheck() {
+		const r = await act("验签检查更新", () => call("suiteUpdateCheck"));
+		if (r) setUpdateChecked(r.check || null);
+		return r;
+	}
+	async function applyUpdate() {
+		if (!window.confirm("升级会先热备份数据库，然后原子切换代码树并重启网关；新版本 /healthz 探测失败会自动回滚。确认开始？")) return;
+		const r = await act("触发热更新", () => call("suiteUpdateApply", { body: { confirm: true } }));
+		if (r) setUpdateChecked(null);
+		return r;
+	}
 	const tabChips = TABS.map((t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 		className: "tab" + (tab === t.k ? " on" : ""),
 		onClick: () => setTab(t.k),
@@ -35722,7 +35743,7 @@ function SuitePanel() {
 				})
 			]
 		}) }) : null,
-		tab === "privacy" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+		tab === "privacy" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
 			title: "隐私与审计",
 			note: "审计事件只含主体/动作/时间，绝不含消息体、密钥或 PII；数据分类与保留策略在引擎层执行",
 			children: [
@@ -35771,7 +35792,83 @@ function SuitePanel() {
 					]
 				})
 			]
-		}) }) : null,
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "版本与安全更新",
+			note: "签名 Release 清单：分离式 Ed25519 签名 + SHA-256 逐字节校验；检查只读验签，升级先热备份数据库再原子切换，/healthz 失败自动回滚",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						marginBottom: 8,
+						flexWrap: "wrap",
+						gap: 6
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => loadUpdateStatus(),
+							children: "刷新更新状态"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => runUpdateCheck(),
+							children: "验签检查更新"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => applyUpdate(),
+							children: "安装更新"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: [
+						{
+							k: "当前版本",
+							v: updateStatus ? updateStatus.current_version || "未知" : "…"
+						},
+						{
+							k: "更新通道",
+							v: !updateStatus ? "…" : updateStatus.enabled ? "已启用（" + (updateStatus.manifest_url_host || "?") + "）" : "未配置（POPOPX_UPDATE_MANIFEST_URL 为空）"
+						},
+						{
+							k: "自动更新模式",
+							v: updateStatus ? String(updateStatus.mode) : "…"
+						},
+						{
+							k: "安装布局",
+							v: updateStatus ? String(updateStatus.layout) + " @ " + String(updateStatus.install_root) : "…"
+						},
+						{
+							k: "发布公钥指纹",
+							v: updateStatus && updateStatus.public_key_fingerprint ? short(updateStatus.public_key_fingerprint, 32) : "—"
+						},
+						{
+							k: "审计链",
+							v: updateStatus ? (updateStatus.audit.verified ? "已验证" : "BROKEN") + " · " + fmtInt(updateStatus.audit.events) + " 事件" : "…"
+						},
+						{
+							k: "最近检查",
+							v: !updateChecked ? "尚未检查" : (updateChecked.newer ? "有新版 → " + updateChecked.latest.version : "已是最新") + " · 验签 " + updateChecked.verification + " · 策略 " + (updateChecked.policy_allowed ? "允许" : "拒绝：" + updateChecked.policy_reason)
+						}
+					],
+					cols: [{
+						label: "项",
+						render: (r) => r.k
+					}, {
+						label: "值",
+						render: (r) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "mono",
+							children: r.v
+						})
+					}]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "升级在独立子进程中执行：拉取并验签清单 → 下载归档校验 SHA-256 → 热备份数据库（integrity_check 通过、0600）→ 原子切换双目录/暂存旧树 → 重启并探测 /healthz（比对版本号），任一步失败自动回滚代码与数据库。 本机没有更新通道时按钮只返回「未配置」，不会发起任何网络请求。"
+				})
+			]
+		})] }) : null,
 		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
 			title: "最近结果",
 			note: "最近 12 次操作的服务端原始响应",
@@ -37382,7 +37479,12 @@ var API = {
   suiteCredentialNew:   ["POST", "/api/v1/suite/credentials"],
   suiteCredentialRevoke:["POST", "/api/v1/suite/credentials/{credential_id}/revoke"],
   suiteCredentialVerify:["POST", "/api/v1/suite/credentials/verify"],
-  suiteCredentialKey:   ["GET",  "/api/v1/suite/credentials/public-key"]
+  suiteCredentialKey:   ["GET",  "/api/v1/suite/credentials/public-key"],
+
+  /* —— 版本与安全更新（Signed Release Updates） —— */
+  suiteUpdateStatus:    ["GET",  "/api/v1/admin/update/status"],
+  suiteUpdateCheck:     ["POST", "/api/v1/admin/update/check"],
+  suiteUpdateApply:     ["POST", "/api/v1/admin/update/apply"]
 };
 
 var LINKS = {
