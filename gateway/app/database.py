@@ -68,7 +68,7 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
 #: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
 #: display name and status columns; existing rows read as push/active.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1582,6 +1582,346 @@ CREATE TABLE IF NOT EXISTS store_checkin_tokens (
 CREATE INDEX IF NOT EXISTS store_checkin_tokens_order
     ON store_checkin_tokens(order_id);
 
+-- ── v11: Service Suite 2.0 — identity, registry, subscriptions, entitlements ──
+-- Six identity subjects, kept in separate tables on purpose: a `pairwise_uid`
+-- (user) never fills a service slot, an operator is not a client, a session is
+-- not a credential, and an entitlement is a right, not an identity. Money-like
+-- fields are INTEGER minor units throughout; quotas are integers; nothing in
+-- this block is a currency.
+
+CREATE TABLE IF NOT EXISTS suite_service_identities (
+    service_id          TEXT PRIMARY KEY,
+    issuer_id           TEXT NOT NULL,
+    operator_id         TEXT NOT NULL DEFAULT '',
+    service_name        TEXT NOT NULL,
+    service_version     TEXT NOT NULL DEFAULT '1.0.0',
+    trust_level         TEXT NOT NULL DEFAULT 'self_hosted'
+                        CHECK (trust_level IN ('official','self_hosted','community','third_party')),
+    lifecycle_state     TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (lifecycle_state IN ('draft','active','suspended','revoked','retired')),
+    endpoint            TEXT NOT NULL DEFAULT '',
+    capabilities_json   TEXT NOT NULL DEFAULT '[]',
+    protocol_versions_json TEXT NOT NULL DEFAULT '[]',
+    public_key          TEXT NOT NULL DEFAULT '',
+    key_version         INTEGER NOT NULL DEFAULT 1 CHECK (key_version >= 1),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- Key history: rotation keeps the old key usable inside an explicit overlap
+-- window (`retiring` + valid_until_ms) and revocation cuts it immediately.
+CREATE TABLE IF NOT EXISTS suite_identity_keys (
+    service_id          TEXT NOT NULL,
+    key_version         INTEGER NOT NULL CHECK (key_version >= 1),
+    public_key          TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','retiring','revoked')),
+    valid_from_ms       INTEGER NOT NULL,
+    valid_until_ms      INTEGER,
+    revoked_at_ms       INTEGER,
+    reason              TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (service_id, key_version)
+);
+
+CREATE TABLE IF NOT EXISTS suite_operators (
+    operator_id         TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    public_key          TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_clients (
+    client_id           TEXT PRIMARY KEY,
+    operator_id         TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL,
+    public_key          TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_sessions (
+    session_id          TEXT PRIMARY KEY,
+    client_id           TEXT NOT NULL,
+    service_id          TEXT NOT NULL DEFAULT '',
+    granted_scopes_json TEXT NOT NULL DEFAULT '[]',
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked','expired')),
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS suite_sessions_client
+    ON suite_sessions(client_id, issued_at_ms DESC);
+
+-- One audit stream for every subject kind: rotation, revocation, migration,
+-- grant. `detail_json` holds the before/after without secrets.
+CREATE TABLE IF NOT EXISTS suite_identity_events (
+    event_id            TEXT PRIMARY KEY,
+    subject_kind        TEXT NOT NULL
+                        CHECK (subject_kind IN ('user','service','operator','client','session','entitlement')),
+    subject_id          TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_identity_events_subject
+    ON suite_identity_events(subject_kind, subject_id, created_at_ms DESC);
+
+-- ServicePackage 2.0. `status` is the review/publication lifecycle; the
+-- runtime truth lives in `health_status` and is updated by probes only — a
+-- `published` row with `health_status='unknown'` is exactly what it says.
+CREATE TABLE IF NOT EXISTS suite_packages (
+    package_id          TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL,
+    version             TEXT NOT NULL,
+    manifest_hash       TEXT NOT NULL,
+    package_json        TEXT NOT NULL,
+    signature           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft','pending_review','approved','published',
+                                          'suspended','deprecated','retired')),
+    health_status       TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (health_status IN ('unknown','healthy','degraded','unhealthy')),
+    last_health_at_ms   INTEGER,
+    review_note         TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    UNIQUE (service_id, version)
+);
+CREATE INDEX IF NOT EXISTS suite_packages_status
+    ON suite_packages(status, service_id);
+
+-- The publication pointer per service: rollback moves it, history stays.
+CREATE TABLE IF NOT EXISTS suite_registry (
+    service_id          TEXT PRIMARY KEY,
+    current_package_id  TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_package_events (
+    event_id            TEXT PRIMARY KEY,
+    package_id          TEXT NOT NULL,
+    from_status         TEXT NOT NULL DEFAULT '',
+    to_status           TEXT NOT NULL,
+    note                TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_package_events_pkg
+    ON suite_package_events(package_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS suite_plans (
+    plan_id             TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('free','trial','monthly','annual','usage_based',
+                                        'prepaid','enterprise','custom')),
+    price_minor         INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    period_days         INTEGER NOT NULL DEFAULT 0 CHECK (period_days >= 0),
+    quota_json          TEXT NOT NULL DEFAULT '{}',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','retired')),
+    created_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_subscriptions (
+    subscription_id     TEXT PRIMARY KEY,
+    plan_id             TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    state               TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('pending','active','past_due','grace_period',
+                                         'suspended','cancelled','expired')),
+    current_period_start_ms INTEGER NOT NULL DEFAULT 0,
+    current_period_end_ms   INTEGER NOT NULL DEFAULT 0,
+    state_deadline_ms   INTEGER,
+    payment_ref         TEXT NOT NULL DEFAULT '',
+    idempotency_key     TEXT UNIQUE,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_subscriptions_subject
+    ON suite_subscriptions(subject_id, service_id);
+
+-- Payment webhook events are the idempotency ledger for state transitions:
+-- event_id is UNIQUE, so a replayed callback answers the first transition.
+CREATE TABLE IF NOT EXISTS suite_subscription_events (
+    event_id            TEXT PRIMARY KEY,
+    subscription_id     TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    from_state          TEXT NOT NULL DEFAULT '',
+    to_state            TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_subscription_events_sub
+    ON suite_subscription_events(subscription_id, created_at_ms DESC);
+
+-- Entitlements are rights, not balances: quota_total/quota_used are integer
+-- counters; `signature` is a detached signature over the canonical body, so a
+-- stored row can be verified offline without trusting this database.
+CREATE TABLE IF NOT EXISTS suite_entitlements (
+    entitlement_id      TEXT PRIMARY KEY,
+    subject_id          TEXT NOT NULL,
+    issuer_id           TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    capability_id       TEXT NOT NULL,
+    scope               TEXT NOT NULL DEFAULT '*',
+    quota_total         INTEGER NOT NULL DEFAULT 0 CHECK (quota_total >= 0),
+    quota_used          INTEGER NOT NULL DEFAULT 0 CHECK (quota_used >= 0),
+    valid_from_ms       INTEGER NOT NULL,
+    expires_at_ms       INTEGER,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended','revoked','expired','superseded')),
+    source              TEXT NOT NULL DEFAULT 'operator_grant'
+                        CHECK (source IN ('subscription','operator_grant',
+                                          'offline_credential','delegation')),
+    source_ref          TEXT NOT NULL DEFAULT '',
+    delegation_json     TEXT NOT NULL DEFAULT '{}',
+    signature           TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_entitlements_subject
+    ON suite_entitlements(subject_id, service_id, status);
+
+-- Server-side meter prices: the caller reports a quantity, never an amount.
+CREATE TABLE IF NOT EXISTS suite_meter_prices (
+    service_id          TEXT NOT NULL,
+    meter               TEXT NOT NULL
+                        CHECK (meter IN ('requests','tokens','compute_ms','storage_mb','media')),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    updated_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (service_id, meter)
+);
+
+CREATE TABLE IF NOT EXISTS suite_usage_events (
+    event_id            TEXT PRIMARY KEY,
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    service_id          TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    entitlement_id      TEXT NOT NULL DEFAULT '',
+    meter               TEXT NOT NULL
+                        CHECK (meter IN ('requests','tokens','compute_ms','storage_mb','media')),
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor >= 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    occurred_at_ms      INTEGER NOT NULL,
+    received_at_ms      INTEGER NOT NULL,
+    reservation_id      TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS suite_usage_events_service
+    ON suite_usage_events(service_id, occurred_at_ms);
+
+CREATE TABLE IF NOT EXISTS suite_usage_reservations (
+    reservation_id      TEXT PRIMARY KEY,
+    subject_id          TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    meter               TEXT NOT NULL,
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    wallet_id           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'reserved'
+                        CHECK (status IN ('reserved','captured','released','refunded')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_usage_reservations_subject
+    ON suite_usage_reservations(subject_id, status);
+
+CREATE TABLE IF NOT EXISTS suite_settlement_runs (
+    run_id              TEXT PRIMARY KEY,
+    period_start_ms     INTEGER NOT NULL,
+    period_end_ms       INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    platform_fee_bps    INTEGER NOT NULL DEFAULT 0 CHECK (platform_fee_bps >= 0),
+    totals_json         TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+
+-- Layered channel key management (identity -> session -> epoch). Only
+-- fingerprints are stored; the derived keys live in the caller's process.
+-- This table tracks epochs and revocation — it never carries message bytes,
+-- and the shipped `popopx.channel.enc.v1` envelope is unchanged.
+CREATE TABLE IF NOT EXISTS suite_channel_epochs (
+    channel_id          TEXT NOT NULL,
+    epoch               INTEGER NOT NULL CHECK (epoch >= 1),
+    session_id          TEXT NOT NULL DEFAULT '',
+    identity_fingerprint TEXT NOT NULL,
+    session_fingerprint TEXT NOT NULL,
+    epoch_fingerprint   TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','retired','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    retired_at_ms       INTEGER,
+    PRIMARY KEY (channel_id, epoch)
+);
+
+CREATE TABLE IF NOT EXISTS suite_channel_sessions (
+    channel_session_id  TEXT PRIMARY KEY,
+    channel_kind        TEXT NOT NULL
+                        CHECK (channel_kind IN ('user_service','service_service','private')),
+    initiator_id        TEXT NOT NULL,
+    responder_id        TEXT NOT NULL,
+    channel_id          TEXT NOT NULL,
+    epoch               INTEGER NOT NULL DEFAULT 1,
+    state               TEXT NOT NULL DEFAULT 'active'
+                        CHECK (state IN ('active','closed','revoked','expired')),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS suite_channel_sessions_channel
+    ON suite_channel_sessions(channel_id, state);
+
+-- The three optional external adapters. Each row is independent: enabling or
+-- breaking one says nothing about the others or about the core gateway.
+CREATE TABLE IF NOT EXISTS suite_adapters (
+    adapter_id          TEXT PRIMARY KEY
+                        CHECK (adapter_id IN ('chat','bot_studio','mac_node')),
+    endpoint            TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'disabled'
+                        CHECK (status IN ('enabled','disabled','revoked')),
+    health_status       TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (health_status IN ('unknown','healthy','degraded','disconnected')),
+    failure_count       INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+    next_retry_ms       INTEGER NOT NULL DEFAULT 0,
+    last_ok_ms          INTEGER,
+    last_error          TEXT NOT NULL DEFAULT '',
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- SignedServiceCredential issuance registry; verification is stateless once
+-- the signature checks out, but revocation must be immediate, so every issued
+-- credential keeps a row that verification consults.
+CREATE TABLE IF NOT EXISTS suite_service_credentials (
+    credential_id       TEXT PRIMARY KEY,
+    client_id           TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    capability_id       TEXT NOT NULL,
+    scope               TEXT NOT NULL DEFAULT '*',
+    audience            TEXT NOT NULL,
+    quota               INTEGER NOT NULL DEFAULT 0 CHECK (quota >= 0),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    signature           TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS suite_service_credentials_service
+    ON suite_service_credentials(service_id, status);
+
 -- ── v9: the double-entry platform ledger (POPX-CP, integer minor units) ───
 -- `ledger_wallets` is the only balance; every change is a transaction whose
 -- two entries balance, and the transaction row is chained to the previous
@@ -1602,7 +1942,8 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
     wallet_id           TEXT NOT NULL,
     kind                TEXT NOT NULL
                         CHECK (kind IN ('grant','reserve','capture','release','refund',
-                                        'gift_card_issue','gift_card_redeem','gift_card_refund')),
+                                        'gift_card_issue','gift_card_redeem','gift_card_refund',
+                                        'usage_reserve','usage_capture','usage_release','usage_refund')),
     idempotency_key     TEXT NOT NULL UNIQUE,
     amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
     currency            TEXT NOT NULL,
@@ -2429,6 +2770,80 @@ class Database:
                             % len(violations)
                         )
                     conn.execute("PRAGMA user_version=10")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 11:
+            # Every v11 object is a new `CREATE IF NOT EXISTS` table that
+            # `executescript(_DDL)` already created; the only in-place change is
+            # the ledger kind CHECK, which grows by the four metering kinds.
+            # A v10 file was rebuilt with the gift-card vocabulary, so the
+            # marker below tells "already widened" from "needs widening"; a
+            # fresh file matches `_DDL` and skips the rebuild entirely.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                        " AND name = 'ledger_transactions'"
+                    ).fetchone()
+                    ledger_sql = (row[0] or "") if row is not None else ""
+                    if "'usage_reserve'" not in ledger_sql:
+                        conn.execute(
+                            "CREATE TABLE ledger_transactions_v11 ("
+                            " txn_id TEXT PRIMARY KEY,"
+                            " wallet_id TEXT NOT NULL,"
+                            " kind TEXT NOT NULL"
+                            "  CHECK (kind IN ('grant','reserve','capture','release','refund',"
+                            "                  'gift_card_issue','gift_card_redeem','gift_card_refund',"
+                            "                  'usage_reserve','usage_capture','usage_release',"
+                            "                  'usage_refund')),"
+                            " idempotency_key TEXT NOT NULL UNIQUE,"
+                            " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),"
+                            " currency TEXT NOT NULL,"
+                            " order_id TEXT NOT NULL DEFAULT '',"
+                            " prev_hash TEXT NOT NULL,"
+                            " entry_hash TEXT NOT NULL,"
+                            " detail_json TEXT NOT NULL DEFAULT '{}',"
+                            " created_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO ledger_transactions_v11 SELECT txn_id, wallet_id,"
+                            " kind, idempotency_key, amount_minor, currency, order_id,"
+                            " prev_hash, entry_hash, detail_json, created_at_ms"
+                            " FROM ledger_transactions"
+                        )
+                        conn.execute("DROP TABLE ledger_transactions")
+                        conn.execute(
+                            "ALTER TABLE ledger_transactions_v11 RENAME TO ledger_transactions"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS ledger_transactions_wallet"
+                            " ON ledger_transactions(wallet_id, created_at_ms DESC)"
+                        )
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_update"
+                            " BEFORE UPDATE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_delete"
+                            " BEFORE DELETE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v11 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=11")
                     conn.execute("COMMIT")
                 except Exception:
                     conn.execute("ROLLBACK")
