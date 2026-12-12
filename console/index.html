@@ -309,7 +309,89 @@ var API = {
   nodeHeartbeat:  ["POST", "/api/v1/compute/nodes/{node_id}/heartbeat"],
   computeAllocate:["POST", "/api/v1/compute/allocate"],
   computeApprovalMint:["POST", "/api/v1/compute/approvals"],
-  workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"]
+  workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"],
+
+  /* —— Service Suite 2.0：身份 —— */
+  suiteOverview:        ["GET",  "/api/v1/suite/overview"],
+  suiteServices:        ["GET",  "/api/v1/suite/identity/services"],
+  suiteServiceNew:      ["POST", "/api/v1/suite/identity/services"],
+  suiteServiceCard:     ["GET",  "/api/v1/suite/identity/services/{service_id}"],
+  suiteServiceState:    ["POST", "/api/v1/suite/identity/services/{service_id}/state"],
+  suiteKeyRotate:       ["POST", "/api/v1/suite/identity/services/{service_id}/keys/rotate"],
+  suiteKeyRevoke:       ["POST", "/api/v1/suite/identity/services/{service_id}/keys/revoke"],
+  suiteServiceKeys:     ["GET",  "/api/v1/suite/identity/services/{service_id}/keys"],
+  suiteOperatorNew:     ["POST", "/api/v1/suite/identity/operators"],
+  suiteClientNew:       ["POST", "/api/v1/suite/identity/clients"],
+  suiteSessionOpen:     ["POST", "/api/v1/suite/identity/sessions"],
+  suiteSessionRevoke:   ["POST", "/api/v1/suite/identity/sessions/{session_id}/revoke"],
+  suiteIdentityEvents:  ["GET",  "/api/v1/suite/identity/events"],
+
+  /* —— Service Suite 2.0：注册表与市场 —— */
+  suitePackages:        ["GET",  "/api/v1/suite/registry/packages"],
+  suitePackageNew:      ["POST", "/api/v1/suite/registry/packages"],
+  suitePackageGet:      ["GET",  "/api/v1/suite/registry/packages/{package_id}"],
+  suitePackageSubmit:   ["POST", "/api/v1/suite/registry/packages/{package_id}/submit"],
+  suitePackageReview:   ["POST", "/api/v1/suite/registry/packages/{package_id}/review"],
+  suitePackagePublish:  ["POST", "/api/v1/suite/registry/packages/{package_id}/publish"],
+  suitePackageSuspend:  ["POST", "/api/v1/suite/registry/packages/{package_id}/suspend"],
+  suitePackageDeprecate:["POST", "/api/v1/suite/registry/packages/{package_id}/deprecate"],
+  suitePackageRetire:   ["POST", "/api/v1/suite/registry/packages/{package_id}/retire"],
+  suitePackageHealth:   ["POST", "/api/v1/suite/registry/packages/{package_id}/health"],
+  suiteRollback:        ["POST", "/api/v1/suite/registry/services/{service_id}/rollback"],
+  suiteRegistryEvents:  ["GET",  "/api/v1/suite/registry/events"],
+  suiteDirectory:       ["GET",  "/api/v1/suite/directory"],
+
+  /* —— Service Suite 2.0：订阅与回调 —— */
+  suitePlans:           ["GET",  "/api/v1/suite/plans"],
+  suitePlanNew:         ["POST", "/api/v1/suite/plans"],
+  suitePlanRetire:      ["POST", "/api/v1/suite/plans/{plan_id}/retire"],
+  suiteSubscribe:       ["POST", "/api/v1/suite/subscriptions"],
+  suiteSubscriptions:   ["GET",  "/api/v1/suite/subscriptions"],
+  suiteSweep:           ["POST", "/api/v1/suite/subscriptions/sweep"],
+  suiteSubscriptionGet: ["GET",  "/api/v1/suite/subscriptions/{subscription_id}"],
+  suiteSubscriptionCancel:    ["POST", "/api/v1/suite/subscriptions/{subscription_id}/cancel"],
+  suiteSubscriptionChangePlan:["POST", "/api/v1/suite/subscriptions/{subscription_id}/change-plan"],
+  suiteSubscriptionEvents:    ["GET",  "/api/v1/suite/subscriptions/{subscription_id}/events"],
+  suiteWebhook:         ["POST", "/api/v1/suite/webhooks/payment"],
+
+  /* —— Service Suite 2.0：权益 —— */
+  suiteEntitlements:    ["GET",  "/api/v1/suite/entitlements"],
+  suiteEntitlementNew:  ["POST", "/api/v1/suite/entitlements"],
+  suiteEntitlementVerify:["POST","/api/v1/suite/entitlements/verify"],
+  suiteEntitlementGet:  ["GET",  "/api/v1/suite/entitlements/{entitlement_id}"],
+  suiteEntitlementRevoke:["POST","/api/v1/suite/entitlements/{entitlement_id}/revoke"],
+  suiteEntitlementSuspend:["POST","/api/v1/suite/entitlements/{entitlement_id}/suspend"],
+  suiteEntitlementDelegate:["POST","/api/v1/suite/entitlements/{entitlement_id}/delegate"],
+  suiteEntitlementConsume:["POST","/api/v1/suite/entitlements/{entitlement_id}/consume"],
+
+  /* —— Service Suite 2.0：计量与结算 —— */
+  suitePrices:          ["GET",  "/api/v1/suite/metering/prices"],
+  suitePriceSet:        ["PUT",  "/api/v1/suite/metering/prices"],
+  suiteUsage:           ["POST", "/api/v1/suite/metering/usage"],
+  suiteSummary:         ["GET",  "/api/v1/suite/metering/summary"],
+  suiteReserve:         ["POST", "/api/v1/suite/metering/reservations"],
+  suiteCapture:         ["POST", "/api/v1/suite/metering/reservations/{reservation_id}/capture"],
+  suiteRelease:         ["POST", "/api/v1/suite/metering/reservations/{reservation_id}/release"],
+  suiteRefund:          ["POST", "/api/v1/suite/metering/reservations/{reservation_id}/refund"],
+  suiteSettle:          ["POST", "/api/v1/suite/metering/settle"],
+  suiteReconcile:       ["POST", "/api/v1/suite/metering/reconcile"],
+
+  /* —— Service Suite 2.0：安全通道 —— */
+  suiteChannels:        ["GET",  "/api/v1/suite/channels/sessions"],
+  suiteChannelOpen:     ["POST", "/api/v1/suite/channels/sessions"],
+  suiteChannelGet:      ["GET",  "/api/v1/suite/channels/sessions/{channel_session_id}"],
+  suiteChannelClose:    ["POST", "/api/v1/suite/channels/sessions/{channel_session_id}/close"],
+  suiteChannelRotate:   ["POST", "/api/v1/suite/channels/sessions/{channel_session_id}/rotate"],
+  suiteChannelEpochRevoke:["POST","/api/v1/suite/channels/sessions/{channel_session_id}/epochs/{epoch}/revoke"],
+
+  /* —— Service Suite 2.0：适配器与凭证 —— */
+  suiteAdapters:        ["GET",  "/api/v1/suite/adapters"],
+  suiteAdapterState:    ["POST", "/api/v1/suite/adapters/{adapter_id}/state"],
+  suiteAdapterProbe:    ["POST", "/api/v1/suite/adapters/probe"],
+  suiteCredentialNew:   ["POST", "/api/v1/suite/credentials"],
+  suiteCredentialRevoke:["POST", "/api/v1/suite/credentials/{credential_id}/revoke"],
+  suiteCredentialVerify:["POST", "/api/v1/suite/credentials/verify"],
+  suiteCredentialKey:   ["GET",  "/api/v1/suite/credentials/public-key"]
 };
 
 var LINKS = {

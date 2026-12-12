@@ -1821,6 +1821,114 @@ class PlatformLedger:
             entries=[("platform:revenue", "debit"), ("giftcard:%s" % card_id, "credit")],
         )
 
+    # ── metered usage (Service Suite 2.0) ───────────────────────────────────
+    #
+    # The metering engine prices usage server-side and books the four movements
+    # under a reservation id; the ledger never sees a caller-reported amount.
+    # Shape matches the order kinds, so the chain and the reports stay uniform.
+
+    def usage_reserve(self, wallet_id: str, amount_minor: int, *, reservation_id: str,
+                      currency: str, detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor - ?,"
+                " reserved_minor = reserved_minor + ?, updated_at_ms = ?"
+                " WHERE wallet_id = ? AND available_minor >= ?",
+                (amount_minor, amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError(
+                    "insufficient_funds",
+                    "wallet %r has %d available, %d requested"
+                    % (wallet_id, wallet["available_minor"], amount_minor),
+                )
+
+        return self._txn(
+            kind="usage_reserve", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=reservation_id,
+            idempotency_key="usage_reserve:%s" % reservation_id, detail=detail,
+            apply=apply,
+            entries=[("wallet:%s:available" % wallet_id, "debit"),
+                     ("wallet:%s:held" % wallet_id, "credit")],
+        )
+
+    def usage_capture(self, wallet_id: str, amount_minor: int, *, reservation_id: str,
+                      currency: str) -> Dict[str, Any]:
+        self._require("usage_reserve", reservation_id)
+        if self._find_txn("usage_release:%s" % reservation_id) is not None:
+            raise LedgerError("already_released",
+                              "reservation %r was released, not captured" % reservation_id)
+        if self._find_txn("usage_capture:%s" % reservation_id) is None:
+            self._require_not_short(wallet_id, amount_minor)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET reserved_minor = reserved_minor - ?,"
+                " updated_at_ms = ? WHERE wallet_id = ? AND reserved_minor >= ?",
+                (amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError("insufficient_reserved", "wallet %r holds %d, %d requested"
+                                  % (wallet_id, wallet["reserved_minor"], amount_minor))
+
+        return self._txn(
+            kind="usage_capture", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=reservation_id,
+            idempotency_key="usage_capture:%s" % reservation_id,
+            apply=apply,
+            entries=[("wallet:%s:held" % wallet_id, "debit"), ("platform:revenue", "credit")],
+        )
+
+    def usage_release(self, wallet_id: str, amount_minor: int, *, reservation_id: str,
+                      currency: str) -> Dict[str, Any]:
+        self._require("usage_reserve", reservation_id)
+        if self._find_txn("usage_capture:%s" % reservation_id) is not None:
+            raise LedgerError("already_captured",
+                              "reservation %r was captured; refund it instead" % reservation_id)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            cursor = conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " reserved_minor = reserved_minor - ?, updated_at_ms = ?"
+                " WHERE wallet_id = ? AND reserved_minor >= ?",
+                (amount_minor, amount_minor, ts, wallet_id, amount_minor),
+            )
+            if cursor.rowcount != 1:
+                raise LedgerError("insufficient_reserved", "wallet %r holds %d, %d requested"
+                                  % (wallet_id, wallet["reserved_minor"], amount_minor))
+
+        return self._txn(
+            kind="usage_release", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=reservation_id,
+            idempotency_key="usage_release:%s" % reservation_id,
+            apply=apply,
+            entries=[("wallet:%s:held" % wallet_id, "debit"),
+                     ("wallet:%s:available" % wallet_id, "credit")],
+        )
+
+    def usage_refund(self, wallet_id: str, amount_minor: int, *, reservation_id: str,
+                     currency: str, reason: str = "") -> Dict[str, Any]:
+        self._require("usage_capture", reservation_id)
+        if self._find_txn("usage_refund:%s" % reservation_id) is not None:
+            raise LedgerError("already_refunded",
+                              "reservation %r was already refunded" % reservation_id)
+
+        def apply(conn: sqlite3.Connection, wallet: Dict[str, Any], ts: int) -> None:
+            conn.execute(
+                "UPDATE ledger_wallets SET available_minor = available_minor + ?,"
+                " updated_at_ms = ? WHERE wallet_id = ?",
+                (amount_minor, ts, wallet_id),
+            )
+
+        return self._txn(
+            kind="usage_refund", wallet_id=wallet_id, amount_minor=amount_minor,
+            order_id=reservation_id,
+            idempotency_key="usage_refund:%s" % reservation_id,
+            detail={"reason": reason} if reason else None,
+            apply=apply,
+            entries=[("platform:revenue", "debit"), ("wallet:%s" % wallet_id, "credit")],
+        )
+
     def transactions(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
         rows = self.db.query(
             "SELECT * FROM ledger_transactions ORDER BY rowid DESC LIMIT ? OFFSET ?",

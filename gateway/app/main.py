@@ -203,6 +203,15 @@ from marketplace import store as catalog_store
 from app.vault import SecretBox, VaultError, vault_for
 from app.pap import PapError, PapService
 from app.pap.transport import pinned_fetcher as pap_pinned_fetcher
+from suite.adapters import AdapterSupervisor
+from suite.channel import ChannelManager
+from suite.credentials import CredentialIssuer
+from suite.entitlements import EntitlementEngine
+from suite.errors import SuiteError
+from suite.identity import IdentityService
+from suite.metering import MeteringEngine
+from suite.registry import RegistryService
+from suite.subscriptions import SubscriptionEngine
 from app.opaque_invite_codec import (
     LINK_PREFIX,
     InviteCodecError,
@@ -3328,6 +3337,54 @@ class Gateway:
             self.db, config, self.storefront, ledger=self.platform_ledger
         )
         self.directory = store_directory.DirectoryService(self.db)
+        # Service Suite 2.0: independent service identity, catalogue, subscriptions,
+        # entitlements, metering and secure channels, all on this gateway's own
+        # database — no central account, no node, no network. The credential seed
+        # and channel master derive from the admin token when not configured
+        # separately, so every issued signature stays verifiable across restarts.
+        self.suite_identity = IdentityService(self.db)
+        self.suite_registry = RegistryService(self.db, identity=self.suite_identity)
+        self.suite_seed = hashlib.sha256(
+            b"popopx.suite.credential.seed.v1\n"
+            + (config.suite_credential_secret or config.admin_token).encode("utf-8")
+        ).digest()
+        self.suite_entitlements = EntitlementEngine(
+            self.db, identity=self.suite_identity, signing_seed=self.suite_seed
+        )
+        self.suite_subscriptions = SubscriptionEngine(
+            self.db,
+            webhook_secret=config.suite_payment_webhook_secret.encode("utf-8"),
+            entitlements=self.suite_entitlements,
+            grace_hours=config.suite_subscription_grace_hours,
+        )
+        self.suite_metering = MeteringEngine(
+            self.db,
+            ledger=self.platform_ledger,
+            entitlements=self.suite_entitlements,
+            platform_fee_bps=config.suite_platform_fee_bps,
+        )
+        self.suite_channel_master = hashlib.sha256(
+            b"popopx.suite.channel.master.v1\n"
+            + (config.suite_channel_secret or config.admin_token).encode("utf-8")
+        ).digest()
+        self.suite_channels = ChannelManager(self.db, self.suite_channel_master)
+        self.suite_adapters = AdapterSupervisor(self.db)
+        self.suite_adapters.ensure_defaults()
+        self.suite_credentials = CredentialIssuer(
+            self.db, self.suite_identity, self.suite_seed
+        )
+        # The three ecosystem modules exist as official service identities from
+        # the first boot (idempotent), and none of them has to be reachable for
+        # the gateway to answer: the adapters track their health separately.
+        for _suite_service, _suite_name, _suite_caps in (
+            ("chat.popopx", "POPOPX Chat",
+             ["chat.message", "chat.channel", "chat.card"]),
+            ("botstudio.popopx", "Bot Studio",
+             ["bot.compile", "bot.publish", "bot.run"]),
+            ("macnode.popopx", "Mac Node",
+             ["node.compute", "node.storage", "node.relay"]),
+        ):
+            self.suite_identity.register_builtin(_suite_service, _suite_name, _suite_caps)
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
@@ -4085,6 +4142,13 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         # The refusal type is shared by REST and MCP; the HTTP mapping lives here
         # so `commerce/` stays importable without FastAPI.
         return JSONResponse(exc.to_body(), status_code=exc.status)
+
+    @app.exception_handler(SuiteError)
+    async def _suite_error(_request: Request, exc: SuiteError) -> JSONResponse:
+        # One refusal type for identity, registry, subscriptions, entitlements,
+        # metering, channels, adapters and credentials: explicit status, stable
+        # code, detail. The modules never import FastAPI.
+        return JSONResponse({"ok": False, **exc.as_dict()}, status_code=exc.http_status)
 
     @app.exception_handler(LedgerError)
     async def _ledger_error(_request: Request, exc: LedgerError) -> JSONResponse:
@@ -6297,6 +6361,568 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             wallet_id, int(amount), idempotency_key=key,
             detail={"source": str(body.get("detail") or "console_grant")})}
 
+    # ── Service Suite 2.0 ────────────────────────────────────────────────────
+    # Independent service identity, marketplace registry, subscriptions,
+    # entitlements, metering, secure channels, adapters and credentials. Every
+    # write stays behind `admin_required`; the public doors authenticate by
+    # signature (payment webhook, credential and entitlement verification) or
+    # are read-only marketplace surfaces (service card, directory, plans).
+    # Nothing here dials out: the whole suite answers with the node down.
+
+    @app.get("/api/v1/suite/overview")
+    async def suite_overview(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        services = gw.suite_identity.list_services(limit=500)
+        packages = gw.suite_registry.list_packages(limit=500)
+        plans = gw.suite_subscriptions.plans(include_retired=True, limit=500)
+        subscriptions = gw.suite_subscriptions.subscriptions(limit=500)
+        entitlements = gw.suite_entitlements.list_entitlements(limit=500)
+        sub_states: Dict[str, int] = {}
+        for row in subscriptions:
+            sub_states[row["state"]] = sub_states.get(row["state"], 0) + 1
+        ent_status: Dict[str, int] = {}
+        for row in entitlements:
+            ent_status[row["status"]] = ent_status.get(row["status"], 0) + 1
+        return {
+            "ok": True,
+            "identity": {
+                "services": len(services),
+                "active": sum(1 for s in services
+                              if s["lifecycle_state"] == "active"),
+            },
+            "marketplace": {
+                "packages": len(packages),
+                "published": sum(1 for p in packages if p["status"] == "published"),
+            },
+            "subscriptions": {"count": len(subscriptions), "by_state": sub_states},
+            "entitlements": {"count": len(entitlements), "by_status": ent_status},
+            "plans": {
+                "count": len(plans),
+                "active": sum(1 for p in plans if p["status"] == "active"),
+            },
+            "metering": gw.suite_metering.summary(),
+            "adapters": gw.suite_adapters.health_snapshot(),
+            "entitlement_issuer_public_key": gw.suite_entitlements.public_key,
+            "credential_issuer_public_key": gw.suite_credentials.public_key,
+        }
+
+    # ── identity: services, keys, operators, clients, sessions ──────────────
+
+    @app.post("/api/v1/suite/identity/services")
+    async def suite_service_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "service": gw.suite_identity.create_service(body)}
+
+    @app.get("/api/v1/suite/identity/services")
+    async def suite_service_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        state = str(request.query_params.get("state") or "") or None
+        limit = clamp_limit(request.query_params.get("limit"), 100, 500)
+        return {"ok": True,
+                "services": gw.suite_identity.list_services(state=state, limit=limit)}
+
+    @app.get("/api/v1/suite/identity/services/{service_id}")
+    async def suite_service_card(service_id: str) -> Dict[str, Any]:
+        """The public service card: identity, capabilities, public key. No auth."""
+        return {"ok": True, "service": gw.suite_identity.get_service(service_id)}
+
+    @app.post("/api/v1/suite/identity/services/{service_id}/state")
+    async def suite_service_state(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        target = str(body.get("state") or "")
+        if not target:
+            raise bad_request("state_required", "state is required")
+        return {"ok": True, "service": gw.suite_identity.set_state(
+            service_id, target, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/identity/services/{service_id}/keys/rotate")
+    async def suite_service_key_rotate(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        overlap = int_or_none(body.get("overlap_ms"))
+        return {"ok": True, "key": gw.suite_identity.rotate_key(
+            service_id, body.get("public_key"),
+            overlap_ms=3600 * 1000 if overlap is None else int(overlap),
+            note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/identity/services/{service_id}/keys/revoke")
+    async def suite_service_key_revoke(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        version = int_or_none(body.get("key_version"))
+        if version is None:
+            raise bad_request("key_version_required", "key_version is required")
+        return {"ok": True, "key": gw.suite_identity.revoke_key(
+            service_id, int(version), reason=str(body.get("reason") or ""))}
+
+    @app.get("/api/v1/suite/identity/services/{service_id}/keys")
+    async def suite_service_keys(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "keys": gw.suite_identity.keys(service_id)}
+
+    @app.post("/api/v1/suite/identity/operators")
+    async def suite_operator_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "operator": gw.suite_identity.create_operator(
+            body.get("operator_id"), body.get("display_name"),
+            public_key=body.get("public_key") or "")}
+
+    @app.post("/api/v1/suite/identity/clients")
+    async def suite_client_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "client": gw.suite_identity.create_client(
+            body.get("client_id"), body.get("display_name"),
+            operator_id=str(body.get("operator_id") or ""),
+            public_key=body.get("public_key") or "")}
+
+    @app.post("/api/v1/suite/identity/sessions")
+    async def suite_identity_session_open(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        scopes = body.get("scopes")
+        ttl = int_or_none(body.get("ttl_ms"))
+        return {"ok": True, "session": gw.suite_identity.open_session(
+            body.get("client_id"), str(body.get("service_id") or ""),
+            scopes if isinstance(scopes, list) else None,
+            ttl_ms=3600 * 1000 if ttl is None else int(ttl))}
+
+    @app.post("/api/v1/suite/identity/sessions/{session_id}/revoke")
+    async def suite_identity_session_revoke(session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "session": gw.suite_identity.revoke_session(session_id)}
+
+    @app.get("/api/v1/suite/identity/events")
+    async def suite_identity_events(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "events": gw.suite_identity.events(
+            subject_kind=str(query.get("subject_kind") or "") or None,
+            subject_id=str(query.get("subject_id") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    # ── registry: package lifecycle and the public directory ────────────────
+
+    @app.post("/api/v1/suite/registry/packages")
+    async def suite_package_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        manifest = body.get("manifest") if isinstance(body.get("manifest"), dict) else body
+        return {"ok": True, "package": gw.suite_registry.create_package(manifest)}
+
+    @app.get("/api/v1/suite/registry/packages")
+    async def suite_package_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "packages": gw.suite_registry.list_packages(
+            service_id=str(query.get("service_id") or "") or None,
+            status=str(query.get("status") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    @app.get("/api/v1/suite/registry/packages/{package_id}")
+    async def suite_package_get(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "package": gw.suite_registry.get_package(package_id)}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/submit")
+    async def suite_package_submit(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "package": gw.suite_registry.submit(package_id)}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/review")
+    async def suite_package_review(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        approve = body.get("approve")
+        if not isinstance(approve, bool):
+            raise bad_request("approve_required", "approve must be true or false")
+        return {"ok": True, "package": gw.suite_registry.review(
+            package_id, approve=approve, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/publish")
+    async def suite_package_publish(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.publish(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/suspend")
+    async def suite_package_suspend(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.suspend(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/deprecate")
+    async def suite_package_deprecate(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.deprecate(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/retire")
+    async def suite_package_retire(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.retire(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/health")
+    async def suite_package_health(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.set_health(
+            package_id, str(body.get("health_status") or ""))}
+
+    @app.post("/api/v1/suite/registry/services/{service_id}/rollback")
+    async def suite_registry_rollback(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "registry": gw.suite_registry.rollback(
+            service_id, str(body.get("target_package_id") or ""))}
+
+    @app.get("/api/v1/suite/registry/events")
+    async def suite_registry_events(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        package_id = str(request.query_params.get("package_id") or "")
+        if not package_id:
+            raise bad_request("package_id_required", "package_id is required")
+        return {"ok": True, "events": gw.suite_registry.events(
+            package_id, limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.get("/api/v1/suite/directory")
+    async def suite_directory(request: Request) -> Dict[str, Any]:
+        """Published packages with their identity cards. Public, read-only."""
+        return {"ok": True, "directory": gw.suite_registry.public_directory(
+            limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    # ── subscriptions: plans, the state machine, the payment webhook ────────
+
+    @app.post("/api/v1/suite/plans")
+    async def suite_plan_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "plan": gw.suite_subscriptions.create_plan(body)}
+
+    @app.get("/api/v1/suite/plans")
+    async def suite_plan_list(request: Request) -> Dict[str, Any]:
+        """Active plans only; this is the marketplace price list. Public."""
+        return {"ok": True, "plans": gw.suite_subscriptions.plans(
+            service_id=str(request.query_params.get("service_id") or "") or None,
+            limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/plans/{plan_id}/retire")
+    async def suite_plan_retire(plan_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "plan": gw.suite_subscriptions.retire_plan(plan_id)}
+
+    @app.post("/api/v1/suite/subscriptions")
+    async def suite_subscribe(request: Request) -> Dict[str, Any]:
+        """Self-serve subscribe (free/trial activate at once; paid waits for the
+        signed webhook). Idempotent on `idempotency_key`. No admin token."""
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_subscriptions.subscribe(body)}
+
+    @app.get("/api/v1/suite/subscriptions")
+    async def suite_subscription_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "subscriptions": gw.suite_subscriptions.subscriptions(
+            subject_id=str(query.get("subject_id") or "") or None,
+            state=str(query.get("state") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/subscriptions/sweep")
+    async def suite_subscription_sweep(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "changes": gw.suite_subscriptions.sweep()}
+
+    @app.get("/api/v1/suite/subscriptions/{subscription_id}")
+    async def suite_subscription_get(subscription_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "subscription": gw.suite_subscriptions.get(subscription_id)}
+
+    @app.post("/api/v1/suite/subscriptions/{subscription_id}/cancel")
+    async def suite_subscription_cancel(subscription_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "subscription": gw.suite_subscriptions.cancel(
+            subscription_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/subscriptions/{subscription_id}/change-plan")
+    async def suite_subscription_change_plan(subscription_id: str,
+                                             request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        plan_id = str(body.get("plan_id") or "")
+        if not plan_id:
+            raise bad_request("plan_id_required", "plan_id is required")
+        return {"ok": True, "subscription": gw.suite_subscriptions.change_plan(
+            subscription_id, plan_id)}
+
+    @app.get("/api/v1/suite/subscriptions/{subscription_id}/events")
+    async def suite_subscription_events(subscription_id: str,
+                                        request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "events": gw.suite_subscriptions.events(
+            subscription_id, limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/webhooks/payment")
+    async def suite_payment_webhook(request: Request) -> Dict[str, Any]:
+        """A payment provider's callback: HMAC over the exact bytes, no admin
+        token. Verify -> transition -> entitlement sync, in that order."""
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        signature = str(request.headers.get("X-Popopx-Signature")
+                        or request.headers.get("Stripe-Signature") or "")
+        return {"ok": True, **gw.suite_subscriptions.payment_event(raw, signature)}
+
+    # ── entitlements ────────────────────────────────────────────────────────
+
+    @app.post("/api/v1/suite/entitlements")
+    async def suite_entitlement_issue(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.issue(body)}
+
+    @app.get("/api/v1/suite/entitlements")
+    async def suite_entitlement_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "entitlements": gw.suite_entitlements.list_entitlements(
+            subject_id=str(query.get("subject_id") or "") or None,
+            service_id=str(query.get("service_id") or "") or None,
+            status=str(query.get("status") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/entitlements/verify")
+    async def suite_entitlement_verify_wire(request: Request) -> Dict[str, Any]:
+        """Stateless verification of a signed entitlement — the offline story."""
+        body = await json_body(request)
+        wire = body.get("wire") if isinstance(body.get("wire"), dict) else body
+        return gw.suite_entitlements.verify(wire=wire)
+
+    @app.get("/api/v1/suite/entitlements/{entitlement_id}")
+    async def suite_entitlement_get(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.get(entitlement_id)}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/revoke")
+    async def suite_entitlement_revoke(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.revoke(
+            entitlement_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/suspend")
+    async def suite_entitlement_suspend(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.suspend(
+            entitlement_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/delegate")
+    async def suite_entitlement_delegate(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        quota = int_or_none(body.get("quota_total"))
+        expires = int_or_none(body.get("expires_at_ms"))
+        return {"ok": True, "entitlement": gw.suite_entitlements.delegate(
+            entitlement_id, str(body.get("to_service_id") or ""),
+            capability_id=str(body.get("capability_id") or "") or None,
+            scope=str(body.get("scope") or "") or None,
+            quota_total=None if quota is None else int(quota),
+            expires_at_ms=None if expires is None else int(expires))}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/consume")
+    async def suite_entitlement_consume(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        quantity = int_or_none(body.get("quantity"))
+        return {"ok": True, "entitlement": gw.suite_entitlements.consume(
+            entitlement_id, 1 if quantity is None else int(quantity))}
+
+    # ── metering: prices, usage, reservations, settlement ───────────────────
+
+    @app.put("/api/v1/suite/metering/prices")
+    async def suite_metering_price_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "price": gw.suite_metering.set_price(
+            body.get("service_id"), body.get("meter"), body.get("unit_price_minor"),
+            currency=str(body.get("currency") or "POPX-CP"))}
+
+    @app.get("/api/v1/suite/metering/prices")
+    async def suite_metering_price_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        service_id = str(request.query_params.get("service_id") or "") or None
+        return {"ok": True, "prices": gw.suite_metering.prices(service_id=service_id)}
+
+    @app.post("/api/v1/suite/metering/usage")
+    async def suite_metering_record(request: Request) -> Dict[str, Any]:
+        """One usage event. The amount is priced server-side; the caller's
+        number is ignored on purpose. Idempotent on `idempotency_key`."""
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_metering.record(body)}
+
+    @app.get("/api/v1/suite/metering/summary")
+    async def suite_metering_summary(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        service_id = str(request.query_params.get("service_id") or "") or None
+        return {"ok": True, "summary": gw.suite_metering.summary(service_id=service_id)}
+
+    @app.post("/api/v1/suite/metering/reservations")
+    async def suite_metering_reserve(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_metering.reserve(body)}
+
+    @app.post("/api/v1/suite/metering/reservations/{reservation_id}/capture")
+    async def suite_metering_capture(reservation_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "reservation": gw.suite_metering.capture(reservation_id)}
+
+    @app.post("/api/v1/suite/metering/reservations/{reservation_id}/release")
+    async def suite_metering_release(reservation_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "reservation": gw.suite_metering.release(reservation_id)}
+
+    @app.post("/api/v1/suite/metering/reservations/{reservation_id}/refund")
+    async def suite_metering_refund(reservation_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "reservation": gw.suite_metering.refund(
+            reservation_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/metering/settle")
+    async def suite_metering_settle(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        start = int_or_none(body.get("period_start_ms"))
+        end = int_or_none(body.get("period_end_ms"))
+        if start is None or end is None:
+            raise bad_request("period_required",
+                              "period_start_ms and period_end_ms are required")
+        return {"ok": True, **gw.suite_metering.settle(
+            period_start_ms=int(start), period_end_ms=int(end))}
+
+    @app.post("/api/v1/suite/metering/reconcile")
+    async def suite_metering_reconcile(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        service_id = str(body.get("service_id") or "") or None
+        return {"ok": True, **gw.suite_metering.reconcile(service_id=service_id)}
+
+    # ── secure channels: sessions, epochs, rotation, revocation ─────────────
+
+    @app.post("/api/v1/suite/channels/sessions")
+    async def suite_channel_open(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        ttl = int_or_none(body.get("ttl_ms"))
+        return {"ok": True, "session": gw.suite_channels.open_session(
+            body.get("channel_kind"), body.get("initiator_id"),
+            body.get("responder_id"),
+            ttl_ms=3600 * 1000 if ttl is None else int(ttl))}
+
+    @app.get("/api/v1/suite/channels/sessions")
+    async def suite_channel_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "sessions": gw.suite_channels.sessions(
+            limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.get("/api/v1/suite/channels/sessions/{channel_session_id}")
+    async def suite_channel_get(channel_session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "session": gw.suite_channels.get_session(channel_session_id)}
+
+    @app.post("/api/v1/suite/channels/sessions/{channel_session_id}/close")
+    async def suite_channel_close(channel_session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "session": gw.suite_channels.close_session(
+            channel_session_id, revoke=bool(body.get("revoke")))}
+
+    @app.post("/api/v1/suite/channels/sessions/{channel_session_id}/rotate")
+    async def suite_channel_rotate(channel_session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "epoch": gw.suite_channels.rotate_epoch(channel_session_id)}
+
+    @app.post("/api/v1/suite/channels/sessions/{channel_session_id}/epochs/{epoch}/revoke")
+    async def suite_channel_revoke_epoch(channel_session_id: str, epoch: str,
+                                         request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        epoch_value: Any = int(epoch) if epoch.isdigit() else epoch
+        return {"ok": True, "epoch": gw.suite_channels.revoke_epoch(
+            channel_session_id, epoch_value)}
+
+    # ── integration adapters: Chat / Bot Studio / Mac Node ──────────────────
+
+    @app.get("/api/v1/suite/adapters")
+    async def suite_adapter_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "adapters": gw.suite_adapters.rows(),
+                "health": gw.suite_adapters.health_snapshot()}
+
+    @app.post("/api/v1/suite/adapters/{adapter_id}/state")
+    async def suite_adapter_state(adapter_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        action = str(body.get("action") or "")
+        if action == "enable":
+            adapter = gw.suite_adapters.enable(adapter_id)
+        elif action == "disable":
+            adapter = gw.suite_adapters.disable(adapter_id)
+        elif action == "revoke":
+            adapter = gw.suite_adapters.revoke(adapter_id)
+        else:
+            raise bad_request("invalid_action", "action must be enable, disable or revoke")
+        return {"ok": True, "adapter": adapter}
+
+    @app.post("/api/v1/suite/adapters/probe")
+    async def suite_adapter_probe(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        adapter_id = str(body.get("adapter_id") or "")
+        if adapter_id:
+            return {"ok": True, "probed": [gw.suite_adapters.probe(adapter_id)]}
+        probed = []
+        for row in gw.suite_adapters.rows():
+            if row["status"] == "enabled" and gw.suite_adapters.probe_due(row["adapter_id"]):
+                probed.append(gw.suite_adapters.probe(row["adapter_id"]))
+        return {"ok": True, "probed": probed}
+
+    # ── signed service credentials (S8) ─────────────────────────────────────
+
+    @app.post("/api/v1/suite/credentials")
+    async def suite_credential_issue(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_credentials.issue(body)}
+
+    @app.post("/api/v1/suite/credentials/{credential_id}/revoke")
+    async def suite_credential_revoke(credential_id: str,
+                                      request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "credential": gw.suite_credentials.revoke(credential_id)}
+
+    @app.post("/api/v1/suite/credentials/verify")
+    async def suite_credential_verify(request: Request) -> Dict[str, Any]:
+        """Signature, window, audience, revocation and service state. No auth:
+        possession of a valid credential is the claim, and this proves it."""
+        body = await json_body(request)
+        credential = body.get("credential") if isinstance(body.get("credential"), dict) else body
+        expected = str(body.get("audience") or "") if credential is not body else ""
+        return gw.suite_credentials.verify(credential, audience=expected or None)
+
+    @app.get("/api/v1/suite/credentials/public-key")
+    async def suite_credential_public_key() -> Dict[str, Any]:
+        return {"ok": True, "schema": "popopx.service.credential.v1",
+                "public_key": gw.suite_credentials.public_key}
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -6360,6 +6986,16 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("GET", "/api/v1/directory/stores"),
         ("GET", "/api/v1/directory/stores/{store_id}"),
         ("POST", "/api/v1/directory/stores"),
+        # Service Suite 2.0 public doors: marketplace reads and
+        # signature-authenticated wires. All writes stay behind the admin token.
+        ("GET", "/api/v1/suite/identity/services/{service_id}"),
+        ("GET", "/api/v1/suite/directory"),
+        ("GET", "/api/v1/suite/plans"),
+        ("POST", "/api/v1/suite/subscriptions"),
+        ("POST", "/api/v1/suite/webhooks/payment"),
+        ("POST", "/api/v1/suite/entitlements/verify"),
+        ("POST", "/api/v1/suite/credentials/verify"),
+        ("GET", "/api/v1/suite/credentials/public-key"),
     }
 )
 
@@ -9151,6 +9787,14 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "commerce.giftcards",
     "commerce.directory",
     "commerce.mcp",
+    "suite.identity",
+    "suite.registry",
+    "suite.subscriptions",
+    "suite.entitlements",
+    "suite.metering",
+    "suite.channel",
+    "suite.adapters",
+    "suite.credentials",
 )
 
 

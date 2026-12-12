@@ -40,7 +40,8 @@ popopx-service-suite/
 ├── .env.example             全部配置项与注释；复制为 .env
 ├── official_tools/
 │   ├── gen_voucher.py       POPX-CP 算力码离线铸造与校验
-│   └── swift_crypto_oracle.swift  用 CryptoKit 对照 iOS 端字节（见下）
+│   ├── swift_crypto_oracle.swift  用 CryptoKit 对照 iOS 端字节（见下）
+│   └── suite_channel_oracle.swift 用 CryptoKit 对照 Service Suite 通道分层派生（见下）
 └── gateway/
     ├── Dockerfile
     ├── requirements.txt     fastapi / uvicorn / pydantic / cryptography / httpx / qrcode / websockets
@@ -48,6 +49,7 @@ popopx-service-suite/
     ├── presets/             官方预设包：utility_service / official_channel / booking_concierge（python -m presets）
     ├── marketplace/         开放服务目录：manifest / store / metering（popopx.service.manifest.v1）
     ├── connectors/          商业连接器：payment_adapter / commerce_adapter / docs_adapter
+    ├── suite/               Service Suite 2.0：身份、注册表、订阅、权益、计量、通道、适配器与签名凭证
     ├── tests/               pytest：self_test 适配器 + 生命周期/算力/预设/目录/预约/支付/电商/文档/PAP 单元测试
     └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
@@ -65,8 +67,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3832`）。这种机器能做的是跑 53 组自检里的 50 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3669 条 / 50 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3889`）。这种机器能做的是跑 61 组自检里的 58 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **3988 条 / 58 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -858,7 +860,7 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
 
 ## 接口一览
 
-231 条路由。本文件声明的 161 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+299 条路由。本文件声明的 229 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -882,9 +884,15 @@ root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名�
 端点、联邦目录三条，以及 Phase 2.5 的七条：时段余量、礼品卡领取/查询、改期、买家取消、
 礼品卡支付与通知），管理二十二条（资料、商品 ×5、排期 ×2、订单 ×4 加事件/支付/履约/
 退款/取消、地址揭示、核销签到、礼品卡列表、支付配置 ×2、汇总），以及六条
-`/api/v1/ledger/*`。公开路由共 29 条：两条目录
+`/api/v1/ledger/*`。Service Suite 2.0 批次再加六十八条：身份（服务/客户端/会话/密钥与
+运营者入口）、服务包注册表（提交、审核、发布、暂停、弃用、退役、健康、回滚）与公开目录、
+套餐与公开订阅加支付 webhook、权益（签发、验签、委托、消费、吊销）、计量价格/用量/预留、
+结算与对账、通道开启/轮换/吊销/关闭，以及适配器监管与签名服务凭证。公开路由共 37 条：
+两条目录
 `GET`，二十条店铺/联邦入口（匿名 pairwise 交易、一次性交付、厂商 HMAC 与自签名清单），
 本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
+Service Suite 的 8 个公开门（三个市场读：身份卡、目录、套餐；公开订阅；支付 webhook；
+以及签名校验的权益验签、凭证验签与凭证公钥），
 其余五条是页面、健康检查、设备签名与工作流令牌入口。
 
 鉴权只有一条规则：`/api/v1/*` 要管理凭据，也收 `?token=`；缺失或不对一律
@@ -896,7 +904,7 @@ root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名�
 三种凭据都接受 `x-admin-token`、`X-Popopx-Admin-Token`、`Authorization: Bearer` 与 `?token=`
 这四种写法（`admin_auth.presented_credential`，`gateway/app/admin_auth.py:205`）。核心
 `admin_required` 与插件中间件 `admin_gate` 都走同一个解析器
-（`gateway/app/main.py:3942`、`:4141`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
+（`gateway/app/main.py:3999`、`:4205`），不再各自拼一套头名判断；`privacy_sso` 的设备侧
 路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
 控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
 一起发（`gateway/app/static/index.html:18618`–`:18620`），一个令牌不用按路由切换。六类例外：
@@ -926,7 +934,7 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（77 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（82 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
@@ -936,17 +944,22 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 `POPOPX_COMMERCIAL_BILLING`（默认 `0`，即激活码兼容模式）、`POPOPX_STORE_QUOTE_TTL_SECONDS`、
 `POPOPX_STORE_APPROVAL_KEY`（留空从管理令牌派生），以及 Phase 2.5 的
 `POPOPX_STORE_BOOKING_HOLD_SECONDS`（默认 600，范围 30–86400）与
-`POPOPX_STORE_GIFT_CARD_TTL_DAYS`（默认 365，范围 1–3650）。
+`POPOPX_STORE_GIFT_CARD_TTL_DAYS`（默认 365，范围 1–3650）。Service Suite 2.0 批次再加五个：
+`POPOPX_SUITE_CHANNEL_SECRET` 与 `POPOPX_SUITE_CREDENTIAL_SECRET`（都可留空——空则从管理
+令牌派生通道主钥/签名种子，重启后密钥与签名依旧稳定；要解耦才显式设置）、
+`POPOPX_SUITE_PAYMENT_WEBHOOK_SECRET`（留空则支付 webhook 以 503 `webhook_unconfigured`
+拒绝，这是安全默认）、`POPOPX_SUITE_PLATFORM_FEE_BPS`（默认 500，即 5%）与
+`POPOPX_SUITE_SUBSCRIPTION_GRACE_HOURS`（默认 72，范围 1–720）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
 `/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
 macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `EnvironmentFile=` 这个键，
-所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:702` 认它），
-端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:719-724`），进了就是第二份会悄悄赢的真相源。
+所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:734` 认它），
+端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:751-756`），进了就是第二份会悄悄赢的真相源。
 两边都是 0600、属主为服务账号，这不是文档口径而是代码里的判定：`_warn_if_world_readable()`
-（`gateway/app/config.py:127-144`）把 owner 之外**任何**一位都算一件事，`0640` 组可读和 `0644`
+（`gateway/app/config.py:127-148`）把 owner 之外**任何**一位都算一件事，`0640` 组可读和 `0644`
 世界可读收到同一句警告，因为能读这个文件的组就能读里面的 bearer token——`config.py:1378` 的
-`a_group_readable_env_file_warns_too` 就是钉住这一条的断言。
+`a_group_readable_env_file_warns_too`（`config.py:1447`）就是钉住这一条的断言。
 
 `load_config()` 拒绝启动的条件都会打成一句人话而不是 traceback：`POPOPX_ADMIN_TOKEN` 缺失、
 短于 24 字符或还是示例值（`openssl rand -hex 32`）；`POPOPX_PUBLIC_BASE_URL` 缺失——客户端
@@ -956,7 +969,7 @@ macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `Environ
 
 ## 自检
 
-每个模块都自带 `self_test()`，共 53 组，用下面这条命令一次性跑完：
+每个模块都自带 `self_test()`，共 61 组，用下面这条命令一次性跑完：
 
 ```bash
 # 两个代码块都从仓库根目录起跑
@@ -968,11 +981,11 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-12-12 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **3669 条 / 50 组**：
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **3988 条 / 58 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **3951 条 / 53 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4270 条 / 61 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -985,14 +998,17 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 （公布向量、验签/篡改/异钥与 e2e 派发/回调/重放检查在无 wheel 时折成一条具名的
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
-所以 3669 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 3951。Phase 2.5 批次给两档
+所以 3988 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4270。Phase 2.5 批次给两档
 再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
 签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
+Service Suite 2.0 批次给两档加同样的 319 条：八个 `suite.*` 组——identity 40、registry 55、
+subscriptions 34、entitlements 41、metering 55、channel 32、adapters 32、credentials 28
+（317 条）——再加 2 条配置检查；都不需要 wheel。
 协议层在两种解释器下
 都是同样的 317 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-12 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **3951 条 / 53 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **3669 条 / 50 组**。CI 每次推送都会
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4270 条 / 61 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **3988 条 / 58 组**。CI 每次推送都会
 同时重测 3.9 与 3.11。自托管店铺那七组是 `commerce.ed25519`（15/12）、`commerce.storefront`
 （24）、`commerce.trading`（35）、`commerce.booking`（27）、`commerce.giftcards`（18）、
 `commerce.directory`（6）与 `commerce.mcp`（12）；清单签名与
@@ -1106,8 +1122,8 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 53 组全绿、无 SKIPPED（本机实测 3951 条）
-../.venv/bin/python -m pytest                                # 293 passed，分布在 22 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 53、联邦店铺 E2E 13、预约+礼品卡 7
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 61 组全绿、无 SKIPPED（本机实测 4270 条）
+../.venv/bin/python -m pytest                                # 310 passed，分布在 23 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 61、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1116,9 +1132,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 53 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `3951 checks passed across 53 groups` 且没有任何 `group(s) skipped`，pytest 要求 `293 passed`。
+  `4270 checks passed across 61 groups` 且没有任何 `group(s) skipped`，pytest 要求 `310 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `3669 checks passed across 50 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `3988 checks passed across 58 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

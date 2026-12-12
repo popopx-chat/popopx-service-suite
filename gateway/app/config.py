@@ -673,6 +673,23 @@ class Config:
     store_booking_hold_seconds: int
     #: Default lifetime of an issued gift card, in days.
     store_gift_card_ttl_days: int
+    #: Service Suite 2.0 channel master secret. Identity, session and epoch
+    #: keys are HKDF-derived from it; empty derives it from the admin token so
+    #: channels survive a restart without a new env key being minted.
+    suite_channel_secret: str
+    #: Seed material for the ``popopx.service.credential.v1`` signer. The
+    #: Ed25519 seed is sha256 of this value; empty derives it from the admin
+    #: token, so issued credentials stay verifiable across restarts.
+    suite_credential_secret: str
+    #: Platform fee withheld from metered settlement, in basis points.
+    suite_platform_fee_bps: int
+    #: How long a failed payment keeps a subscription recoverable before it is
+    #: suspended: past_due -> grace_period -> suspended each wait this long.
+    suite_subscription_grace_hours: int
+    #: HMAC-SHA256 key for ``POST /api/v1/suite/webhooks/payment``. Empty means
+    #: the webhook refuses with 503 ``webhook_unconfigured`` — a payment door
+    #: with no key cannot tell a merchant callback from a forgery.
+    suite_payment_webhook_secret: str
     log_level: str
     #: Every key present in the merged env source (file plus process). The
     #: runtime-config layer needs presence separately from value: an explicitly
@@ -932,6 +949,17 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         store_gift_card_ttl_days=_as_int(
             source, _ENV_PREFIX + "STORE_GIFT_CARD_TTL_DAYS", 365, minimum=1, maximum=3650
         ),
+        suite_channel_secret=_as_str(source, _ENV_PREFIX + "SUITE_CHANNEL_SECRET"),
+        suite_credential_secret=_as_str(source, _ENV_PREFIX + "SUITE_CREDENTIAL_SECRET"),
+        suite_platform_fee_bps=_as_int(
+            source, _ENV_PREFIX + "SUITE_PLATFORM_FEE_BPS", 500, minimum=0, maximum=10000
+        ),
+        suite_subscription_grace_hours=_as_int(
+            source, _ENV_PREFIX + "SUITE_SUBSCRIPTION_GRACE_HOURS", 72, minimum=1, maximum=720
+        ),
+        suite_payment_webhook_secret=_as_str(
+            source, _ENV_PREFIX + "SUITE_PAYMENT_WEBHOOK_SECRET"
+        ),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,
@@ -989,6 +1017,9 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     for label, secret in (
         ("POPOPX_PAYMENT_WEBHOOK_SECRET", config.payment_webhook_secret),
         ("POPOPX_COMMERCE_WEBHOOK_SECRET", config.commerce_webhook_secret),
+        ("POPOPX_SUITE_CHANNEL_SECRET", config.suite_channel_secret),
+        ("POPOPX_SUITE_CREDENTIAL_SECRET", config.suite_credential_secret),
+        ("POPOPX_SUITE_PAYMENT_WEBHOOK_SECRET", config.suite_payment_webhook_secret),
     ):
         if secret and len(secret.encode("utf-8")) < 16:
             raise ConfigError(

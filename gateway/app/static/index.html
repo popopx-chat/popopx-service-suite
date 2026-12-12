@@ -19046,6 +19046,10 @@ var NAV = [
 				n: "线上店铺与账本"
 			},
 			{
+				k: "suite",
+				n: "服务套件操作中心"
+			},
+			{
 				k: "connectors",
 				n: "商业连接器"
 			},
@@ -21462,7 +21466,7 @@ function MenuEditor({ item, isTop, path, onPatch, onKind, onMove, onRemove, onAd
 	});
 }
 // src/panels/cards.tsx
-function parseJson$1(v, fallback) {
+function parseJson$2(v, fallback) {
 	if (v === null || v === void 0) return fallback;
 	if (typeof v !== "string") return v;
 	try {
@@ -21575,12 +21579,12 @@ function CardsPanel() {
 	async function loadCard(cardId) {
 		try {
 			const row = (await call("cardGet", { params: { card_id: cardId } })).card || {};
-			const pr = parseJson$1(row.progress_json, null);
+			const pr = parseJson$2(row.progress_json, null);
 			const next = {
 				title: row.title || "",
 				style: row.style || "standard",
 				body: row.body || "",
-				fields: parseJson$1(row.fields_json, []) || [],
+				fields: parseJson$2(row.fields_json, []) || [],
 				progress: pr ? {
 					on: true,
 					l: pr.l || "",
@@ -21592,7 +21596,7 @@ function CardsPanel() {
 					p: 0,
 					d: ""
 				},
-				actions: (parseJson$1(row.actions_json, []) || []).map((a) => ({
+				actions: (parseJson$2(row.actions_json, []) || []).map((a) => ({
 					id: a.id || "",
 					title: a.title || "",
 					action: a.action || "callback",
@@ -32795,7 +32799,7 @@ var PROVIDERS = [
 	["btcpay", "btcpay（HMAC 回调）"],
 	["webhook", "webhook（HMAC 回调）"]
 ];
-function parseJson(text, fallback = {}) {
+function parseJson$1(text, fallback = {}) {
 	const body = text.trim();
 	if (!body) return fallback;
 	return JSON.parse(body);
@@ -33048,7 +33052,7 @@ function StorePanel() {
 	async function saveSchedule() {
 		if (await act("保存排期", () => call("storeScheduleSet", {
 			params: { product_id: bkProduct.trim() },
-			body: parseJson(scheduleJson)
+			body: parseJson$1(scheduleJson)
 		}))) toast("排期已保存", "good");
 	}
 	async function readSlots() {
@@ -34271,6 +34275,1516 @@ function StorePanel() {
 		})
 	] });
 }
+// src/panels/suite.tsx
+var TABS = [
+	{
+		k: "identity",
+		n: "服务身份"
+	},
+	{
+		k: "market",
+		n: "服务市场"
+	},
+	{
+		k: "subs",
+		n: "订阅"
+	},
+	{
+		k: "ent",
+		n: "权益"
+	},
+	{
+		k: "meter",
+		n: "计量结算"
+	},
+	{
+		k: "channel",
+		n: "安全通道"
+	},
+	{
+		k: "integrate",
+		n: "集成适配"
+	},
+	{
+		k: "privacy",
+		n: "隐私与审计"
+	}
+];
+function parseJson(text, fallback = {}) {
+	const body = text.trim();
+	if (!body) return fallback;
+	return JSON.parse(body);
+}
+function ActionBlock({ title, hint, body, bodyLabel = "请求体（JSON）", onRun }) {
+	const [text, setText] = (0, import_react.useState)(body);
+	const [busy, setBusy] = (0, import_react.useState)(false);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "item",
+		style: {
+			display: "grid",
+			gap: 8
+		},
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+				style: { fontSize: 13 },
+				children: title
+			}),
+			hint ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				className: "field-hint",
+				children: hint
+			}) : null,
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+				rows: body.split("\n").length + 1,
+				className: "mono",
+				value: text,
+				onChange: (e) => setText(e.target.value),
+				"aria-label": bodyLabel
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: async () => {
+					setBusy(true);
+					try {
+						await onRun(text);
+					} finally {
+						setBusy(false);
+					}
+				},
+				disabled: busy,
+				children: busy ? "执行中…" : "执行"
+			}) })
+		]
+	});
+}
+function SuitePanel() {
+	const [tab, setTab] = (0, import_react.useState)("identity");
+	const [error, setError] = (0, import_react.useState)(null);
+	const [out, setOut] = (0, import_react.useState)([]);
+	async function act(name, fn) {
+		setError(null);
+		try {
+			const payload = await fn();
+			setOut((prev) => [{
+				title: name,
+				payload
+			}, ...prev].slice(0, 12));
+			return payload;
+		} catch (e) {
+			setError(e);
+			return null;
+		}
+	}
+	const [overview, setOverview] = (0, import_react.useState)(null);
+	async function loadOverview() {
+		const r = await act("套件总览", () => call("suiteOverview"));
+		if (r) setOverview(r);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		loadOverview();
+	}, []);
+	const [services, setServices] = (0, import_react.useState)([]);
+	const [identityEvents, setIdentityEvents] = (0, import_react.useState)([]);
+	const [serviceId, setServiceId] = (0, import_react.useState)("chat.popopx");
+	const [keys, setKeys] = (0, import_react.useState)([]);
+	const [serviceCard, setServiceCard] = (0, import_react.useState)(null);
+	async function loadIdentity() {
+		const r = await act("服务身份列表", () => call("suiteServices", { query: { limit: 100 } }));
+		if (r) setServices(r.services || []);
+		const ev = await act("身份审计事件", () => call("suiteIdentityEvents", { query: { limit: 15 } }));
+		if (ev) setIdentityEvents(ev.events || []);
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "identity" && !services.length) loadIdentity();
+	}, [tab]);
+	async function loadKeys() {
+		const r = await act("服务密钥", () => call("suiteServiceKeys", { params: { service_id: serviceId } }));
+		if (r) setKeys(r.keys || []);
+	}
+	async function loadCard() {
+		const r = await act("公开身份卡", () => call("suiteServiceCard", { params: { service_id: serviceId } }));
+		if (r) setServiceCard(r.service);
+	}
+	const [packages, setPackages] = (0, import_react.useState)([]);
+	const [directory, setDirectory] = (0, import_react.useState)([]);
+	const [packageId, setPackageId] = (0, import_react.useState)("");
+	const [packageEvents, setPackageEvents] = (0, import_react.useState)([]);
+	async function loadMarket() {
+		const r = await act("包列表", () => call("suitePackages", { query: { limit: 100 } }));
+		if (r) setPackages(r.packages || []);
+		const d = await act("公开市场目录", () => call("suiteDirectory"));
+		if (d) setDirectory(d.directory || []);
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "market" && !packages.length) loadMarket();
+	}, [tab]);
+	const [plans, setPlans] = (0, import_react.useState)([]);
+	const [subs, setSubs] = (0, import_react.useState)([]);
+	const [subscriptionId, setSubscriptionId] = (0, import_react.useState)("");
+	const [subEvents, setSubEvents] = (0, import_react.useState)([]);
+	async function loadSubs() {
+		const r = await act("套餐", () => call("suitePlans"));
+		if (r) setPlans(r.plans || []);
+		const s = await act("订阅列表", () => call("suiteSubscriptions", { query: { limit: 100 } }));
+		if (s) setSubs(s.subscriptions || []);
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "subs" && !plans.length) loadSubs();
+	}, [tab]);
+	async function loadSubEvents() {
+		const r = await act("订阅事件", () => call("suiteSubscriptionEvents", {
+			params: { subscription_id: subscriptionId },
+			query: { limit: 50 }
+		}));
+		if (r) setSubEvents(r.events || []);
+	}
+	const [entitlements, setEntitlements] = (0, import_react.useState)([]);
+	const [entitlementId, setEntitlementId] = (0, import_react.useState)("");
+	async function loadEntitlements() {
+		const r = await act("权益列表", () => call("suiteEntitlements", { query: { limit: 100 } }));
+		if (r) setEntitlements(r.entitlements || []);
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "ent" && !entitlements.length) loadEntitlements();
+	}, [tab]);
+	const [prices, setPrices] = (0, import_react.useState)([]);
+	const [summary, setSummary] = (0, import_react.useState)(null);
+	const [reservationId, setReservationId] = (0, import_react.useState)("");
+	async function loadMetering() {
+		const p = await act("价目", () => call("suitePrices"));
+		if (p) setPrices(p.prices || []);
+		const s = await act("计量摘要", () => call("suiteSummary"));
+		if (s) setSummary(s.summary);
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "meter" && !prices.length) loadMetering();
+	}, [tab]);
+	const [sessions, setSessions] = (0, import_react.useState)([]);
+	const [channelSessionId, setChannelSessionId] = (0, import_react.useState)("");
+	const [channelDetail, setChannelDetail] = (0, import_react.useState)(null);
+	async function loadChannels() {
+		const r = await act("通道会话", () => call("suiteChannels", { query: { limit: 100 } }));
+		if (r) setSessions(r.sessions || []);
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "channel" && !sessions.length) loadChannels();
+	}, [tab]);
+	async function loadChannel() {
+		const r = await act("通道详情", () => call("suiteChannelGet", { params: { channel_session_id: channelSessionId } }));
+		if (r) setChannelDetail(r.session);
+	}
+	const [adapters, setAdapters] = (0, import_react.useState)([]);
+	const [adapterHealth, setAdapterHealth] = (0, import_react.useState)(null);
+	const [issuerKey, setIssuerKey] = (0, import_react.useState)("");
+	const [adapterId, setAdapterId] = (0, import_react.useState)("chat");
+	async function loadAdapters() {
+		const r = await act("适配器", () => call("suiteAdapters"));
+		if (r) {
+			setAdapters(r.adapters || []);
+			setAdapterHealth(r.health || null);
+		}
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "integrate" && !adapters.length) loadAdapters();
+	}, [tab]);
+	async function loadIssuerKey() {
+		const r = await act("凭证签发公钥", () => call("suiteCredentialKey"));
+		if (r) setIssuerKey(r.public_key || "");
+	}
+	const tabChips = TABS.map((t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+		className: "tab" + (tab === t.k ? " on" : ""),
+		onClick: () => setTab(t.k),
+		children: t.n
+	}, t.k));
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelHead, {
+			title: "服务套件操作中心 2.0",
+			note: "独立服务身份 · 市场注册表 · 订阅状态机 · 权益引擎 · 计量结算 · 分层通道密钥 · 集成适配 · 隐私审计（离线可用的本机控制面）"
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "row",
+			style: {
+				flexWrap: "wrap",
+				gap: 6,
+				marginBottom: 14
+			},
+			children: tabChips
+		}),
+		error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorNote, { error }) : null,
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "套件总览",
+			note: "一次汇总八条数据流；核心网关始终 healthy，外部模块单独计健康",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "row",
+				style: { marginBottom: 8 },
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					size: "sm",
+					onClick: () => loadOverview(),
+					children: "刷新总览"
+				})
+			}), overview ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "stat-grid",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+						label: "服务身份",
+						value: fmtInt(overview.identity?.services),
+						sub: "active " + fmtInt(overview.identity?.active)
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+						label: "市场包",
+						value: fmtInt(overview.marketplace?.packages),
+						sub: "published " + fmtInt(overview.marketplace?.published)
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+						label: "订阅",
+						value: fmtInt(overview.subscriptions?.count),
+						sub: JSON.stringify(overview.subscriptions?.by_state || {})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+						label: "权益",
+						value: fmtInt(overview.entitlements?.count),
+						sub: JSON.stringify(overview.entitlements?.by_status || {})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+						label: "适配器",
+						value: String(overview.adapters?.core || "—"),
+						sub: "core（网关自身）"
+					})
+				]
+			}) }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: "加载中…"
+			})]
+		}),
+		tab === "identity" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "服务身份",
+			note: "四档信任（official / self_hosted / community / third_party）；六类主体严格分离",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadIdentity(),
+						children: "刷新列表与审计"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: services,
+					cols: [
+						{
+							label: "service_id",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: s.service_id
+							})
+						},
+						{
+							label: "名称",
+							render: (s) => s.service_name
+						},
+						{
+							label: "信任",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: s.trust_level === "official" ? "g" : "i",
+								children: s.trust_level
+							})
+						},
+						{
+							label: "状态",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: s.lifecycle_state === "active" ? "g" : "w",
+								children: s.lifecycle_state
+							})
+						},
+						{
+							label: "能力",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: (s.capabilities || []).join(", ") || "—"
+							})
+						},
+						{
+							label: "密钥版本",
+							render: (s) => fmtInt(s.key_version)
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "注册新服务",
+							hint: "public_key 为 32 字节 Ed25519 公钥的 base64url；可留空后轮换",
+							body: "{\"service_id\": \"demo.example\", \"service_name\": \"Demo\", \"trust_level\": \"community\",\n \"capabilities\": [\"demo.run\"], \"endpoint\": \"\", \"public_key\": \"\"}",
+							onRun: (t) => act("注册服务", () => call("suiteServiceNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 service_id",
+							hint: "以下操作针对这个服务",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: serviceId,
+								onChange: (e) => setServiceId(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => loadCard(),
+									children: "公开身份卡"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => loadKeys(),
+									children: "密钥列表"
+								}),
+								serviceCard ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+									tone: "i",
+									children: [
+										"v",
+										serviceCard.service_version,
+										" · ",
+										serviceCard.lifecycle_state
+									]
+								}) : null
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+							rows: keys,
+							cols: [
+								{
+									label: "版本",
+									render: (k) => fmtInt(k.key_version)
+								},
+								{
+									label: "状态",
+									render: (k) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: k.status === "active" ? "g" : k.status === "retiring" ? "w" : "b",
+										children: k.status
+									})
+								},
+								{
+									label: "公钥",
+									render: (k) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "mono",
+										children: short(k.public_key, 18)
+									})
+								},
+								{
+									label: "有效至",
+									render: (k) => k.valid_until_ms ? ago(k.valid_until_ms) : "—"
+								}
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "状态流转",
+							hint: "active ⇄ suspended；active/suspended → revoked → retired",
+							body: "{\"state\": \"active\", \"note\": \"console\"}",
+							onRun: (t) => act("状态流转", () => call("suiteServiceState", {
+								params: { service_id: serviceId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "轮换密钥",
+							hint: "旧钥在 overlap 窗口内仍可验签（默认 1 小时，上限 7 天）",
+							body: "{\"public_key\": \"\", \"overlap_ms\": 3600000, \"note\": \"\"}",
+							onRun: (t) => act("轮换密钥", () => call("suiteKeyRotate", {
+								params: { service_id: serviceId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "吊销密钥",
+							hint: "立即生效；显式 key_version",
+							body: "{\"key_version\": 1, \"reason\": \"rotation\"}",
+							onRun: (t) => act("吊销密钥", () => call("suiteKeyRevoke", {
+								params: { service_id: serviceId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "登记操作者 / 客户端",
+							hint: "Operator 与 Client 是不同主体；客户端默认不持有服务能力",
+							body: "{\"operator_id\": \"operator.demo\", \"display_name\": \"Demo Operator\"}",
+							onRun: (t) => act("登记操作者", () => call("suiteOperatorNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "登记客户端",
+							body: "{\"client_id\": \"client.demo\", \"display_name\": \"Demo Client\"}",
+							onRun: (t) => act("登记客户端", () => call("suiteClientNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "开启会话",
+							hint: "会话携带授予的 scope；过期自动失效",
+							body: "{\"client_id\": \"client.demo\", \"service_id\": \"chat.popopx\", \"scopes\": [\"*\"], \"ttl_ms\": 3600000}",
+							onRun: (t) => act("开启会话", () => call("suiteSessionOpen", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "吊销会话",
+							body: "{\"session_id\": \"ss_…\"}",
+							onRun: async (t) => {
+								const body = parseJson(t);
+								return act("吊销会话", () => call("suiteSessionRevoke", { params: { session_id: body.session_id } }));
+							}
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: identityEvents,
+					cols: [
+						{
+							label: "时间",
+							render: (e) => ago(e.created_at_ms)
+						},
+						{
+							label: "主体",
+							render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "mono",
+								children: [
+									e.subject_kind,
+									":",
+									short(e.subject_id, 22)
+								]
+							})
+						},
+						{
+							label: "动作",
+							render: (e) => e.action
+						}
+					]
+				})
+			]
+		}) }) : null,
+		tab === "market" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "服务市场注册表",
+			note: "生命周期 draft → pending_review → approved → published → suspended/deprecated → retired；健康状态独立记录",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadMarket(),
+						children: "刷新包与目录"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: packages,
+					cols: [
+						{
+							label: "package_id",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(p.package_id, 20)
+							})
+						},
+						{
+							label: "service",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: p.service_id
+							})
+						},
+						{
+							label: "版本",
+							render: (p) => p.version
+						},
+						{
+							label: "状态",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: p.status === "published" ? "g" : "w",
+								children: p.status
+							})
+						},
+						{
+							label: "健康",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: p.health_status === "healthy" ? "g" : p.health_status === "unhealthy" ? "b" : "i",
+								children: p.health_status
+							})
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: directory,
+					cols: [
+						{
+							label: "公开目录",
+							render: (d) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: d.service_id
+							})
+						},
+						{
+							label: "名称",
+							render: (d) => d.service_name || "—"
+						},
+						{
+							label: "版本",
+							render: (d) => d.version
+						},
+						{
+							label: "能力",
+							render: (d) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: (d.capabilities || []).join(", ") || "—"
+							})
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "提交服务包清单",
+							hint: "schema=popopx.service.package.v1；字段集封闭，manifest_hash 由服务端计算",
+							body: "{\"manifest\": {\"schema\": \"popopx.service.package.v1\", \"service_id\": \"chat.popopx\",\n \"name\": \"Chat\", \"version\": \"1.0.0\", \"capabilities\": [\"chat.message\"],\n \"meters\": [\"requests\"], \"endpoint\": \"\", \"description\": \"\"}}",
+							onRun: (t) => act("提交服务包", () => call("suitePackageNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 package_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: packageId,
+								onChange: (e) => setPackageId(e.target.value),
+								placeholder: "spk_…"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("包详情", () => call("suitePackageGet", { params: { package_id: packageId } })),
+									children: "包详情"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("提交审核", () => call("suitePackageSubmit", { params: { package_id: packageId } })),
+									children: "提交审核"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("批准上架", () => call("suitePackageReview", {
+										params: { package_id: packageId },
+										body: {
+											approve: true,
+											note: "console"
+										}
+									})),
+									children: "批准"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("发布", () => call("suitePackagePublish", {
+										params: { package_id: packageId },
+										body: { note: "" }
+									})),
+									children: "发布"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("暂停", () => call("suitePackageSuspend", {
+										params: { package_id: packageId },
+										body: { note: "" }
+									})),
+									children: "暂停"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("弃用", () => call("suitePackageDeprecate", {
+										params: { package_id: packageId },
+										body: { note: "" }
+									})),
+									children: "弃用"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("退役", () => call("suitePackageRetire", {
+										params: { package_id: packageId },
+										body: { note: "" }
+									})),
+									children: "退役"
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "健康上报",
+							hint: "health_status 与生命周期状态分开；不得借健康改状态",
+							body: "{\"health_status\": \"healthy\"}",
+							onRun: (t) => act("健康上报", () => call("suitePackageHealth", {
+								params: { package_id: packageId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "回滚注册表指针",
+							hint: "回滚到已 deprecated 的历史版本；不改变包自身状态",
+							body: "{\"target_package_id\": \"spk_…\"}",
+							onRun: async (t) => {
+								const body = parseJson(t);
+								return act("回滚", () => call("suiteRollback", {
+									params: { service_id: serviceId },
+									body: { target_package_id: body.target_package_id }
+								}));
+							}
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: async () => {
+									const r = await act("包审计事件", () => call("suiteRegistryEvents", { query: { package_id: packageId } }));
+									if (r) setPackageEvents(r.events || []);
+								},
+								children: "包事件"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: () => act("公开目录", () => call("suiteDirectory")),
+								children: "公开目录"
+							})]
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: packageEvents,
+					cols: [
+						{
+							label: "时间",
+							render: (e) => ago(e.created_at_ms)
+						},
+						{
+							label: "从 → 到",
+							render: (e) => e.from_status + " → " + e.to_status
+						},
+						{
+							label: "动作",
+							render: (e) => e.action
+						}
+					]
+				})
+			]
+		}) }) : null,
+		tab === "subs" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "订阅",
+			note: "pending → active → past_due → grace_period → suspended → cancelled/expired；支付回调先验签再流转，回调不直接改权益",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => loadSubs(),
+							children: "刷新套餐与订阅"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("到期扫描", () => call("suiteSweep", { body: {} })),
+							children: "执行到期扫描"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: "field-hint",
+							children: [
+								"支付回调地址：",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									children: apiSpec("suiteWebhook")[1]
+								}),
+								"（HMAC-SHA256，X-Popopx-Signature）"
+							]
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: plans,
+					cols: [
+						{
+							label: "plan_id",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(p.plan_id, 20)
+							})
+						},
+						{
+							label: "服务",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: p.service_id
+							})
+						},
+						{
+							label: "名称",
+							render: (p) => p.name
+						},
+						{
+							label: "类型",
+							render: (p) => p.kind
+						},
+						{
+							label: "价格(分)",
+							render: (p) => fmtInt(p.price_minor)
+						},
+						{
+							label: "状态",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: p.status === "active" ? "g" : "b",
+								children: p.status
+							})
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: subs,
+					cols: [
+						{
+							label: "subscription_id",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(s.subscription_id, 20)
+							})
+						},
+						{
+							label: "主体",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: s.subject_id
+							})
+						},
+						{
+							label: "状态",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: s.state === "active" ? "g" : s.state === "suspended" ? "b" : "w",
+								children: s.state
+							})
+						},
+						{
+							label: "本期结束",
+							render: (s) => s.current_period_end_ms ? ago(s.current_period_end_ms) : "—"
+						},
+						{
+							label: "期限",
+							render: (s) => s.state_deadline_ms ? ago(s.state_deadline_ms) : "—"
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "创建套餐",
+							hint: "八种类型；currency 固定 POPX-CP；quota_json.capabilities 决定激活时签发哪些权益",
+							body: "{\"service_id\": \"chat.popopx\", \"name\": \"月度专业版\", \"kind\": \"monthly\",\n \"price_minor\": 990, \"period_days\": 30,\n \"quota_json\": {\"capabilities\": [{\"capability_id\": \"chat.message\", \"quota\": 1000}]}}",
+							onRun: (t) => act("创建套餐", () => call("suitePlanNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "下架套餐",
+							body: "{\"plan_id\": \"pln_…\"}",
+							onRun: async (t) => {
+								const body = parseJson(t);
+								return act("下架套餐", () => call("suitePlanRetire", { params: { plan_id: body.plan_id } }));
+							}
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "订阅（公开入口，幂等）",
+							hint: "free/trial 立即生效并同步权益；付费套餐进入 pending 等回调",
+							body: "{\"plan_id\": \"pln_…\", \"subject_id\": \"pw_subject_01\", \"idempotency_key\": \"idem-0001\"}",
+							onRun: (t) => act("订阅", () => call("suiteSubscribe", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 subscription_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: subscriptionId,
+								onChange: (e) => setSubscriptionId(e.target.value),
+								placeholder: "sub_…"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("订阅详情", () => call("suiteSubscriptionGet", { params: { subscription_id: subscriptionId } })),
+									children: "详情"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => loadSubEvents(),
+									children: "事件"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("取消订阅", () => call("suiteSubscriptionCancel", {
+										params: { subscription_id: subscriptionId },
+										body: { reason: "console" }
+									})),
+									children: "取消"
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "变更套餐",
+							hint: "仅 active 状态；同服务内升降级并重签权益",
+							body: "{\"plan_id\": \"pln_…\"}",
+							onRun: async (t) => {
+								const body = parseJson(t);
+								return act("变更套餐", () => call("suiteSubscriptionChangePlan", {
+									params: { subscription_id: subscriptionId },
+									body: { plan_id: body.plan_id }
+								}));
+							}
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: subEvents,
+					cols: [
+						{
+							label: "时间",
+							render: (e) => ago(e.created_at_ms)
+						},
+						{
+							label: "类型",
+							render: (e) => e.kind
+						},
+						{
+							label: "从 → 到",
+							render: (e) => e.from_state + " → " + e.to_state
+						}
+					]
+				})
+			]
+		}) }) : null,
+		tab === "ent" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "权益",
+			note: "订阅 ≠ 权益 ≠ 余额 ≠ 本机执行授权：权益由订阅/运营授予/离线签名凭证/委托四源之一签发，签名可离线验证",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadEntitlements(),
+						children: "刷新权益"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: entitlements,
+					cols: [
+						{
+							label: "entitlement_id",
+							render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(e.entitlement_id, 20)
+							})
+						},
+						{
+							label: "主体",
+							render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: e.subject_id
+							})
+						},
+						{
+							label: "服务/能力",
+							render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "mono",
+								children: [
+									e.service_id,
+									" / ",
+									e.capability_id
+								]
+							})
+						},
+						{
+							label: "配额",
+							render: (e) => fmtInt(e.quota_used) + " / " + (e.quota_total ? fmtInt(e.quota_total) : "∞")
+						},
+						{
+							label: "来源",
+							render: (e) => e.source
+						},
+						{
+							label: "状态",
+							render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: e.status === "active" ? "g" : "b",
+								children: e.status
+							})
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "签发权益（运营授予）",
+							hint: "订阅/委托类权益由引擎签发，这里只接受 operator_grant / offline_credential",
+							body: "{\"subject_id\": \"pw_subject_01\", \"service_id\": \"chat.popopx\", \"capability_id\": \"chat.message\",\n \"quota_total\": 100, \"source\": \"operator_grant\", \"scope\": \"*\"}",
+							onRun: (t) => act("签发权益", () => call("suiteEntitlementNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 entitlement_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: entitlementId,
+								onChange: (e) => setEntitlementId(e.target.value),
+								placeholder: "ent_…"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("权益详情", () => call("suiteEntitlementGet", { params: { entitlement_id: entitlementId } })),
+									children: "详情"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("吊销权益", () => call("suiteEntitlementRevoke", {
+										params: { entitlement_id: entitlementId },
+										body: { reason: "console" }
+									})),
+									children: "吊销"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("暂停权益", () => call("suiteEntitlementSuspend", {
+										params: { entitlement_id: entitlementId },
+										body: { reason: "console" }
+									})),
+									children: "暂停"
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "委托能力",
+							hint: "链深度 ≤ 3；子配额不超过父剩余；吊销父级级联子级",
+							body: "{\"to_service_id\": \"botstudio.popopx\", \"quota_total\": 50}",
+							onRun: (t) => act("委托", () => call("suiteEntitlementDelegate", {
+								params: { entitlement_id: entitlementId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "消耗配额",
+							body: "{\"quantity\": 1}",
+							onRun: (t) => act("消耗", () => call("suiteEntitlementConsume", {
+								params: { entitlement_id: entitlementId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "离线验签（公开入口）",
+							hint: "把导出的 wire（含 signature）贴进来；无需数据库即可验证签名与时效",
+							body: "{\"wire\": {\"schema\": \"popopx.suite.entitlement.v1\"}}",
+							onRun: (t) => act("离线验签", () => call("suiteEntitlementVerify", { body: parseJson(t) }))
+						})
+					]
+				})
+			]
+		}) }) : null,
+		tab === "meter" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "计量与结算",
+			note: "金额由服务端定价（不信任调用方上报）；幂等键去重；预留/释放/捕获/退款；结算平台费 bps 整数运算",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadMetering(),
+						children: "刷新价目与摘要"
+					})
+				}),
+				summary ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "stat-grid",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "事件",
+							value: fmtInt(summary.events?.count),
+							sub: "数量 " + fmtInt(summary.events?.quantity)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "金额(分)",
+							value: fmtInt(summary.events?.amount_minor),
+							sub: "POPX-CP"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "预留",
+							value: fmtInt(summary.reservations_total),
+							sub: JSON.stringify(summary.reservations || {})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "账本链",
+							value: summary.ledger?.chain_valid ? "有效" : "—",
+							sub: "verify_chain"
+						})
+					]
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: prices,
+					cols: [
+						{
+							label: "服务",
+							render: (p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: p.service_id
+							})
+						},
+						{
+							label: "计量器",
+							render: (p) => p.meter
+						},
+						{
+							label: "单价(分)",
+							render: (p) => fmtInt(p.unit_price_minor)
+						},
+						{
+							label: "币种",
+							render: (p) => p.currency
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "设置单价",
+							hint: "计量器：requests / tokens / compute_ms / storage_mb / media",
+							body: "{\"service_id\": \"chat.popopx\", \"meter\": \"requests\", \"unit_price_minor\": 3}",
+							onRun: (t) => act("设置单价", () => call("suitePriceSet", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "记录用量（幂等）",
+							hint: "amount 由单价×数量服务端计算；重复 key 返回原事件不再计费",
+							body: "{\"service_id\": \"chat.popopx\", \"subject_id\": \"pw_subject_01\", \"meter\": \"requests\",\n \"quantity\": 5, \"idempotency_key\": \"usage-0001\", \"entitlement_id\": \"\"}",
+							onRun: (t) => act("记录用量", () => call("suiteUsage", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "预留额度",
+							hint: "带 wallet_id 时先记账本 reservations；随后捕获/释放/退款",
+							body: "{\"service_id\": \"chat.popopx\", \"subject_id\": \"pw_subject_01\", \"meter\": \"requests\",\n \"quantity\": 10, \"idempotency_key\": \"resv-0001\", \"wallet_id\": \"\"}",
+							onRun: (t) => act("预留", () => call("suiteReserve", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 reservation_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: reservationId,
+								onChange: (e) => setReservationId(e.target.value),
+								placeholder: "rsv_…"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("捕获", () => call("suiteCapture", { params: { reservation_id: reservationId } })),
+									children: "捕获"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("释放", () => call("suiteRelease", { params: { reservation_id: reservationId } })),
+									children: "释放"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("退款", () => call("suiteRefund", {
+										params: { reservation_id: reservationId },
+										body: { reason: "console" }
+									})),
+									children: "退款"
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "周期结算",
+							hint: "平台费 = 总额 × bps ÷ 10000（整数）；写结算运行与账本",
+							body: "{\"period_start_ms\": 0, \"period_end_ms\": 0}",
+							onRun: (t) => act("结算", () => call("suiteSettle", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "对账",
+							hint: "比对事件总额与账本流水；差异逐条列出",
+							body: "{\"service_id\": \"chat.popopx\"}",
+							onRun: (t) => act("对账", () => call("suiteReconcile", { body: parseJson(t) }))
+						})
+					]
+				})
+			]
+		}) }) : null,
+		tab === "channel" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "安全通道",
+			note: "Identity → Session → Epoch 三层 HKDF 派生；库中只存 SHA-256 指纹；轮换后旧纪元仍可解密，吊销即拒绝",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadChannels(),
+						children: "刷新会话"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: sessions,
+					cols: [
+						{
+							label: "channel_session_id",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(s.channel_session_id, 22)
+							})
+						},
+						{
+							label: "类型",
+							render: (s) => s.channel_kind
+						},
+						{
+							label: "发起/响应",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "mono",
+								children: [
+									s.initiator_id,
+									" → ",
+									s.responder_id
+								]
+							})
+						},
+						{
+							label: "纪元",
+							render: (s) => fmtInt(s.epoch)
+						},
+						{
+							label: "状态",
+							render: (s) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: s.state === "active" ? "g" : "b",
+								children: s.state
+							})
+						},
+						{
+							label: "到期",
+							render: (s) => ago(s.expires_at_ms)
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "开启通道",
+							hint: "三种通道：user_service / service_service / private；TTL 60s–30d",
+							body: "{\"channel_kind\": \"user_service\", \"initiator_id\": \"pw_subject_01\",\n \"responder_id\": \"chat.popopx\", \"ttl_ms\": 3600000}",
+							onRun: (t) => act("开启通道", () => call("suiteChannelOpen", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 channel_session_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: channelSessionId,
+								onChange: (e) => setChannelSessionId(e.target.value),
+								placeholder: "scs_…"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => loadChannel(),
+									children: "详情"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("轮换纪元", () => call("suiteChannelRotate", { params: { channel_session_id: channelSessionId } })),
+									children: "轮换纪元"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("关闭通道", () => call("suiteChannelClose", {
+										params: { channel_session_id: channelSessionId },
+										body: { revoke: false }
+									})),
+									children: "关闭"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => act("吊销通道", () => call("suiteChannelClose", {
+										params: { channel_session_id: channelSessionId },
+										body: { revoke: true }
+									})),
+									children: "吊销"
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "吊销单纪元",
+							body: "{\"epoch\": 1}",
+							onRun: async (t) => {
+								const body = parseJson(t);
+								return act("吊销纪元", () => call("suiteChannelEpochRevoke", { params: {
+									channel_session_id: channelSessionId,
+									epoch: body.epoch
+								} }));
+							}
+						}),
+						channelDetail ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "hint",
+							children: [
+								"当前会话纪元 ",
+								channelDetail.epoch,
+								"，状态 ",
+								channelDetail.state,
+								"； 密钥原文从不出库，派生结果只以指纹承诺。"
+							]
+						}) : null
+					]
+				})
+			]
+		}) }) : null,
+		tab === "integrate" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "集成适配器",
+			note: "Chat / Bot Studio / Mac Node 三个平行模块：独立凭据、独立权限、独立健康；任一离线都不影响网关本体",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadAdapters(),
+						children: "刷新适配器"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "field-hint",
+						children: "core 恒为 healthy；外部模块 degraded < 3 次失败，之后 disconnected，指数退避 3s→60s"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: adapters,
+					cols: [
+						{
+							label: "adapter_id",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: a.adapter_id
+							})
+						},
+						{
+							label: "状态",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: a.status === "enabled" ? "g" : a.status === "revoked" ? "b" : "w",
+								children: a.status
+							})
+						},
+						{
+							label: "健康",
+							render: (a) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: a.health_status === "healthy" ? "g" : a.health_status === "disconnected" ? "b" : "i",
+								children: a.health_status
+							})
+						},
+						{
+							label: "连续失败",
+							render: (a) => fmtInt(a.failure_count)
+						},
+						{
+							label: "下次重试",
+							render: (a) => a.next_retry_ms ? ago(a.next_retry_ms) : "—"
+						}
+					]
+				}),
+				adapterHealth ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+					className: "hint",
+					children: [
+						"core = ",
+						adapterHealth.core,
+						"；外部模块健康来自最后一次探测/心跳，不伪造。"
+					]
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 adapter_id",
+							hint: "chat / bot_studio / mac_node",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: adapterId,
+								onChange: (e) => setAdapterId(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "启用 / 停用 / 吊销适配器",
+							hint: "吊销是终态；停用可再启用",
+							body: "{\"action\": \"enable\"}",
+							onRun: (t) => act("适配器状态", () => call("suiteAdapterState", {
+								params: { adapter_id: adapterId },
+								body: parseJson(t)
+							}))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "主动探测",
+							hint: "留空 adapter_id 时仅探测到期且启用中的适配器；失败计入退避",
+							body: "{\"adapter_id\": \"\"}",
+							onRun: (t) => act("探测", () => call("suiteAdapterProbe", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "签发服务凭证",
+							hint: "popopx.service.credential.v1：绑定 client/service/capability/audience/时效/唯一 id，Ed25519 签名",
+							body: "{\"client_id\": \"client.demo\", \"service_id\": \"chat.popopx\",\n \"capability_id\": \"chat.message\", \"audience\": \"botstudio.popopx\", \"ttl_ms\": 600000, \"quota\": 100}",
+							onRun: (t) => act("签发凭证", () => call("suiteCredentialNew", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "验证凭证（公开入口）",
+							body: "{\"credential\": {}, \"audience\": \"\"}",
+							onRun: (t) => act("验证凭证", () => call("suiteCredentialVerify", { body: parseJson(t) }))
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "吊销凭证",
+							body: "{\"credential_id\": \"pxsc_…\"}",
+							onRun: async (t) => {
+								const body = parseJson(t);
+								return act("吊销凭证", () => call("suiteCredentialRevoke", { params: { credential_id: body.credential_id } }));
+							}
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								flexWrap: "wrap",
+								gap: 6,
+								alignItems: "center"
+							},
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: () => loadIssuerKey(),
+								children: "读取签发公钥"
+							}), issuerKey ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(issuerKey, 26)
+							}) : null]
+						})
+					]
+				})
+			]
+		}) }) : null,
+		tab === "privacy" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "隐私与审计",
+			note: "审计事件只含主体/动作/时间，绝不含消息体、密钥或 PII；数据分类与保留策略在引擎层执行",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "分级：public（目录） · operational（订阅/权益状态） · confidential（签名凭证、配额） · secret（通道密钥原文——只存在于派生内存与调用方，库中仅有指纹）。 保留：使用事件与审计长期保留用于对账；撤销的凭证与密钥保留吊销记录； 不采集聊天正文。导出：审计事件为普通 JSON，可直接归档签署。"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadIdentity(),
+						children: "刷新审计"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => act("注册表事件流", () => call("suiteRegistryEvents", { query: {
+							package_id: packageId || "—",
+							limit: 1
+						} })),
+						children: "试读包事件"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: identityEvents,
+					cols: [
+						{
+							label: "时间",
+							render: (e) => ago(e.created_at_ms)
+						},
+						{
+							label: "主体",
+							render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "mono",
+								children: [
+									e.subject_kind,
+									":",
+									short(e.subject_id, 24)
+								]
+							})
+						},
+						{
+							label: "动作",
+							render: (e) => e.action
+						}
+					]
+				})
+			]
+		}) }) : null,
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "最近结果",
+			note: "最近 12 次操作的服务端原始响应",
+			children: out.length ? out.map((item, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+				title: item.title,
+				payload: item.payload
+			}, i)) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: "还没有操作。所有写操作都要求管理令牌。"
+			})
+		})
+	] });
+}
 // src/views.ts
 var VIEWS = {
 	overview: Overview,
@@ -34298,7 +35812,8 @@ var VIEWS = {
 	runtimeConfig: RuntimeConfigPanel,
 	diagnostics: DiagnosticsPanel,
 	pap: PapPanel,
-	store: StorePanel
+	store: StorePanel,
+	suite: SuitePanel
 };
 // src/app.tsx
 function currentRoute() {
@@ -35785,7 +37300,89 @@ var API = {
   nodeHeartbeat:  ["POST", "/api/v1/compute/nodes/{node_id}/heartbeat"],
   computeAllocate:["POST", "/api/v1/compute/allocate"],
   computeApprovalMint:["POST", "/api/v1/compute/approvals"],
-  workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"]
+  workspaceCleanup:["POST", "/api/v1/compute/workspaces/{workspace_id}/cleanup"],
+
+  /* —— Service Suite 2.0：身份 —— */
+  suiteOverview:        ["GET",  "/api/v1/suite/overview"],
+  suiteServices:        ["GET",  "/api/v1/suite/identity/services"],
+  suiteServiceNew:      ["POST", "/api/v1/suite/identity/services"],
+  suiteServiceCard:     ["GET",  "/api/v1/suite/identity/services/{service_id}"],
+  suiteServiceState:    ["POST", "/api/v1/suite/identity/services/{service_id}/state"],
+  suiteKeyRotate:       ["POST", "/api/v1/suite/identity/services/{service_id}/keys/rotate"],
+  suiteKeyRevoke:       ["POST", "/api/v1/suite/identity/services/{service_id}/keys/revoke"],
+  suiteServiceKeys:     ["GET",  "/api/v1/suite/identity/services/{service_id}/keys"],
+  suiteOperatorNew:     ["POST", "/api/v1/suite/identity/operators"],
+  suiteClientNew:       ["POST", "/api/v1/suite/identity/clients"],
+  suiteSessionOpen:     ["POST", "/api/v1/suite/identity/sessions"],
+  suiteSessionRevoke:   ["POST", "/api/v1/suite/identity/sessions/{session_id}/revoke"],
+  suiteIdentityEvents:  ["GET",  "/api/v1/suite/identity/events"],
+
+  /* —— Service Suite 2.0：注册表与市场 —— */
+  suitePackages:        ["GET",  "/api/v1/suite/registry/packages"],
+  suitePackageNew:      ["POST", "/api/v1/suite/registry/packages"],
+  suitePackageGet:      ["GET",  "/api/v1/suite/registry/packages/{package_id}"],
+  suitePackageSubmit:   ["POST", "/api/v1/suite/registry/packages/{package_id}/submit"],
+  suitePackageReview:   ["POST", "/api/v1/suite/registry/packages/{package_id}/review"],
+  suitePackagePublish:  ["POST", "/api/v1/suite/registry/packages/{package_id}/publish"],
+  suitePackageSuspend:  ["POST", "/api/v1/suite/registry/packages/{package_id}/suspend"],
+  suitePackageDeprecate:["POST", "/api/v1/suite/registry/packages/{package_id}/deprecate"],
+  suitePackageRetire:   ["POST", "/api/v1/suite/registry/packages/{package_id}/retire"],
+  suitePackageHealth:   ["POST", "/api/v1/suite/registry/packages/{package_id}/health"],
+  suiteRollback:        ["POST", "/api/v1/suite/registry/services/{service_id}/rollback"],
+  suiteRegistryEvents:  ["GET",  "/api/v1/suite/registry/events"],
+  suiteDirectory:       ["GET",  "/api/v1/suite/directory"],
+
+  /* —— Service Suite 2.0：订阅与回调 —— */
+  suitePlans:           ["GET",  "/api/v1/suite/plans"],
+  suitePlanNew:         ["POST", "/api/v1/suite/plans"],
+  suitePlanRetire:      ["POST", "/api/v1/suite/plans/{plan_id}/retire"],
+  suiteSubscribe:       ["POST", "/api/v1/suite/subscriptions"],
+  suiteSubscriptions:   ["GET",  "/api/v1/suite/subscriptions"],
+  suiteSweep:           ["POST", "/api/v1/suite/subscriptions/sweep"],
+  suiteSubscriptionGet: ["GET",  "/api/v1/suite/subscriptions/{subscription_id}"],
+  suiteSubscriptionCancel:    ["POST", "/api/v1/suite/subscriptions/{subscription_id}/cancel"],
+  suiteSubscriptionChangePlan:["POST", "/api/v1/suite/subscriptions/{subscription_id}/change-plan"],
+  suiteSubscriptionEvents:    ["GET",  "/api/v1/suite/subscriptions/{subscription_id}/events"],
+  suiteWebhook:         ["POST", "/api/v1/suite/webhooks/payment"],
+
+  /* —— Service Suite 2.0：权益 —— */
+  suiteEntitlements:    ["GET",  "/api/v1/suite/entitlements"],
+  suiteEntitlementNew:  ["POST", "/api/v1/suite/entitlements"],
+  suiteEntitlementVerify:["POST","/api/v1/suite/entitlements/verify"],
+  suiteEntitlementGet:  ["GET",  "/api/v1/suite/entitlements/{entitlement_id}"],
+  suiteEntitlementRevoke:["POST","/api/v1/suite/entitlements/{entitlement_id}/revoke"],
+  suiteEntitlementSuspend:["POST","/api/v1/suite/entitlements/{entitlement_id}/suspend"],
+  suiteEntitlementDelegate:["POST","/api/v1/suite/entitlements/{entitlement_id}/delegate"],
+  suiteEntitlementConsume:["POST","/api/v1/suite/entitlements/{entitlement_id}/consume"],
+
+  /* —— Service Suite 2.0：计量与结算 —— */
+  suitePrices:          ["GET",  "/api/v1/suite/metering/prices"],
+  suitePriceSet:        ["PUT",  "/api/v1/suite/metering/prices"],
+  suiteUsage:           ["POST", "/api/v1/suite/metering/usage"],
+  suiteSummary:         ["GET",  "/api/v1/suite/metering/summary"],
+  suiteReserve:         ["POST", "/api/v1/suite/metering/reservations"],
+  suiteCapture:         ["POST", "/api/v1/suite/metering/reservations/{reservation_id}/capture"],
+  suiteRelease:         ["POST", "/api/v1/suite/metering/reservations/{reservation_id}/release"],
+  suiteRefund:          ["POST", "/api/v1/suite/metering/reservations/{reservation_id}/refund"],
+  suiteSettle:          ["POST", "/api/v1/suite/metering/settle"],
+  suiteReconcile:       ["POST", "/api/v1/suite/metering/reconcile"],
+
+  /* —— Service Suite 2.0：安全通道 —— */
+  suiteChannels:        ["GET",  "/api/v1/suite/channels/sessions"],
+  suiteChannelOpen:     ["POST", "/api/v1/suite/channels/sessions"],
+  suiteChannelGet:      ["GET",  "/api/v1/suite/channels/sessions/{channel_session_id}"],
+  suiteChannelClose:    ["POST", "/api/v1/suite/channels/sessions/{channel_session_id}/close"],
+  suiteChannelRotate:   ["POST", "/api/v1/suite/channels/sessions/{channel_session_id}/rotate"],
+  suiteChannelEpochRevoke:["POST","/api/v1/suite/channels/sessions/{channel_session_id}/epochs/{epoch}/revoke"],
+
+  /* —— Service Suite 2.0：适配器与凭证 —— */
+  suiteAdapters:        ["GET",  "/api/v1/suite/adapters"],
+  suiteAdapterState:    ["POST", "/api/v1/suite/adapters/{adapter_id}/state"],
+  suiteAdapterProbe:    ["POST", "/api/v1/suite/adapters/probe"],
+  suiteCredentialNew:   ["POST", "/api/v1/suite/credentials"],
+  suiteCredentialRevoke:["POST", "/api/v1/suite/credentials/{credential_id}/revoke"],
+  suiteCredentialVerify:["POST", "/api/v1/suite/credentials/verify"],
+  suiteCredentialKey:   ["GET",  "/api/v1/suite/credentials/public-key"]
 };
 
 var LINKS = {
