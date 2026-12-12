@@ -437,6 +437,52 @@ def _as_ed25519_public_key(source: Dict[str, str], key: str) -> Optional[bytes]:
     )
 
 
+def _as_ed25519_public_key_text(source: Dict[str, str], key: str) -> str:
+    """A 32-byte Ed25519 public key kept as text for the updater to parse.
+
+    Unlike :func:`_as_ed25519_public_key` this accepts the URL-safe, unpadded
+    spelling that ``commerce.ed25519.b64encode`` (and therefore the release
+    tooling) emits, because the operator copies the key out of that tool's
+    output. The value is validated here so a typo refuses boot instead of
+    surfacing on the first update check.
+    """
+    raw = _as_str(source, key)
+    if not raw:
+        return ""
+    candidate = "".join(raw.split())
+    padded = candidate + "=" * (-len(candidate) % 4)
+    readings: List[bytes] = []
+    for decoder in (
+        lambda text: base64.b64decode(text, validate=True),
+        lambda text: base64.b64decode(text, altchars=b"-_", validate=True),
+    ):
+        try:
+            readings.append(decoder(padded.encode("ascii")))
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            pass
+    if len(candidate) % 2 == 0:
+        try:
+            readings.append(bytes.fromhex(candidate))
+        except ValueError:
+            pass
+    if any(len(decoded) == 32 for decoded in readings):
+        return raw
+    raise ConfigError(
+        "%s must decode to a 32-byte Ed25519 public key "
+        "(44 base64 or 64 hex characters)" % key
+    )
+
+
+_UPDATE_MODES = ("manual", "security_only", "auto")
+
+
+def _as_update_mode(source: Dict[str, str], key: str, default: str) -> str:
+    value = _as_str(source, key, default).lower()
+    if value not in _UPDATE_MODES:
+        raise ConfigError("%s must be one of %s" % (key, "|".join(_UPDATE_MODES)))
+    return value
+
+
 def _as_port(source: Dict[str, str], key: str, default: int) -> int:
     return _as_int(source, key, default, minimum=1, maximum=65535)
 
@@ -690,6 +736,42 @@ class Config:
     #: the webhook refuses with 503 ``webhook_unconfigured`` — a payment door
     #: with no key cannot tell a merchant callback from a forgery.
     suite_payment_webhook_secret: str
+    #: Signed-update channel (``gateway/updater``, docs/UPDATE_PROTOCOL.md).
+    #: Empty ``update_manifest_url`` disables the updater: every action refuses
+    #: with ``update_disabled`` instead of guessing a release source. The
+    #: manifest and its detached signature are fetched from this URL; the
+    #: artifact URL inside must be reachable from this host too (self-hosted
+    #: mirrors may be plain http — integrity comes from the signature, and the
+    #: monotonic version floor refuses replays).
+    update_manifest_url: str
+    #: Verifying key for the manifest, raw text (base64 — URL-safe accepted —
+    #: or hex). Empty selects the built-in official key.
+    update_public_key: str
+    #: ``manual`` (default): automatic runs only report; ``security_only``:
+    #: auto-apply only manifests with ``security_patch: true``; ``auto``:
+    #: auto-apply any newer release. Manual CLI/console triggers are never
+    #: refused by the mode — it governs unattended runs only.
+    auto_update_mode: str
+    #: Seconds between checks in ``popopx-suite update daemon``. 300 is the
+    #: floor; a release channel polled faster than that only annoys mirrors.
+    update_check_interval_seconds: int
+    #: Install root that owns ``src/`` (or the checkout) and ``releases/``.
+    #: Empty derives it from this file's location; set it when the updater is
+    #: run from somewhere other than the installed tree.
+    update_install_root: str
+    #: Restart command, argv-style (``shlex.split``), no shell. Empty
+    #: auto-detects the systemd unit / LaunchDaemon; if neither exists the
+    #: apply refuses with ``restart_unconfigured`` rather than swap a tree it
+    #: cannot prove runs.
+    update_restart_command: str
+    #: ``/healthz`` probe after the restart. Empty derives
+    #: ``http://127.0.0.1:<POPOPX_GATEWAY_PORT>/healthz``.
+    update_health_url: str
+    #: Total seconds the probe may take before the update rolls itself back.
+    update_health_timeout_seconds: int
+    #: Hash-chained audit log path. Empty puts ``update-audit.jsonl`` next to
+    #: the database.
+    update_audit_log: str
     log_level: str
     #: Every key present in the merged env source (file plus process). The
     #: runtime-config layer needs presence separately from value: an explicitly
@@ -960,6 +1042,23 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         suite_payment_webhook_secret=_as_str(
             source, _ENV_PREFIX + "SUITE_PAYMENT_WEBHOOK_SECRET"
         ),
+        update_manifest_url=_as_url(
+            source, _ENV_PREFIX + "UPDATE_MANIFEST_URL", "", ["http", "https"]
+        ),
+        update_public_key=_as_ed25519_public_key_text(source, _ENV_PREFIX + "UPDATE_PUBLIC_KEY"),
+        auto_update_mode=_as_update_mode(source, _ENV_PREFIX + "AUTO_UPDATE_MODE", "manual"),
+        update_check_interval_seconds=_as_int(
+            source, _ENV_PREFIX + "UPDATE_CHECK_INTERVAL_SECONDS", 21600, minimum=300
+        ),
+        update_install_root=_as_str(source, _ENV_PREFIX + "UPDATE_INSTALL_ROOT"),
+        update_restart_command=_as_str(source, _ENV_PREFIX + "UPDATE_RESTART_COMMAND"),
+        update_health_url=_as_url(
+            source, _ENV_PREFIX + "UPDATE_HEALTH_URL", "", ["http", "https"]
+        ),
+        update_health_timeout_seconds=_as_int(
+            source, _ENV_PREFIX + "UPDATE_HEALTH_TIMEOUT_SECONDS", 30, minimum=5, maximum=3600
+        ),
+        update_audit_log=_as_str(source, _ENV_PREFIX + "UPDATE_AUDIT_LOG"),
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,
@@ -1398,6 +1497,24 @@ def self_test() -> List[str]:
 
     floored("web3_poll", "POPOPX_WEB3_POLL_INTERVAL_SECONDS", "web3_poll_interval_seconds", "4", "15")
     floored("ai_rate_limit", "POPOPX_AI_RATE_LIMIT_MESSAGES", "ai_rate_limit_messages", "0", "5")
+    floored("update_interval", "POPOPX_UPDATE_CHECK_INTERVAL_SECONDS",
+            "update_check_interval_seconds", "299", "3600")
+
+    # Signed-update channel: a closed mode vocabulary, and the verifying key is
+    # validated at boot because a typo would otherwise surface on the first
+    # update check instead of while the operator is still holding the terminal.
+    updater_defaults = load({})
+    check("the_update_mode_defaults_to_manual", updater_defaults.auto_update_mode == "manual")
+    refuses("an_unknown_update_mode_is_refused", "POPOPX_AUTO_UPDATE_MODE",
+            lambda: load({"POPOPX_AUTO_UPDATE_MODE": "sometimes"}))
+    check("an_update_public_key_in_urlsafe_base64_loads",
+          load({"POPOPX_UPDATE_PUBLIC_KEY": "DMlQ-dVtkVd4qs3-NQCe3pmshKqKeNSvNQVmb3NDzoo"}).update_public_key
+          == "DMlQ-dVtkVd4qs3-NQCe3pmshKqKeNSvNQVmb3NDzoo")
+    refuses("a_mistyped_update_public_key_is_refused", "POPOPX_UPDATE_PUBLIC_KEY",
+            lambda: load({"POPOPX_UPDATE_PUBLIC_KEY": "AAAA"}))
+    check("the_update_channel_defaults_to_off",
+          updater_defaults.update_manifest_url == "" and updater_defaults.update_health_url == ""
+          and updater_defaults.update_audit_log == "")
 
     # ── 9. defaults that a one-click run depends on ─────────────────────────
     check("the_node_defaults_are_loopback_with_files_off", three_lines.node.ws_url == "ws://127.0.0.1:5225" and three_lines.node.send_files is False and three_lines.node.service_requests is True and three_lines.node.reconnect_seconds == 3.0 and three_lines.node.command_timeout_seconds == 30.0)
