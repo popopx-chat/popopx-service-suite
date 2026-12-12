@@ -24,8 +24,12 @@ docker compose logs gateway | grep 'admin token'      # shown exactly once
 # 2. From a checkout
 ./scripts/quickstart.sh                               # http://127.0.0.1:8080/
 
-# 3. From anywhere, no checkout (fetches the main tarball into ~/.popopx/quickstart-src)
-curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/scripts/quickstart.sh | bash
+# 3. From anywhere, no checkout — production pins the script AND the tarball to
+#    the same immutable commit/tag (README.md carries the current pin and its
+#    SHA-256; do not execute the moving main branch)
+PIN=<commit-or-tag>
+curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
+POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
 The first boot is the zero-config bootstrap (`gateway/app/bootstrap.py`): it mints a

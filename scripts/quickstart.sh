@@ -7,15 +7,19 @@
 #   ./scripts/quickstart.sh                  # http://127.0.0.1:8080/
 #   ./scripts/quickstart.sh --port 18080     # a second instance on another port
 #
-# From anywhere, without a checkout (the script fetches the main tarball into
-# ~/.popopx/quickstart-src and runs there):
-#   curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/scripts/quickstart.sh | bash
+# From anywhere, without a checkout (the script fetches the source tarball into
+# ~/.popopx/quickstart-src and runs there). Production runs pin BOTH the script
+# URL and the tarball to the same immutable commit/tag; README.md carries the
+# current pin and its SHA-256:
+#   PIN=<commit-or-tag>
+#   curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
+#   POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 #
 # What it does, in order: pick a Python (3.11 preferred), create/reuse a venv,
 # install gateway/requirements.txt, then exec `python -m app.main` with
 # POPOPX_DATA_DIR pointing at ~/.popopx. No .env is written. The gateway's
 # zero-config bootstrap mints the admin token, the vault key, the merchant
-# signing seed and the v12 SQLite database on first boot (0600/0700, under the
+# signing seed and the v13 SQLite database on first boot (0600/0700, under the
 # data dir) and prints the admin token exactly once in this terminal.
 #
 # Safe for /bin/bash 3.2 (macOS): no arrays, no ${var,,}, ${2:-} for every

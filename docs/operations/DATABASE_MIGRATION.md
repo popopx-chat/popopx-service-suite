@@ -42,6 +42,21 @@ v10/v11 的重建沿用 SQLite 官方表重建流程：外键执法在事务外�
 
 操作者不需要手工跑 schema 迁移，但**必须**在升级前确认磁盘空间足够放一份完整备份。
 
+### 2.1 从 v1.1.0（schema 3）升级到 v13
+
+- `v1.1.0`（tag 对象 `2b38c10`，peeled `e5c5395`）的 `SCHEMA_VERSION` 是 **3**；升级到当前
+  树要跨 **10 步**（v4…v13），全部由新代码首启时自动完成，逐步提交、逐步写 `user_version`。
+- 升级前**必须**热备：在旧版本仍在运行（最好已停写）时做一份 `integrity_check` 干净的在线
+  备份（0600，与库目录分离，见 §2 第 2 条与 `BACKUP_AND_RESTORE.md`），并确认磁盘还能放下
+  新代码自动生成的 `<db>.pre-migration-v3-<UTC>.bak`。自动备份发生在迁移开始时，不能替代
+  升级前的那一份运维备份。
+- 升级后验收：`PRAGMA user_version` = 13、`PRAGMA integrity_check` = ok、
+  `/health/ready` 回 `200 {"status":"ready","schema_version":13}`。
+  `/healthz` 的 `node_connected` 只反映本机 `127.0.0.1:5225` 节点：没有节点时为 `false`
+  是预期降级，不参与迁移成败判定。
+- **不支持数据库降级**：迁移单向，v1.1.0 代码无法打开 v13 库；要回退只能恢复升级前备份
+  （§4），不存在"把 schema 迁回去"的路径。
+
 ## 3. Vault 密封迁移（显式 CLI）
 
 schema 迁移不会加密既有明文秘密。首次启用 vault 或轮换密钥时：
@@ -79,10 +94,13 @@ POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 2. 重启（旧密文仍可读）→ dry-run → 真迁移（重封，计入 `rotated`）；
 3. 确认 `errors=0` 且抽查业务正常 → 从 `VAULT_KEYS_OLD` 移除旧钥 → 再重启。
 
-## 4. 回滚
+## 4. 回滚（恢复备份；不支持原地降级）
 
 - schema 迁移失败：进程不会启动；把 `.pre-migration-v<N>-*.bak` 复制回数据库路径
   （先停服务、移走 `-wal`/`-shm`），再把 `user_version` 留给下一次启动重新迁移。
+- **降级不是一条迁移路径**：代码只向前迁移，用 v1.1.0 打开 v13 库不受支持。所谓"降级"
+  只能是恢复升级前备份（等价于回到旧 schema 的数据快照），恢复后若要再升级，仍走 §2 的
+  自动迁移并重新做备份。
 - vault 迁移失败/不理想：恢复 `.pre-vault-migration-*.bak`，并保持原 env（旧钥仍在
   ring 中，密文可读）。
 - 回滚后必须验证：`PRAGMA integrity_check` = ok、`PRAGMA user_version` 符合预期、

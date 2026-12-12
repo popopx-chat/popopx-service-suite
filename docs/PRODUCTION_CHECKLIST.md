@@ -1,12 +1,72 @@
 # PRODUCTION CHECKLIST — POPOPX Service Suite
 
-- 适用版本：`main` @ `ff79fc09` + 本分支（2026-12-12；schema v13，版本字面量 1.2.0，**尚无 tag/Release**）。
+- 适用版本：`main` @ `1f9d3e48` + 本分支（2026-12-13；schema v13，版本字面量 1.2.0，**尚无 tag/Release**）。
 - 定位：这是一页式上线清单，回答"生产环境要打开什么、默认关着什么、怎么开、怎么回滚"。
   逐项命令、nginx 片段与主机基线的完整版在
   [`docs/security/PRODUCTION_SECURITY_CHECKLIST.md`](security/PRODUCTION_SECURITY_CHECKLIST.md)，
   本文不重复其细节，只把上线当天会用到的东西按顺序排好。
 - 原则：**每个"已加固"的说法都必须指向一个默认值或一条命令**；默认关闭的能力
   不写成已启用。
+
+## 0. 安装来源、零配置边界与节点预期降级
+
+### 0.1 一键安装只从不可变源执行
+
+- 生产安装**不得**执行 `main` 分支上的脚本——它的字节每天都可能变。开发者跟分支才用
+  `main` 检出里的 `./scripts/quickstart.sh`。
+- 当前 Latest Release **`v1.1.0`（2026-12-05，tag 对象 `2b38c10`，peeled `e5c5395`）早于
+  `scripts/quickstart.sh`**（该脚本随 1.2.0 待发布树引入），所以 v1.1.0 的一键安装用该 tag
+  自带的 `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`；quickstart 只能
+  按不可变 commit 钉死（v1.2.0 打 Tag 后改钉 `refs/tags/v1.2.0^{}`，并从 tag 内文件重取摘要）：
+
+```bash
+PIN=1f9d3e481d1f27089a2af6ac0f1f512a042d50b6
+curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
+echo "f8abb88a9ae2d231476d261842d04245a00a3f3f8120a905bbf7e86f5c44e496  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
+```
+
+- 摘要不符即停止：删文件、不执行。`POPOPX_QUICKSTART_TARBALL` 必须与 `PIN` 同源——只钉脚本
+  不钉 tarball，脚本仍会回去拉 `main` 的源码包。
+
+### 0.2 零配置仅限本地/首启，生产必须显式关闭
+
+- `POPOPX_ZERO_CONFIG` 三态：`auto`（默认，只补全"未配置"部署）、`on`、`off`
+  （`gateway/app/bootstrap.py::resolve_zero_config`）。零配置铸造的是**引导密钥**（admin token、vault master
+  key、business signing seed、SQLite），只用于本地评估和首启；密钥落在 `POPOPX_DATA_DIR`
+  （0600），管理员令牌只打印一次。
+- 生产上线前**必须**同时设置 `POPOPX_ENV=production` 与 `POPOPX_ZERO_CONFIG=off`，并自行
+  提供 `POPOPX_ADMIN_TOKEN`（≥24 字符）与 `POPOPX_VAULT_KEY`（32 字节）。生产下
+  `ZERO_CONFIG=on` 直接拒启（`ZeroConfigError`），`auto` 是 no-op——不存在"生产首次启动
+  自动铸钥"的兜底路径。
+
+### 0.3 `--with-node`：钉版本、验摘要、只回环
+
+- 两个安装器的 `--with-node` 从 `popopx-chat/popopx-chat` 的 GitHub Releases 下载节点二进制，
+  校验 SHA2-256（macOS 取 release 的 `.digest` 字段或 body 的
+  `SHA2-256(<name>)= <hex>` 行；Ubuntu 优先 `sha256sum`，回退 `shasum -a 256` /
+  `openssl`），并把 release tag、asset、digest、size 写进 `.provenance`。
+- 生产固定版本：`--node-version TAG`（默认 `latest` 是移动目标，上线必须给具体 tag）。
+  离线/已自备二进制用 `--node-bin PATH` 或 `--no-node-download`。docker 模式的
+  `--with-node` 用容器镜像，不触发下载。
+- 节点控制口只允许回环 `127.0.0.1:5225`；远程部署必须 `wss://` +
+  `POPOPX_NODE_ALLOW_REMOTE=1`，并自证 TLS 终止点可信（§1 第 5 条、§7）。
+- **预期降级**：本机 5225 上没有节点（或安装时未加 `--with-node`）时，`/healthz` 回
+  `"node_connected": false` 是设计内降级——网关照常服务，后台带退避重连。这不是安装失败；
+  只有 `/health/live` 不应答或 `/health/ready` 回 503 才按故障处理（§2）。
+
+### 0.4 v1.1.0 → schema v13：先热备，不支持降级
+
+- `v1.1.0` 的 `SCHEMA_VERSION` 是 **3**；当前树是 **13**。新代码首次打开旧库时按步自动迁移
+  （`Database._ensure_bootstrapped()`），并在迁移前自动生成一份
+  `<db>.pre-migration-v3-<UTC>.bak`。
+- 升级前**必须**由运维在旧版本仍运行（最好已停写）时另做一份已验证热备
+  （`integrity_check` = ok、0600、与库目录分离，见 §5）：自动备份是在新代码开始迁移时才
+  生成的，不能替代升级前的运维备份。同时确认磁盘能再放下一份完整备份。
+- **数据库不支持降级**：迁移是单向的，v1.1.0 代码打开 v13 库不在支持范围。唯一"降级"路径
+  是恢复升级前备份（停服务 → 移走 `-wal`/`-shm` → 放回备份 → `chmod 600` →
+  `integrity_check`）；签名更新器同样只升不降（§6）。细节见
+  [`docs/operations/DATABASE_MIGRATION.md`](operations/DATABASE_MIGRATION.md)。
 
 ## 1. 启动即拒绝的硬性条件（`POPOPX_ENV=production`）
 
