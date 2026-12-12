@@ -311,6 +311,111 @@ export function StorePanel() {
     await act("MCP 调用", () => call("storeMcp", { body: JSON.parse(mcpCall) }));
   }
 
+  /* —— 预约与礼品卡（Phase 2.5） —— */
+  const [bkProduct, setBkProduct] = useState("");
+  const [bkDays, setBkDays] = useState("14");
+  const [scheduleJson, setScheduleJson] = useState(
+    '{"duration_minutes": 60, "buffer_minutes": 0, "capacity": 1, "cancel_cutoff_minutes": 120, '
+    + '"weekly": [{"weekday": 0, "start": "09:00", "end": "17:00"}]}',
+  );
+  const [checkinToken, setCheckinToken] = useState("");
+  const [cardStatus, setCardStatus] = useState("");
+  const [cardRows, setCardRows] = useState<any[]>([]);
+  const [giftCardId, setGiftCardId] = useState("");
+  const [claimSecret, setClaimSecret] = useState("");
+  const [reschedStart, setReschedStart] = useState("");
+
+  async function readSchedule() {
+    await act("读取排期", () =>
+      call("storeSchedule", { params: { product_id: bkProduct.trim() } }),
+    );
+  }
+
+  async function saveSchedule() {
+    const r = await act("保存排期", () =>
+      call("storeScheduleSet", {
+        params: { product_id: bkProduct.trim() },
+        body: parseJson(scheduleJson),
+      }),
+    );
+    if (r) toast("排期已保存", "good");
+  }
+
+  async function readSlots() {
+    await act("时段余量", () =>
+      call("storeSlots", {
+        params: { product_id: bkProduct.trim() },
+        query: { days: parseInt(bkDays, 10) || 14 },
+      }),
+    );
+  }
+
+  async function checkinNow() {
+    const r = await act("核销签到", () =>
+      call("storeCheckin", { body: { token: checkinToken.trim() } }),
+    );
+    if (r) setCheckinToken("");
+  }
+
+  async function loadCards() {
+    const r: any = await act("礼品卡列表", () =>
+      call("storeGiftCards", { query: cardStatus ? { status: cardStatus } : undefined }),
+    );
+    setCardRows(r?.cards || []);
+  }
+
+  async function readCard() {
+    await act("礼品卡详情", () => call("storeGiftCard", { params: { card_id: giftCardId.trim() } }));
+  }
+
+  async function claimCard() {
+    const r = await act("领取礼品卡", () =>
+      call("storeGiftCardClaim", {
+        body: { claim_secret: claimSecret.trim(), pairwise_uid: pairwise },
+      }),
+    );
+    if (r) {
+      setClaimSecret("");
+      await loadCards();
+    }
+  }
+
+  async function pullNotifications() {
+    await act("拉取匿名通知", () =>
+      call("storeNotifications", { query: { pairwise_uid: pairwise } }),
+    );
+  }
+
+  async function rescheduleOrder() {
+    const r = await act("预约改期", () =>
+      call("storeReschedule", {
+        params: { order_id: buyOrderId.trim() },
+        body: { pairwise_uid: pairwise, start_at_ms: parseInt(reschedStart, 10) },
+      }),
+    );
+    if (r) await loadOrders();
+  }
+
+  async function cancelBookingOrder() {
+    const r = await act("取消预约（免费窗口）", () =>
+      call("storeBookingCancel", {
+        params: { order_id: buyOrderId.trim() },
+        body: { pairwise_uid: pairwise },
+      }),
+    );
+    if (r) await loadOrders();
+  }
+
+  async function payGiftCard() {
+    const r = await act("礼品卡支付", () =>
+      call("storePayGiftCard", {
+        params: { order_id: buyOrderId.trim() },
+        body: { pairwise_uid: pairwise, card_id: giftCardId.trim() || undefined },
+      }),
+    );
+    if (r) await loadOrders();
+  }
+
   /* —— 联邦目录 —— */
   const [directoryRows, setDirectoryRows] = useState<any[]>([]);
   const [directoryId, setDirectoryId] = useState("");
@@ -424,7 +529,7 @@ export function StorePanel() {
           <Field label="状态">
             <TSelect label="状态" value={profileStatus} onChange={setProfileStatus} options={PROFILE_STATUS} />
           </Field>
-          <Field label="fulfillment_methods" hint="空格分隔：digital physical">
+          <Field label="fulfillment_methods" hint="空格分隔：digital physical booking gift_card">
             <TInput mono value={fulfillment} onChange={(e) => setFulfillment(e.target.value)} />
           </Field>
           <Field label="payment_methods" hint="空格分隔：sandbox btcpay webhook">
@@ -468,6 +573,8 @@ export function StorePanel() {
               options={[
                 ["digital", "digital（零 PII 交付）"],
                 ["physical", "physical（一次性地址）"],
+                ["booking", "booking（时段预约）"],
+                ["gift_card", "gift_card（单店预付卡）"],
               ]}
             />
           </Field>
@@ -507,6 +614,97 @@ export function StorePanel() {
               label: "状态",
               render: (p) => <Chip tone={p.status === "active" ? "g" : "w"}>{p.status}</Chip>,
             },
+          ]}
+        />
+      </Section>
+
+      <Section
+        title="预约排期与礼品卡"
+        note="booking 按周窗口生成时段（UTC，weekday 0=周一）；礼品卡是单商户预付凭证，不跨店流通、不兑法币"
+      >
+        <div className="grid2">
+          <Field label="product_id（booking / gift_card）">
+            <TInput mono value={bkProduct} placeholder="prd_…" onChange={(e) => setBkProduct(e.target.value)} />
+          </Field>
+          <Field label="查询天数 / 卡状态筛选">
+            <div className="row">
+              <TInput mono type="number" className="mini" value={bkDays} onChange={(e) => setBkDays(e.target.value)} />
+              <TSelect
+                label="卡状态"
+                value={cardStatus}
+                onChange={setCardStatus}
+                options={[
+                  ["", "全部状态"],
+                  ["issued", "issued"],
+                  ["claimed", "claimed"],
+                  ["partially_redeemed", "partially_redeemed"],
+                  ["depleted", "depleted"],
+                  ["expired", "expired"],
+                  ["revoked", "revoked"],
+                ]}
+              />
+            </div>
+          </Field>
+        </div>
+        <Field label="排期 JSON" hint="duration_minutes/buffer_minutes/capacity/cancel_cutoff_minutes/weekly[]">
+          <TextArea rows={3} className="mono" value={scheduleJson} onChange={(e) => setScheduleJson(e.target.value)} />
+        </Field>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Button size="sm" onClick={readSchedule}>
+            读取排期
+          </Button>
+          <Button size="sm" onClick={saveSchedule}>
+            保存排期
+          </Button>
+          <Button size="sm" onClick={readSlots}>
+            时段余量
+          </Button>
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Field label="核销 token（chk1.…）">
+            <TInput mono value={checkinToken} onChange={(e) => setCheckinToken(e.target.value)} />
+          </Field>
+          <Button size="sm" onClick={checkinNow}>
+            核销签到
+          </Button>
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Field label="card_id">
+            <TInput mono value={giftCardId} placeholder="gift_…" onChange={(e) => setGiftCardId(e.target.value)} />
+          </Field>
+          <Button size="sm" onClick={loadCards}>
+            卡列表
+          </Button>
+          <Button size="sm" onClick={readCard}>
+            卡详情
+          </Button>
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Field label="claim_secret" hint="领取后立即失效，明文只出现一次">
+            <TInput mono value={claimSecret} placeholder="pxgc1.…" onChange={(e) => setClaimSecret(e.target.value)} />
+          </Field>
+          <Button size="sm" onClick={claimCard}>
+            领取礼品卡
+          </Button>
+        </div>
+        <Table
+          rows={cardRows}
+          empty="（还没有礼品卡）"
+          cols={[
+            { label: "card_id", render: (c) => <span className="mono">{short(c.card_id, 14, 4)}</span> },
+            { label: "面额(分)", num: true, render: (c) => fmtInt(c.initial_minor) },
+            { label: "余额(分)", num: true, render: (c) => fmtInt(c.balance_minor) },
+            {
+              label: "状态",
+              render: (c) => (
+                <Chip tone={c.status === "claimed" ? "g" : c.status === "depleted" || c.status === "revoked" ? "w" : "i"}>
+                  {c.status}
+                </Chip>
+              ),
+            },
+            { label: "持有", render: (c) => (c.claimed ? "已绑定" : "未领取") },
+            { label: "expires_at_ms", num: true, render: (c) => fmtInt(c.expires_at_ms) },
+            { label: "签名", render: (c) => (c.signature_valid === false ? <Chip tone="w">invalid</Chip> : "ok") },
           ]}
         />
       </Section>
@@ -662,6 +860,23 @@ export function StorePanel() {
           </Button>
           <Button size="sm" onClick={simulateCallback}>
             模拟支付回调
+          </Button>
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Field label="新时段 start_at_ms" hint="改期到哪个网格时段">
+            <TInput mono type="number" value={reschedStart} onChange={(e) => setReschedStart(e.target.value)} />
+          </Field>
+          <Button size="sm" onClick={rescheduleOrder}>
+            改期
+          </Button>
+          <Button size="sm" onClick={cancelBookingOrder}>
+            取消预约
+          </Button>
+          <Button size="sm" onClick={payGiftCard}>
+            礼品卡支付
+          </Button>
+          <Button size="sm" onClick={pullNotifications}>
+            拉取通知
           </Button>
         </div>
         {quote ? (

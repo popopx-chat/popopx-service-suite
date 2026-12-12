@@ -21462,7 +21462,7 @@ function MenuEditor({ item, isTop, path, onPatch, onKind, onMove, onRemove, onAd
 	});
 }
 // src/panels/cards.tsx
-function parseJson(v, fallback) {
+function parseJson$1(v, fallback) {
 	if (v === null || v === void 0) return fallback;
 	if (typeof v !== "string") return v;
 	try {
@@ -21575,12 +21575,12 @@ function CardsPanel() {
 	async function loadCard(cardId) {
 		try {
 			const row = (await call("cardGet", { params: { card_id: cardId } })).card || {};
-			const pr = parseJson(row.progress_json, null);
+			const pr = parseJson$1(row.progress_json, null);
 			const next = {
 				title: row.title || "",
 				style: row.style || "standard",
 				body: row.body || "",
-				fields: parseJson(row.fields_json, []) || [],
+				fields: parseJson$1(row.fields_json, []) || [],
 				progress: pr ? {
 					on: true,
 					l: pr.l || "",
@@ -21592,7 +21592,7 @@ function CardsPanel() {
 					p: 0,
 					d: ""
 				},
-				actions: (parseJson(row.actions_json, []) || []).map((a) => ({
+				actions: (parseJson$1(row.actions_json, []) || []).map((a) => ({
 					id: a.id || "",
 					title: a.title || "",
 					action: a.action || "callback",
@@ -32795,6 +32795,11 @@ var PROVIDERS = [
 	["btcpay", "btcpay（HMAC 回调）"],
 	["webhook", "webhook（HMAC 回调）"]
 ];
+function parseJson(text, fallback = {}) {
+	const body = text.trim();
+	if (!body) return fallback;
+	return JSON.parse(body);
+}
 function StorePanel() {
 	const { toast } = useConsole();
 	const [error, setError] = (0, import_react.useState)(null);
@@ -33028,6 +33033,76 @@ function StorePanel() {
 	async function mcpSend() {
 		await act("MCP 调用", () => call("storeMcp", { body: JSON.parse(mcpCall) }));
 	}
+	const [bkProduct, setBkProduct] = (0, import_react.useState)("");
+	const [bkDays, setBkDays] = (0, import_react.useState)("14");
+	const [scheduleJson, setScheduleJson] = (0, import_react.useState)("{\"duration_minutes\": 60, \"buffer_minutes\": 0, \"capacity\": 1, \"cancel_cutoff_minutes\": 120, \"weekly\": [{\"weekday\": 0, \"start\": \"09:00\", \"end\": \"17:00\"}]}");
+	const [checkinToken, setCheckinToken] = (0, import_react.useState)("");
+	const [cardStatus, setCardStatus] = (0, import_react.useState)("");
+	const [cardRows, setCardRows] = (0, import_react.useState)([]);
+	const [giftCardId, setGiftCardId] = (0, import_react.useState)("");
+	const [claimSecret, setClaimSecret] = (0, import_react.useState)("");
+	const [reschedStart, setReschedStart] = (0, import_react.useState)("");
+	async function readSchedule() {
+		await act("读取排期", () => call("storeSchedule", { params: { product_id: bkProduct.trim() } }));
+	}
+	async function saveSchedule() {
+		if (await act("保存排期", () => call("storeScheduleSet", {
+			params: { product_id: bkProduct.trim() },
+			body: parseJson(scheduleJson)
+		}))) toast("排期已保存", "good");
+	}
+	async function readSlots() {
+		await act("时段余量", () => call("storeSlots", {
+			params: { product_id: bkProduct.trim() },
+			query: { days: parseInt(bkDays, 10) || 14 }
+		}));
+	}
+	async function checkinNow() {
+		if (await act("核销签到", () => call("storeCheckin", { body: { token: checkinToken.trim() } }))) setCheckinToken("");
+	}
+	async function loadCards() {
+		const r = await act("礼品卡列表", () => call("storeGiftCards", { query: cardStatus ? { status: cardStatus } : void 0 }));
+		setCardRows(r?.cards || []);
+	}
+	async function readCard() {
+		await act("礼品卡详情", () => call("storeGiftCard", { params: { card_id: giftCardId.trim() } }));
+	}
+	async function claimCard() {
+		if (await act("领取礼品卡", () => call("storeGiftCardClaim", { body: {
+			claim_secret: claimSecret.trim(),
+			pairwise_uid: pairwise
+		} }))) {
+			setClaimSecret("");
+			await loadCards();
+		}
+	}
+	async function pullNotifications() {
+		await act("拉取匿名通知", () => call("storeNotifications", { query: { pairwise_uid: pairwise } }));
+	}
+	async function rescheduleOrder() {
+		if (await act("预约改期", () => call("storeReschedule", {
+			params: { order_id: buyOrderId.trim() },
+			body: {
+				pairwise_uid: pairwise,
+				start_at_ms: parseInt(reschedStart, 10)
+			}
+		}))) await loadOrders();
+	}
+	async function cancelBookingOrder() {
+		if (await act("取消预约（免费窗口）", () => call("storeBookingCancel", {
+			params: { order_id: buyOrderId.trim() },
+			body: { pairwise_uid: pairwise }
+		}))) await loadOrders();
+	}
+	async function payGiftCard() {
+		if (await act("礼品卡支付", () => call("storePayGiftCard", {
+			params: { order_id: buyOrderId.trim() },
+			body: {
+				pairwise_uid: pairwise,
+				card_id: giftCardId.trim() || void 0
+			}
+		}))) await loadOrders();
+	}
 	const [directoryRows, setDirectoryRows] = (0, import_react.useState)([]);
 	const [directoryId, setDirectoryId] = (0, import_react.useState)("");
 	const [manifestJson, setManifestJson] = (0, import_react.useState)("");
@@ -33159,7 +33234,7 @@ function StorePanel() {
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "fulfillment_methods",
-							hint: "空格分隔：digital physical",
+							hint: "空格分隔：digital physical booking gift_card",
 							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
 								mono: true,
 								value: fulfillment,
@@ -33240,7 +33315,12 @@ function StorePanel() {
 								label: "kind",
 								value: kind,
 								onChange: setKind,
-								options: [["digital", "digital（零 PII 交付）"], ["physical", "physical（一次性地址）"]]
+								options: [
+									["digital", "digital（零 PII 交付）"],
+									["physical", "physical（一次性地址）"],
+									["booking", "booking（时段预约）"],
+									["gift_card", "gift_card（单店预付卡）"]
+								]
 							})
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
@@ -33335,6 +33415,185 @@ function StorePanel() {
 								tone: p.status === "active" ? "g" : "w",
 								children: p.status
 							})
+						}
+					]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "预约排期与礼品卡",
+			note: "booking 按周窗口生成时段（UTC，weekday 0=周一）；礼品卡是单商户预付凭证，不跨店流通、不兑法币",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "product_id（booking / gift_card）",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: bkProduct,
+							placeholder: "prd_…",
+							onChange: (e) => setBkProduct(e.target.value)
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "查询天数 / 卡状态筛选",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "number",
+								className: "mini",
+								value: bkDays,
+								onChange: (e) => setBkDays(e.target.value)
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								label: "卡状态",
+								value: cardStatus,
+								onChange: setCardStatus,
+								options: [
+									["", "全部状态"],
+									["issued", "issued"],
+									["claimed", "claimed"],
+									["partially_redeemed", "partially_redeemed"],
+									["depleted", "depleted"],
+									["expired", "expired"],
+									["revoked", "revoked"]
+								]
+							})]
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "排期 JSON",
+					hint: "duration_minutes/buffer_minutes/capacity/cancel_cutoff_minutes/weekly[]",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 3,
+						className: "mono",
+						value: scheduleJson,
+						onChange: (e) => setScheduleJson(e.target.value)
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: readSchedule,
+							children: "读取排期"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: saveSchedule,
+							children: "保存排期"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: readSlots,
+							children: "时段余量"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "核销 token（chk1.…）",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: checkinToken,
+							onChange: (e) => setCheckinToken(e.target.value)
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: checkinNow,
+						children: "核销签到"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "card_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: giftCardId,
+								placeholder: "gift_…",
+								onChange: (e) => setGiftCardId(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: loadCards,
+							children: "卡列表"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: readCard,
+							children: "卡详情"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "claim_secret",
+						hint: "领取后立即失效，明文只出现一次",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: claimSecret,
+							placeholder: "pxgc1.…",
+							onChange: (e) => setClaimSecret(e.target.value)
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: claimCard,
+						children: "领取礼品卡"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: cardRows,
+					empty: "（还没有礼品卡）",
+					cols: [
+						{
+							label: "card_id",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(c.card_id, 14, 4)
+							})
+						},
+						{
+							label: "面额(分)",
+							num: true,
+							render: (c) => fmtInt(c.initial_minor)
+						},
+						{
+							label: "余额(分)",
+							num: true,
+							render: (c) => fmtInt(c.balance_minor)
+						},
+						{
+							label: "状态",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: c.status === "claimed" ? "g" : c.status === "depleted" || c.status === "revoked" ? "w" : "i",
+								children: c.status
+							})
+						},
+						{
+							label: "持有",
+							render: (c) => c.claimed ? "已绑定" : "未领取"
+						},
+						{
+							label: "expires_at_ms",
+							num: true,
+							render: (c) => fmtInt(c.expires_at_ms)
+						},
+						{
+							label: "签名",
+							render: (c) => c.signature_valid === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: "w",
+								children: "invalid"
+							}) : "ok"
 						}
 					]
 				})
@@ -33614,6 +33873,42 @@ function StorePanel() {
 							size: "sm",
 							onClick: simulateCallback,
 							children: "模拟支付回调"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "新时段 start_at_ms",
+							hint: "改期到哪个网格时段",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "number",
+								value: reschedStart,
+								onChange: (e) => setReschedStart(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: rescheduleOrder,
+							children: "改期"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: cancelBookingOrder,
+							children: "取消预约"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: payGiftCard,
+							children: "礼品卡支付"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: pullNotifications,
+							children: "拉取通知"
 						})
 					]
 				}),
@@ -35327,6 +35622,13 @@ var API = {
   storeOrderGet:  ["GET", "/api/v1/store/orders/{order_id}"],
   storeDelivery:  ["GET", "/api/v1/store/orders/{order_id}/delivery"],
   storeAddress:   ["POST", "/api/v1/store/orders/{order_id}/address"],
+  storeSlots:     ["GET", "/api/v1/store/catalog/{product_id}/slots"],
+  storeGiftCardClaim: ["POST", "/api/v1/store/gift-cards/claim"],
+  storeGiftCard:  ["GET", "/api/v1/store/gift-cards/{card_id}"],
+  storeReschedule:["POST", "/api/v1/store/orders/{order_id}/reschedule"],
+  storeBookingCancel: ["POST", "/api/v1/store/orders/{order_id}/cancel"],
+  storePayGiftCard: ["POST", "/api/v1/store/orders/{order_id}/pay-gift-card"],
+  storeNotifications: ["GET", "/api/v1/store/notifications"],
   storeCallback:  ["POST", "/api/v1/store/payment/callback"],
   storeMcp:       ["POST", "/api/v1/store/mcp"],
   directoryStores:["GET", "/api/v1/directory/stores"],
@@ -35349,6 +35651,10 @@ var API = {
   storeRefund:    ["POST", "/api/v1/store/admin/orders/{order_id}/refund"],
   storeCancel:    ["POST", "/api/v1/store/admin/orders/{order_id}/cancel"],
   storeReveal:    ["POST", "/api/v1/store/admin/orders/{order_id}/address/reveal"],
+  storeSchedule:  ["GET", "/api/v1/store/admin/products/{product_id}/schedule"],
+  storeScheduleSet:["PUT", "/api/v1/store/admin/products/{product_id}/schedule"],
+  storeCheckin:   ["POST", "/api/v1/store/admin/checkin"],
+  storeGiftCards: ["GET", "/api/v1/store/admin/gift-cards"],
   storePaymentConfig:["GET", "/api/v1/store/admin/payment-config"],
   storePaymentConfigSet:["PUT", "/api/v1/store/admin/payment-config"],
   storeSummary:   ["GET", "/api/v1/store/admin/summary"],

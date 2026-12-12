@@ -38,26 +38,26 @@ jobs:
           cache-dependency-path: gateway/requirements-dev.txt
       - name: Install runtime and test dependencies
         run: python -m pip install -r gateway/requirements-dev.txt
-      - name: Self-test (expect 3903 checks across 51 groups, no SKIPPED)
+      - name: Self-test (expect 3951 checks across 53 groups, no SKIPPED)
         run: |
           set -euo pipefail
           cd gateway
           python -m app.main --self-test | tee /tmp/selftest.txt
-          grep -qF 'self-test: 3903 checks passed across 51 groups' /tmp/selftest.txt || {
-            echo '::error::self-test count changed; expected 3903 checks across 51 groups'
+          grep -qF 'self-test: 3951 checks passed across 53 groups' /tmp/selftest.txt || {
+            echo '::error::self-test count changed; expected 3951 checks across 53 groups'
             exit 1
           }
           if grep -qF 'group(s) skipped' /tmp/selftest.txt; then
             echo '::error::a wheeled interpreter reported SKIPPED groups'
             exit 1
           fi
-      - name: pytest (expect 284 passed)
+      - name: pytest (expect 293 passed)
         run: |
           set -euo pipefail
           cd gateway
           python -m pytest -q | tee /tmp/pytest.txt
-          grep -qE '^284 passed' /tmp/pytest.txt || {
-            echo '::error::pytest count changed; expected 284 passed'
+          grep -qE '^293 passed' /tmp/pytest.txt || {
+            echo '::error::pytest count changed; expected 293 passed'
             exit 1
           }
       - name: Record this leg's result
@@ -96,13 +96,13 @@ jobs:
             echo '::error::cryptography is importable in the wheel-less venv'
             exit 1
           fi
-      - name: Self-test (expect 3621 checks across 48 groups, 3 named SKIPPED)
+      - name: Self-test (expect 3669 checks across 50 groups, 3 named SKIPPED)
         run: |
           set -euo pipefail
           cd gateway
           /tmp/wheelless/bin/python -m app.main --self-test | tee /tmp/selftest-wheelless.txt
-          grep -qF 'self-test: 3621 checks passed across 48 groups' /tmp/selftest-wheelless.txt || {
-            echo '::error::wheel-less count changed; expected 3621 checks across 48 groups'
+          grep -qF 'self-test: 3669 checks passed across 50 groups' /tmp/selftest-wheelless.txt || {
+            echo '::error::wheel-less count changed; expected 3669 checks across 50 groups'
             exit 1
           }
           grep -qF 'self-test: 3 group(s) skipped on this interpreter:' /tmp/selftest-wheelless.txt || {
@@ -171,9 +171,9 @@ jobs:
 
           root = pathlib.Path("artifacts")
           required = {
-              "selftest-3.9.txt": "self-test: 3903 checks passed across 51 groups",
-              "selftest-3.11.txt": "self-test: 3903 checks passed across 51 groups",
-              "selftest-wheelless.txt": "self-test: 3621 checks passed across 48 groups",
+              "selftest-3.9.txt": "self-test: 3951 checks passed across 53 groups",
+              "selftest-3.11.txt": "self-test: 3951 checks passed across 53 groups",
+              "selftest-wheelless.txt": "self-test: 3669 checks passed across 50 groups",
           }
           missing = sorted(name for name in required if not (root / name).is_file())
           if missing:

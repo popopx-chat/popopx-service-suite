@@ -6026,6 +6026,56 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             order_id, str(body.get("pairwise_uid") or ""), address
         )
 
+    @app.get("/api/v1/store/catalog/{product_id}/slots")
+    async def store_catalog_slots(product_id: str, request: Request) -> Dict[str, Any]:
+        """Public availability for a booking product: remaining capacity and price."""
+        query = dict(request.query_params)
+        return {"ok": True, **gw.trading.booking_slots(
+            product_id,
+            from_ms=int_or_none(query.get("from_ms")),
+            days=int_or_none(query.get("days")) or 14,
+            limit=clamp_limit(query.get("limit"), 120, 500),
+        )}
+
+    @app.post("/api/v1/store/gift-cards/claim")
+    async def store_gift_card_claim(request: Request) -> Dict[str, Any]:
+        """Bind an unclaimed card to the caller's pairwise_uid; the secret dies here."""
+        body = await json_body(request)
+        return {"ok": True, "card": gw.trading.claim_gift_card(
+            body.get("claim_secret"), body.get("pairwise_uid"))}
+
+    @app.get("/api/v1/store/gift-cards/{card_id}")
+    async def store_gift_card_get(card_id: str) -> Dict[str, Any]:
+        return {"ok": True, "card": gw.trading.gift_card(card_id)}
+
+    @app.post("/api/v1/store/orders/{order_id}/reschedule")
+    async def store_order_reschedule(order_id: str, request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.reschedule(
+            order_id, str(body.get("pairwise_uid") or ""), body)}
+
+    @app.post("/api/v1/store/orders/{order_id}/cancel")
+    async def store_order_cancel_booking(order_id: str, request: Request) -> Dict[str, Any]:
+        """Policy cancellation inside the free window: slot released, order refunded."""
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.cancel_booking(
+            order_id, str(body.get("pairwise_uid") or ""))}
+
+    @app.post("/api/v1/store/orders/{order_id}/pay-gift-card")
+    async def store_order_pay_gift_card(order_id: str, request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.pay_with_gift_card(
+            order_id, str(body.get("pairwise_uid") or ""), body)}
+
+    @app.get("/api/v1/store/notifications")
+    async def store_notifications(request: Request) -> Dict[str, Any]:
+        """One-shot anonymous notifications: delivered rows never repeat."""
+        pairwise = str(request.query_params.get("pairwise_uid") or "")
+        if not pairwise:
+            raise bad_request("pairwise_uid_required", "pass pairwise_uid")
+        limit = clamp_limit(request.query_params.get("limit"), 50, 200)
+        return {"ok": True, "notifications": gw.trading.notifications(pairwise, limit)}
+
     @app.post("/api/v1/store/payment/callback")
     async def store_payment_callback(request: Request) -> Dict[str, Any]:
         """A provider's settlement event: HMAC over the exact bytes, no admin token."""
@@ -6144,6 +6194,37 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         admin_required(request)
         return {"ok": True, **gw.trading.cancel(order_id)}
 
+    @app.get("/api/v1/store/admin/products/{product_id}/schedule")
+    async def store_admin_product_schedule(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "schedule": gw.trading.booking_schedule(product_id)}
+
+    @app.put("/api/v1/store/admin/products/{product_id}/schedule")
+    async def store_admin_product_schedule_set(
+        product_id: str, request: Request
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "schedule": gw.trading.set_booking_schedule(product_id, body)}
+
+    @app.post("/api/v1/store/admin/checkin")
+    async def store_admin_checkin(request: Request) -> Dict[str, Any]:
+        """Venue-side redemption of the buyer's one-time check-in credential."""
+        admin_required(request)
+        body = await json_body(request)
+        token = str(body.get("token") or "").strip()
+        if not token:
+            raise bad_request("token_required", "pass the one-time check-in token")
+        return {"ok": True, **gw.trading.checkin(token)}
+
+    @app.get("/api/v1/store/admin/gift-cards")
+    async def store_admin_gift_cards(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = dict(request.query_params)
+        limit = clamp_limit(query.get("limit"), 100, 1000)
+        return {"ok": True, "cards": gw.trading.gift_cards(
+            status=str(query.get("status") or "") or None, limit=limit)}
+
     @app.post("/api/v1/store/admin/orders/{order_id}/address/reveal")
     async def store_admin_order_address_reveal(order_id: str, request: Request) -> Dict[str, Any]:
         admin_required(request)
@@ -6242,7 +6323,11 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 #: anonymous `pairwise_uid`, deliveries are pulled by that same uid, the
 #: payment callback carries the provider HMAC, the MCP endpoint carries only
 #: the tools above, and the directory ingests self-signed manifests and lists
-#: public summaries. Anything added here is a decision to publish, so it is
+#: public summaries. The booking extras keep the same shape: slot availability
+#: is public pricing, a reschedule/cancel/pay-gift-card call is authorized by
+#: the order's own pairwise_uid, a claim is authorized by the one-time claim
+#: secret, card reads and one-shot notifications are keyed by that same
+#: anonymous uid. Anything added here is a decision to publish, so it is
 #: written out.
 PUBLIC_ROUTE_KEYS = frozenset(
     {
@@ -6263,6 +6348,13 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("GET", "/api/v1/store/orders/{order_id}"),
         ("GET", "/api/v1/store/orders/{order_id}/delivery"),
         ("POST", "/api/v1/store/orders/{order_id}/address"),
+        ("GET", "/api/v1/store/catalog/{product_id}/slots"),
+        ("POST", "/api/v1/store/gift-cards/claim"),
+        ("GET", "/api/v1/store/gift-cards/{card_id}"),
+        ("POST", "/api/v1/store/orders/{order_id}/reschedule"),
+        ("POST", "/api/v1/store/orders/{order_id}/cancel"),
+        ("POST", "/api/v1/store/orders/{order_id}/pay-gift-card"),
+        ("GET", "/api/v1/store/notifications"),
         ("POST", "/api/v1/store/payment/callback"),
         ("POST", "/api/v1/store/mcp"),
         ("GET", "/api/v1/directory/stores"),
@@ -9055,6 +9147,8 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "commerce.ed25519",
     "commerce.storefront",
     "commerce.trading",
+    "commerce.booking",
+    "commerce.giftcards",
     "commerce.directory",
     "commerce.mcp",
 )

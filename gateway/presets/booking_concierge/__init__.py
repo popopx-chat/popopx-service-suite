@@ -1029,8 +1029,15 @@ def self_test() -> List[str]:
         try:
             offer = slot_token(db, weekday[0], now_ms_value=monday_ms)
             check("an_offer_token_verifies", verify_token(db, offer, expected_kind="s", now_ms_value=monday_ms)["sid"] == weekday[0].slot_id)
+            # Flip the signature's first character, not its last: the final base64
+            # character carries padding bits, so a fixed "…AA" suffix is a no-op
+            # whenever the random HMAC happens to end in those exact characters.
+            offer_body, _, offer_sig = offer[len(TOKEN_PREFIX):].partition(".")
+            tampered_offer = (TOKEN_PREFIX + offer_body + "."
+                              + ("A" if offer_sig[:1] != "A" else "B") + offer_sig[1:])
+            check("the_tampered_offer_really_differs", tampered_offer != offer)
             raises_value("token_bad_signature",
-                         lambda: verify_token(db, offer[:-2] + "AA", expected_kind="s", now_ms_value=monday_ms))
+                         lambda: verify_token(db, tampered_offer, expected_kind="s", now_ms_value=monday_ms))
             raises_value("token_wrong_kind", lambda: verify_token(db, offer, expected_kind="r", now_ms_value=monday_ms))
             raises_value("token_expired",
                          lambda: verify_token(db, offer, expected_kind="s", now_ms_value=monday_ms + SLOT_TTL_MS + 1))
