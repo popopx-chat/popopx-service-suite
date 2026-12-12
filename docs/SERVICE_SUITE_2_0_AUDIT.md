@@ -41,10 +41,10 @@ gateway/suite/           独立 Python 包（无外部依赖，仅复用 app.Dat
 
 ## 3. 关键语义（交付物行为）
 
-- **四档信任等级**：`first_party` / `verified_partner` / `community` / `untrusted`；六类主体：service、client、operator、session、credential、adapter。
+- **四档信任等级**：`official` / `self_hosted` / `community` / `third_party`；六类主体：service、client、operator、session、credential、adapter。
 - **注册表生命周期**：`draft → pending_review → approved → published`，以及 `suspended/deprecated/retired`；`published` 与健康状态分离；回滚 = 重发布历史版本快照。
 - **订阅**：8 种套餐、7 种状态；webhook HMAC-SHA256 验签（裸 hex 或 `sha256=<hex>`）→ 写订阅事件 → 幂等（`event_id` 重复返回 `created: False`）→ 订阅引擎同步权益；未配置密钥时 503 而非放行。
-- **权益**：10 个字段、4 种来源（subscription / manual / delegation / system）；HTTP 验签门**只做线缆校验**（不查库），吊销态由引擎级 `verify(entitlement_id=...)` 以 409 `entitlement_inactive` 拒绝。
+- **权益**：12 个必填字段（含 `source` 与 `signature`）、4 种来源（`subscription` / `operator_grant` / `offline_credential` / `delegation`）；HTTP 验签门**只做线缆校验**（不查库），吊销态由引擎级 `verify(entitlement_id=...)` 以 409 `entitlement_inactive` 拒绝。
 - **计量**：`UsageEvent` 唯一键 + 幂等；价格表按 meter 定价；预留（reserve）→ 捕获（capture，≤预留）/释放（release）/退款（refund），结算按整数 bps 平台费；对账产出链校验结果。
 - **通道**：`master → identity → session → epoch` 三层 HKDF-SHA256；轮换产生新 epoch，旧 epoch `retired` 仍可派生（解密历史），吊销 epoch 立即拒绝；关闭会话可级联吊销；库中仅存 `sha256(key)` 指纹，无 `*_key` 列。
 - **凭证**：`SignedServiceCredential` 绑定调用方/服务/能力/受众/有效期/额度/id + Ed25519 签名；`audience_mismatch`/`signature_invalid`/`credential_revoked` 均 401 且扁平 `{"error": code}`。
