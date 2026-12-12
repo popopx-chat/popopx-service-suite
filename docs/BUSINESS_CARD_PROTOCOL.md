@@ -142,6 +142,40 @@ identity (`pairwise_connection_id`), consent scopes and session headers are desc
 in [`BUSINESS_SUITE_GUIDE.md`](BUSINESS_SUITE_GUIDE.md); the card itself carries no
 customer identifier beyond what the merchant already sees in the conversation.
 
+## Disconnecting a customer
+
+`POST /api/v1/business/connect/disconnect` closes the loop on the card protocol: the
+client that holds the session token can revoke its own connection without the
+merchant's help.
+
+- **Authentication** is the session pair itself: `X-Business-Pairwise` and
+  `X-Business-Session`, exactly as for `/api/v1/business/mine`. The handler resolves
+  the presented token's stored row and acts on **that row's pairwise id only**; a
+  token issued for another connection is a `403 business_session_scope_mismatch`
+  before anything is revoked, a missing header pair is a `401
+  business_session_required`, and a token that was never issued is a `401
+  business_session_invalid`.
+- **Body** is optional JSON: `{"reason": "user_initiated"}` records why; `{}` or no
+  body at all is valid (the reason is stored as `''`). A non-string `reason` is a
+  `400 invalid_disconnect_reason`.
+- **Effect** (one step): every active `biz_customer_consents` row of the pair becomes
+  `revoked` with `revoked_at_ms` and `revoked_reason` on the row; the pair's session
+  tokens are revoked; referenced Service Suite entitlements are revoked. The old
+  session token is refused by every customer door (`/mine`, cart, orders, bookings,
+  after-sales, …) on its next request. The merchant's channel token (`bct_…`) is
+  **not** touched — the QR keeps working for new customers and new connections.
+- **Audit**: a state-changing call appends one `business_customer_disconnected`
+  event to `biz_audit`. Consent events and disconnect events are hash-chained: each
+  row's `detail_json` carries `prev_hash` (the SHA-256 of the preceding row's
+  canonical stored form, or 64 zeros for the first link) and `entry_hash`
+  (`sha256(prev_hash | canonical core)`). `business.consents.verify_audit_chain(db)`
+  re-walks the table and raises on the first broken link; the SQLite triggers keep
+  the table append-only.
+- **Idempotent replay**: a retry against an already-revoked connection answers
+  `200` with the original receipt — `{"ok": true, "status": "revoked",
+  "pairwise_connection_id": "pw_…", "revoked_at": "…Z", …}` — and writes no second
+  event, so a client whose request timed out can retry safely.
+
 ## Compatibility gates
 
 - `business.cards` self-test: all seven types sign and verify, tamper/foreign

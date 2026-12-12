@@ -8,7 +8,7 @@ business layer must work with the chat node down, so that is the state all
 assertions are made in.
 
 * **E2E 1** — a zero-config cold start in a fresh data directory: no env file,
-  no admin token, the bootstrap mints 0600 secrets and a v12 database, then the
+  no admin token, the bootstrap mints 0600 secrets and a v13 database, then the
   3-step wizard seeds an industry template, publishes a ``popopx://service/``
   connect URI, and the built-in sandbox walks connect → catalog → order →
   after-sales → AI → reset.
@@ -174,7 +174,7 @@ def test_zero_config_cold_start_wizard_connect_uri_and_sandbox(zero_config_gatew
         assert path.is_file(), name
         assert (path.stat().st_mode & 0o777) == 0o600, name
     with sqlite3.connect(config.db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
 
     # ── step 0: an empty install needs onboarding ───────────────────────────
     onboarding = client.get("/api/v1/admin/business/onboarding", headers=root).json()
@@ -512,3 +512,159 @@ def test_compliance_negatives(business_gateway):
     assert stolen.json()["error"] == "order_not_yours"
     still = client.get("/api/v1/business/orders", headers=alice["headers"]).json()
     assert still["orders"][0]["state"] == "pending_confirmation"
+
+
+def test_customer_disconnect_revokes_the_session_and_is_idempotent(business_gateway):
+    from business.consents import verify_audit_chain
+
+    client = business_gateway["client"]
+    root = business_gateway["root"]
+    gateway = business_gateway["gateway"]
+
+    merchant = _create_merchant(client, root, display_name="Acme Lifecycle",
+                                industry="ecommerce", routing_mode="bot_first")
+    merchant_id = merchant["merchant_id"]
+    done = _complete(client, root, merchant_id)
+    customer = _redeem(client, done["token"], "pytest-disconnect-0001")
+    pairwise = customer["pairwise_connection_id"]
+
+    # 1. the session is genuinely usable before the disconnect
+    assert client.get("/api/v1/business/mine",
+                      headers=customer["headers"]).status_code == 200
+
+    # 2. the customer disconnects, naming the reason
+    response = client.post("/api/v1/business/connect/disconnect",
+                           headers=customer["headers"],
+                           json={"reason": "user_initiated"})
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    assert receipt["ok"] is True
+    assert receipt["status"] == "revoked"
+    assert receipt["pairwise_connection_id"] == pairwise
+    assert receipt["merchant_id"] == merchant_id
+    assert receipt["revoked_at"].endswith("Z")
+    assert receipt["reason"] == "user_initiated"
+    assert receipt["revoked"] == 1
+    assert receipt["tokens_revoked"] >= 1
+
+    # 3. the consent row itself carries the reason and the timestamp
+    row = gateway.db.query_one(
+        "SELECT * FROM biz_customer_consents WHERE pairwise_connection_id = ?",
+        (pairwise,))
+    assert row["status"] == "revoked"
+    assert row["revoked_reason"] == "user_initiated"
+    assert int(row["revoked_at_ms"]) == receipt["revoked_at_ms"]
+
+    # 4. exactly one hash-chained event; the chain verifies end to end
+    events = gateway.db.query(
+        "SELECT * FROM biz_audit WHERE action = 'business_customer_disconnected'")
+    assert len(events) == 1
+    assert verify_audit_chain(gateway.db) >= 1
+    detail = json.loads(events[0]["detail_json"])
+    assert detail["reason"] == "user_initiated"
+    assert detail["entry_hash"]
+
+    # 5. replay: the same request is a 200 carrying the original receipt
+    replay = client.post("/api/v1/business/connect/disconnect",
+                         headers=customer["headers"],
+                         json={"reason": "user_initiated"}).json()
+    assert replay["ok"] is True and replay["status"] == "revoked"
+    assert replay["revoked_at_ms"] == receipt["revoked_at_ms"]
+    assert replay["reason"] == "user_initiated"
+    assert replay["revoked"] == 0
+    assert len(gateway.db.query(
+        "SELECT * FROM biz_audit"
+        " WHERE action = 'business_customer_disconnected'")) == 1
+
+    # 6. the old token is useless immediately, reads and writes alike
+    stale = client.get("/api/v1/business/mine", headers=customer["headers"])
+    assert stale.status_code == 401
+    assert stale.json()["error"] == "business_session_invalid"
+    stale_cart = client.post("/api/v1/business/cart",
+                             headers=customer["headers"], json={"items": []})
+    assert stale_cart.status_code in (401, 403)
+    stale_order = client.post("/api/v1/business/orders",
+                              headers=customer["headers"],
+                              json={"cart_id": "cart_any"})
+    assert stale_order.status_code in (401, 403)
+
+    # 7. the merchant's channel token still opens a fresh connection
+    fresh = _redeem(client, done["token"], "pytest-disconnect-0002")
+    assert fresh["pairwise_connection_id"] != pairwise
+    assert client.get("/api/v1/business/mine",
+                      headers=fresh["headers"]).status_code == 200
+
+    # 8. the new rows did not open the append-only audit to edits
+    with pytest.raises(Exception):
+        gateway.db.execute("UPDATE biz_audit SET action = 'edited'")
+
+
+def test_disconnect_requires_the_pairs_own_session(business_gateway):
+    client = business_gateway["client"]
+    root = business_gateway["root"]
+    gateway = business_gateway["gateway"]
+
+    merchant = _create_merchant(client, root, display_name="Acme Doors",
+                                industry="service", routing_mode="bot_first")
+    done = _complete(client, root, merchant["merchant_id"])
+    alice = _redeem(client, done["token"], "pytest-alice-gate-0001")
+    bob = _redeem(client, done["token"], "pytest-bob-gate-0001")
+
+    # no token at all
+    bare = client.post("/api/v1/business/connect/disconnect")
+    assert bare.status_code == 401
+    assert bare.json()["error"] == "business_session_required"
+    # only half of the pair
+    half = client.post(
+        "/api/v1/business/connect/disconnect",
+        headers={"X-Business-Pairwise": alice["pairwise_connection_id"]})
+    assert half.status_code == 401
+    assert half.json()["error"] == "business_session_required"
+    # a forged token against a real pairwise id
+    forged = client.post(
+        "/api/v1/business/connect/disconnect",
+        headers={"X-Business-Pairwise": alice["pairwise_connection_id"],
+                 "X-Business-Session": "bcs_forged"})
+    assert forged.status_code == 401
+    assert forged.json()["error"] == "business_session_invalid"
+
+    # Alice's valid token aimed at Bob's pairwise id: 403, and neither side
+    # changes — the handler acts on the token's own pair or not at all.
+    cross = client.post(
+        "/api/v1/business/connect/disconnect",
+        headers={"X-Business-Pairwise": bob["pairwise_connection_id"],
+                 "X-Business-Session": alice["session_token"]})
+    assert cross.status_code == 403
+    assert cross.json()["error"] == "business_session_scope_mismatch"
+    assert client.get("/api/v1/business/mine",
+                      headers=alice["headers"]).status_code == 200
+    assert client.get("/api/v1/business/mine",
+                      headers=bob["headers"]).status_code == 200
+
+    # a non-string reason and a malformed body are refused before any mutation
+    bad_reason = client.post(
+        "/api/v1/business/connect/disconnect", headers=bob["headers"],
+        json={"reason": 7})
+    assert bad_reason.status_code == 400
+    assert bad_reason.json()["error"] == "invalid_disconnect_reason"
+    malformed = client.post(
+        "/api/v1/business/connect/disconnect",
+        headers={"X-Business-Pairwise": bob["pairwise_connection_id"],
+                 "X-Business-Session": bob["session_token"]},
+        content=b"{not-json")
+    assert malformed.status_code == 400
+    assert malformed.json()["error"] == "invalid_json"
+    assert client.get("/api/v1/business/mine",
+                      headers=bob["headers"]).status_code == 200
+
+    # no body at all is the documented empty JSON object
+    empty = client.post("/api/v1/business/connect/disconnect",
+                        headers=alice["headers"])
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["status"] == "revoked"
+    assert empty.json()["reason"] == ""
+
+    # the failed attempts wrote no disconnect event; the successful one wrote one
+    assert len(gateway.db.query(
+        "SELECT * FROM biz_audit"
+        " WHERE action = 'business_customer_disconnected'")) == 1

@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 ```
 
 The first boot is the zero-config bootstrap: it mints the admin token, the vault master
-key, the business signing seed and the v12 SQLite database under `POPOPX_DATA_DIR`
+key, the business signing seed and the v13 SQLite database under `POPOPX_DATA_DIR`
 (`~/.popopx` by default; files `0600`, directory `0700`) and prints the admin token exactly
 once. Open `http://127.0.0.1:8080/#business` — the three-step free onboarding wizard seeds
 one of eight industry templates, publishes a signed identity card and a
@@ -104,7 +104,7 @@ popopx-service-suite/
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
   run 72 of the 75 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4323 checks across 72 groups** figure below is, and it is
+  as `SKIPPED` — that is what the **4342 checks across 72 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1137,7 +1137,7 @@ command, legacy crash window, no downgrade path, the manual key ceremony) live i
 
 ## API overview
 
-354 routes. The 284 declared in this file's tree are printed by
+355 routes. The 285 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1182,14 +1182,18 @@ support/task, file submission and the HMAC-signed ERP inbound) and twenty-eight 
 routes (onboarding, merchants and their completion/update/templates, catalog read/write
 plus sync and item update, slots, knowledge base, orders read/transition/external id,
 deliveries and ERP configure/flush, AI task list/approve/complete, after-sales list,
-ticket update/refund, overview and the two sandbox doors). Sixty-one routes are public: the two catalog
+ticket update/refund, overview and the two sandbox doors). The customer-disconnect batch
+adds one public customer route, `POST /api/v1/business/connect/disconnect`: the session
+holder revokes its own consents, session tokens and entitlements in one step, a retry
+answers an idempotent `200` receipt, and exactly one hash-chained
+`business_customer_disconnected` event is appended. Sixty-two routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
 with the provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
 reads — identity card, directory, plans — public subscribe, the payment webhook, and the
 signature-verified entitlement verify, credential verify and credential public key), and the
 other five are pages, health, and the device-signed and workflow-token entries. The
-twenty-four business customer routes replace the admin token with the pairwise/session
+twenty-five business customer routes replace the admin token with the pairwise/session
 header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
 merchant's HMAC key); the twenty-eight business admin routes follow the usual token rule.
 
@@ -1311,12 +1315,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-12
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4323 checks across 72 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4342 checks across 72 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4605 checks across 75 groups**, and the
+`gateway/requirements.txt` installed measures **4624 checks across 75 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1331,7 +1335,7 @@ with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
-`4323 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4605`. The Phase 2.5 batch adds the
+`4342 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4624`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1345,13 +1349,17 @@ default (5), and the two new documented numeric defaults; none need a wheel. The
 batch adds the same 260 checks to both tiers: `app.bootstrap` 21 and ten `business.*`
 groups — signing 11, cards 25, consents 19, merchants 31, commerce 31, workflows 24,
 ai_services 19, service_management 19, erp_bridge 28, engine 28 (235) — plus 4 config
-checks; none need a wheel. The protocol
+checks; none need a wheel. The customer-disconnect batch adds the same 19 checks to both
+tiers: `business.consents` 19→34 (revoked-reason persistence on the consent row, hash-chained
+consent and disconnect events with a forged-link control, and an idempotent replay receipt)
+and `business.merchants` 31→35 (`resolve_session` reads a revoked row for the replay, refuses
+a forged token with 401 and a foreign pairwise with 403); none need a wheel. The protocol
 layer is the same
 317 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-12-12 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4605 checks across 75 groups, exit 0** with the wheels installed
-and **4323 / 72** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+3.9.6 (fastapi 0.128.8): **4624 checks across 75 groups, exit 0** with the wheels installed
+and **4342 / 72** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
 `updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
@@ -1528,8 +1536,8 @@ apply 202) are exercised at the API level.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, no SKIPPED (4605 here)
-../.venv/bin/python -m pytest                                # 335 passed across 25 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 4
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, no SKIPPED (4624 here)
+../.venv/bin/python -m pytest                                # 337 passed across 25 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 6
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1539,11 +1547,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4605 checks passed across 75 groups` with no
-  `group(s) skipped`, and pytest `335 passed`.
+  requires the self-test line `4624 checks passed across 75 groups` with no
+  `group(s) skipped`, and pytest `337 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4323 checks passed across 72 groups` with exactly 3 named SKIPPED groups
+  `4342 checks passed across 72 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).
