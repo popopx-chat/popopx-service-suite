@@ -203,6 +203,7 @@ from marketplace import store as catalog_store
 from app.vault import SecretBox, VaultError, vault_for
 from app.pap import PapError, PapService
 from app.pap.transport import pinned_fetcher as pap_pinned_fetcher
+from business.engine import BusinessSuite
 from suite.adapters import AdapterSupervisor
 from suite.channel import ChannelManager
 from suite.credentials import CredentialIssuer
@@ -3386,6 +3387,26 @@ class Gateway:
              ["node.compute", "node.storage", "node.relay"]),
         ):
             self.suite_identity.register_builtin(_suite_service, _suite_name, _suite_caps)
+        # Business Commerce & Workflow (schema v12): merchants, signed cards,
+        # catalog/cart/orders, bookings/quotes/files, AI support, after-sales
+        # and the ERP bridge. Entitlements and metering are the same engines the
+        # suite issued, so a digital order settles where the rest of the suite
+        # already accounts for it. The signing seed comes from zero-config or
+        # POPOPX_BUSINESS_SIGNING_KEY; empty derives it from the admin token so
+        # cards stay verifiable across restarts on a hand-configured gateway.
+        self.business = BusinessSuite(
+            self.db,
+            signing_seed=config.business_signing_key or hashlib.sha256(
+                b"popopx.business.signing.v1\n"
+                + config.admin_token.encode("utf-8")
+            ).digest(),
+            entitlements=self.suite_entitlements,
+            metering=self.suite_metering,
+            adapters=self.suite_adapters,
+            vault=vault_for(config.vault_key, config.vault_keys_old),
+            subscriptions=self.suite_subscriptions,
+            identity=self.suite_identity,
+        )
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
@@ -6988,6 +7009,485 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         started = gw.updater.start_apply(trigger="manual")
         return JSONResponse(started, status_code=202)
 
+    # ── Business Commerce & Workflow ────────────────────────────────────────
+    # Customer doors authenticate with the pairwise session token minted by
+    # `/connect/redeem`; the gateway never sees a phone number, email or global
+    # user id, and every query is scoped by that pairwise id plus an active
+    # consent. Admin doors stay behind `admin_required` and drive the console
+    # wizard, catalog, orders, after-sales, AI tasks and the sandbox.
+
+    def business_session(request: Request) -> "Tuple[str, Dict[str, Any]]":
+        pairwise = str(request.headers.get("X-Business-Pairwise") or "").strip()
+        session = str(request.headers.get("X-Business-Session") or "").strip()
+        if not pairwise or not session:
+            raise GatewayError(
+                401, "business_session_required",
+                "send X-Business-Pairwise and X-Business-Session from /connect/redeem")
+        if not gw.business.merchants.verify_session(pairwise, session):
+            raise GatewayError(
+                401, "business_session_invalid",
+                "the pairwise session is revoked or does not belong to this connection")
+        hint = str(request.headers.get("X-Business-Merchant") or "").strip()
+        merchant = gw.business.merchants.merchant_for_pairwise(pairwise, hint or None)
+        return pairwise, merchant
+
+    def business_order_owned(pairwise: str, order_id: str) -> Dict[str, Any]:
+        order = gw.business.commerce.get_order(order_id)
+        if order["pairwise_connection_id"] != pairwise:
+            raise GatewayError(403, "order_not_yours",
+                               "order %r does not belong to this connection" % order_id)
+        return order
+
+    @app.post("/api/v1/business/connect/redeem")
+    async def business_connect_redeem(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        redeemed = gw.business.merchants.redeem(
+            str(body.get("token") or ""), str(body.get("client_nonce") or ""))
+        return {"ok": True, **redeemed}
+
+    @app.get("/api/v1/business/merchant")
+    async def business_merchant(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        return {"ok": True, "merchant": merchant,
+                "card": gw.business.merchants.identity_card(merchant["merchant_id"]),
+                "pairwise_connection_id": pairwise}
+
+    @app.get("/api/v1/business/catalog")
+    async def business_catalog(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        return {"ok": True, **gw.business.commerce.catalog_cards(
+            pairwise, merchant["merchant_id"])}
+
+    @app.post("/api/v1/business/cart")
+    async def business_cart(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        cart = gw.business.commerce.put_cart(
+            pairwise, body.get("items"), merchant_id=merchant["merchant_id"])
+        return {"ok": True, "cart": cart}
+
+    @app.post("/api/v1/business/orders")
+    async def business_order_place(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        order = gw.business.commerce.place_order(
+            pairwise, cart_id=str(body.get("cart_id") or ""),
+            merchant_id=merchant["merchant_id"],
+            delivery_address=body.get("delivery_address"),
+            vault=gw.business.vault)
+        return {"ok": True, "order": order,
+                "card": gw.business.commerce.order_card(order)}
+
+    @app.get("/api/v1/business/orders")
+    async def business_orders(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        orders = gw.business.commerce.orders_for_pairwise(pairwise)
+        return {"ok": True, "orders": orders,
+                "cards": [gw.business.commerce.order_card(order) for order in orders]}
+
+    @app.post("/api/v1/business/orders/confirm")
+    async def business_order_confirm(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        order = business_order_owned(pairwise, str(body.get("order_id") or ""))
+        confirmed = gw.business.commerce.confirm_order(order["order_id"], pairwise)
+        return {"ok": True, "order": confirmed,
+                "card": gw.business.commerce.order_card(confirmed)}
+
+    @app.post("/api/v1/business/orders/cancel")
+    async def business_order_cancel(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        order = business_order_owned(pairwise, str(body.get("order_id") or ""))
+        cancelled = gw.business.commerce.transition_order(
+            order["order_id"], "cancelled", actor="customer")
+        return {"ok": True, "order": cancelled,
+                "card": gw.business.commerce.order_card(cancelled)}
+
+    @app.get("/api/v1/business/bookings/slots")
+    async def business_booking_slots(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        item_id = str(request.query_params.get("item_id") or "").strip()
+        return {"ok": True, **gw.business.workflows.slot_cards(
+            pairwise, merchant_id=merchant["merchant_id"],
+            item_id=item_id or None)}
+
+    @app.post("/api/v1/business/bookings")
+    async def business_book(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        booking = gw.business.workflows.book(
+            pairwise, str(body.get("slot_id") or ""),
+            merchant_id=merchant["merchant_id"])
+        return {"ok": True, "booking": booking,
+                "card": gw.business.workflows.workflow_card(booking)}
+
+    @app.post("/api/v1/business/bookings/cancel")
+    async def business_booking_cancel(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        cancelled = gw.business.workflows.cancel(
+            str(body.get("workflow_id") or ""), pairwise)
+        return {"ok": True, "booking": cancelled,
+                "card": gw.business.workflows.workflow_card(cancelled)}
+
+    @app.post("/api/v1/business/bookings/reschedule")
+    async def business_booking_reschedule(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        moved = gw.business.workflows.reschedule(
+            str(body.get("workflow_id") or ""), pairwise,
+            str(body.get("slot_id") or ""))
+        return {"ok": True, "booking": moved,
+                "card": gw.business.workflows.workflow_card(moved)}
+
+    @app.post("/api/v1/business/quotes")
+    async def business_quote(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        quote = gw.business.workflows.create_quote(
+            pairwise, str(body.get("item_id") or ""),
+            note=str(body.get("note") or ""), merchant_id=merchant["merchant_id"])
+        return {"ok": True, "quote": quote,
+                "card": gw.business.workflows.workflow_card(quote)}
+
+    @app.post("/api/v1/business/quotes/decide")
+    async def business_quote_decide(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        decided = gw.business.workflows.decide(
+            str(body.get("workflow_id") or ""), pairwise,
+            approve=bool(body.get("approve")), note=str(body.get("note") or ""))
+        return {"ok": True, "workflow": decided,
+                "card": gw.business.workflows.workflow_card(decided)}
+
+    @app.get("/api/v1/business/workflows")
+    async def business_workflows(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        return {"ok": True, "workflows":
+                gw.business.workflows.workflows_for_pairwise(pairwise)}
+
+    @app.post("/api/v1/business/files")
+    async def business_file_submit(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        submitted = gw.business.workflows.submit_file(
+            pairwise, filename=str(body.get("filename") or ""),
+            digest=str(body.get("digest") or ""),
+            size_bytes=body.get("size_bytes"),
+            xftp_path=str(body.get("xftp_path") or ""),
+            order_id=str(body.get("order_id") or ""),
+            workflow_id=str(body.get("workflow_id") or ""))
+        return {"ok": True, **submitted}
+
+    @app.get("/api/v1/business/after-sales")
+    async def business_after_sales_list(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        tickets = gw.business.service_management.my_tickets(pairwise)
+        return {"ok": True, "tickets": tickets}
+
+    @app.post("/api/v1/business/after-sales")
+    async def business_after_sales_open(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        ticket = gw.business.service_management.create_ticket(
+            pairwise, kind=str(body.get("kind") or ""),
+            reason=str(body.get("reason") or ""),
+            order_id=str(body.get("order_id") or ""),
+            merchant_id=merchant["merchant_id"])
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.post("/api/v1/business/after-sales/cancel")
+    async def business_after_sales_cancel(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        ticket = gw.business.service_management.cancel_ticket(
+            str(body.get("ticket_id") or ""), pairwise)
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.get("/api/v1/business/after-sales/progress")
+    async def business_after_sales_progress(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        ticket = gw.business.service_management.ticket_for_pairwise(
+            str(request.query_params.get("ticket_id") or ""), pairwise)
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.post("/api/v1/business/ai/support")
+    async def business_ai_support(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.ai.support(
+            pairwise, str(body.get("message") or ""),
+            merchant_id=merchant["merchant_id"])}
+
+    @app.get("/api/v1/business/ai/task")
+    async def business_ai_task(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        task = gw.business.ai.task_for_pairwise(
+            str(request.query_params.get("task_id") or ""), pairwise)
+        return {"ok": True, "task": task,
+                "card": gw.business.ai.task_card(merchant, task)}
+
+    @app.get("/api/v1/business/mine")
+    async def business_mine(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        return {"ok": True, **gw.business.my_services(pairwise)}
+
+    @app.post("/api/v1/business/erp/inbound/{merchant_id}")
+    async def business_erp_inbound(merchant_id: str, request: Request) -> Dict[str, Any]:
+        try:
+            raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        except BodyTooLarge:
+            raise GatewayError(413, "body_too_large",
+                               "an ERP callback may not exceed %d bytes"
+                               % BODY_LIMIT_WEBHOOK) from None
+        signature = str(request.headers.get("X-Popopx-Signature") or "")
+        return {"ok": True, **gw.business.erp.handle_inbound(
+            merchant_id, raw, signature)}
+
+    # ── Business admin: wizard, catalog, orders, ERP, sandbox ──────────────
+
+    @app.get("/api/v1/admin/business/overview")
+    async def business_admin_overview(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.overview()}
+
+    @app.get("/api/v1/admin/business/onboarding")
+    async def business_admin_onboarding(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.onboarding_status()}
+
+    @app.post("/api/v1/admin/business/merchants")
+    async def business_admin_merchant_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True,
+                "merchant": gw.business.create_merchant(body)}
+
+    @app.get("/api/v1/admin/business/merchants")
+    async def business_admin_merchants(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        industry = str(request.query_params.get("industry") or "").strip()
+        merchants = gw.business.merchants.list(industry=industry or None)
+        return {"ok": True, "merchants": merchants}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}")
+    async def business_admin_merchant(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        merchant = gw.business.merchants.get(merchant_id)
+        return {"ok": True, "merchant": merchant,
+                "card": gw.business.merchants.identity_card(merchant["merchant_id"])}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/complete")
+    async def business_admin_merchant_complete(request: Request,
+                                               merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.complete_merchant(merchant_id)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/update")
+    async def business_admin_merchant_update(request: Request,
+                                             merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        fields = {key: body[key] for key in
+                  ("display_name", "description", "routing_mode", "availability",
+                   "welcome_message") if key in body}
+        return {"ok": True, "merchant": gw.business.merchants.update(
+            merchant_id, **fields)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/templates")
+    async def business_admin_merchant_template(request: Request,
+                                               merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        industry = str(body.get("industry") or "").strip() or None
+        return {"ok": True, **gw.business.merchants.apply_template(
+            merchant_id, industry)}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/catalog")
+    async def business_admin_catalog(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "items": gw.business.commerce.list_items(
+            merchant_id, limit=500)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/catalog")
+    async def business_admin_catalog_create(request: Request,
+                                            merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "item": gw.business.commerce.create_item(
+            merchant_id, body)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/catalog/sync")
+    async def business_admin_catalog_sync(request: Request,
+                                          merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.commerce.sync_items(
+            merchant_id, body.get("items"))}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/catalog/{item_id}")
+    async def business_admin_catalog_update(request: Request, merchant_id: str,
+                                            item_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "item": gw.business.commerce.update_item(
+            merchant_id, item_id, body)}
+
+    @app.get("/api/v1/admin/business/orders")
+    async def business_admin_orders(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        merchant_id = str(request.query_params.get("merchant_id") or "").strip()
+        state = str(request.query_params.get("state") or "").strip()
+        return {"ok": True, "orders": gw.business.commerce.list_orders(
+            merchant_id=merchant_id or None, state=state or None, limit=500)}
+
+    @app.post("/api/v1/admin/business/orders/{order_id}/transition")
+    async def business_admin_order_transition(request: Request,
+                                              order_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        order = gw.business.commerce.transition_order(
+            order_id, str(body.get("state") or ""), actor="merchant",
+            detail=body.get("detail") if isinstance(body.get("detail"), dict) else None)
+        return {"ok": True, "order": order,
+                "card": gw.business.commerce.order_card(order)}
+
+    @app.post("/api/v1/admin/business/orders/{order_id}/external")
+    async def business_admin_order_external(request: Request,
+                                            order_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        order = gw.business.commerce.set_external_order(
+            order_id, str(body.get("external_order_id") or ""))
+        return {"ok": True, "order": order}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/erp")
+    async def business_admin_erp_configure(request: Request,
+                                           merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.erp.configure(
+            merchant_id, webhook_url=str(body.get("webhook_url") or ""),
+            enabled=bool(body.get("enabled", True)))}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/erp/flush")
+    async def business_admin_erp_flush(request: Request,
+                                       merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.erp.flush(
+            gw.business.merchants.get(merchant_id)["merchant_id"])}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/deliveries")
+    async def business_admin_deliveries(request: Request,
+                                        merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        merchant = gw.business.merchants.get(merchant_id)
+        return {"ok": True, "deliveries": gw.business.erp.list_deliveries(
+            merchant_id=merchant["merchant_id"],
+            direction=str(request.query_params.get("direction") or "") or None,
+            status=str(request.query_params.get("status") or "") or None,
+            limit=500)}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/after-sales")
+    async def business_admin_tickets(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        merchant = gw.business.merchants.get(merchant_id)
+        return {"ok": True, "tickets": gw.business.service_management.list_tickets(
+            merchant_id=merchant["merchant_id"],
+            state=str(request.query_params.get("state") or "") or None,
+            limit=500)}
+
+    @app.post("/api/v1/admin/business/after-sales/{ticket_id}/update")
+    async def business_admin_ticket_update(request: Request,
+                                           ticket_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        resolution = body.get("resolution")
+        ticket = gw.business.service_management.update_ticket(
+            ticket_id, str(body.get("state") or ""),
+            resolution=resolution if isinstance(resolution, dict) else None)
+        merchant = gw.business.merchants.get(ticket["merchant_id"])
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.post("/api/v1/admin/business/after-sales/{ticket_id}/refund")
+    async def business_admin_refund_complete(request: Request,
+                                             ticket_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        ticket = gw.business.service_management.get_ticket(ticket_id)
+        if not ticket["order_id"]:
+            raise bad_request("ticket_has_no_order",
+                              "a refund completion needs a ticket bound to an order")
+        return {"ok": True, **gw.business.service_management.complete_refund(
+            ticket["order_id"])}
+
+    @app.get("/api/v1/admin/business/ai/tasks")
+    async def business_admin_ai_tasks(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        merchant_id = str(request.query_params.get("merchant_id") or "").strip()
+        state = str(request.query_params.get("state") or "").strip()
+        return {"ok": True, "tasks": gw.business.ai.list_tasks(
+            merchant_id=merchant_id or None, state=state or None, limit=500)}
+
+    @app.post("/api/v1/admin/business/ai/tasks/{task_id}/approve")
+    async def business_admin_ai_approve(request: Request,
+                                        task_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        task = gw.business.ai.approve_task(task_id)
+        merchant = gw.business.merchants.get(task["merchant_id"])
+        return {"ok": True, "task": task,
+                "card": gw.business.ai.task_card(merchant, task)}
+
+    @app.post("/api/v1/admin/business/ai/tasks/{task_id}/complete")
+    async def business_admin_ai_complete(request: Request,
+                                         task_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        result = body.get("result")
+        task = gw.business.ai.complete_task(
+            task_id, ok=bool(body.get("ok", True)),
+            result=result if isinstance(result, dict) else {})
+        merchant = gw.business.merchants.get(task["merchant_id"])
+        return {"ok": True, "task": task,
+                "card": gw.business.ai.task_card(merchant, task)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/kb")
+    async def business_admin_kb(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "doc": gw.business.ai.add_kb(
+            merchant_id, title=str(body.get("title") or ""),
+            body=str(body.get("body") or ""))}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/slots")
+    async def business_admin_slots(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.workflows.publish_slots(
+            merchant_id, body.get("slots"))}
+
+    @app.get("/api/v1/admin/business/sandbox/{merchant_id}/start")
+    async def business_admin_sandbox_start(request: Request,
+                                           merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.sandbox_start(merchant_id)}
+
+    @app.post("/api/v1/admin/business/sandbox/{merchant_id}/step")
+    async def business_admin_sandbox_step(request: Request,
+                                          merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.sandbox_step(
+            merchant_id, str(body.get("step") or ""),
+            pairwise_connection_id=str(body.get("pairwise_connection_id") or ""),
+            item_id=str(body.get("item_id") or ""),
+            slot_id=str(body.get("slot_id") or ""),
+            message=str(body.get("message") or ""))}
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -7061,6 +7561,36 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("POST", "/api/v1/suite/entitlements/verify"),
         ("POST", "/api/v1/suite/credentials/verify"),
         ("GET", "/api/v1/suite/credentials/public-key"),
+        # Business Commerce & Workflow customer doors: redeem exchanges a
+        # scanned channel token for a pairwise session; every other path is
+        # authenticated by that session plus an active per-merchant consent,
+        # and scoped by the pairwise id so no global customer identity exists.
+        ("POST", "/api/v1/business/connect/redeem"),
+        ("GET", "/api/v1/business/merchant"),
+        ("GET", "/api/v1/business/catalog"),
+        ("POST", "/api/v1/business/cart"),
+        ("POST", "/api/v1/business/orders"),
+        ("GET", "/api/v1/business/orders"),
+        ("POST", "/api/v1/business/orders/confirm"),
+        ("POST", "/api/v1/business/orders/cancel"),
+        ("GET", "/api/v1/business/bookings/slots"),
+        ("POST", "/api/v1/business/bookings"),
+        ("POST", "/api/v1/business/bookings/cancel"),
+        ("POST", "/api/v1/business/bookings/reschedule"),
+        ("POST", "/api/v1/business/quotes"),
+        ("POST", "/api/v1/business/quotes/decide"),
+        ("GET", "/api/v1/business/workflows"),
+        ("POST", "/api/v1/business/files"),
+        ("GET", "/api/v1/business/after-sales"),
+        ("POST", "/api/v1/business/after-sales"),
+        ("POST", "/api/v1/business/after-sales/cancel"),
+        ("GET", "/api/v1/business/after-sales/progress"),
+        ("POST", "/api/v1/business/ai/support"),
+        ("GET", "/api/v1/business/ai/task"),
+        ("GET", "/api/v1/business/mine"),
+        # ERP callbacks authenticate with the per-merchant HMAC signature, not
+        # a bearer token; a forged signature is a 401 in the handler.
+        ("POST", "/api/v1/business/erp/inbound/{merchant_id}"),
     }
 )
 
@@ -9863,6 +10393,17 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "updater.manifest",
     "updater.audit",
     "updater.manager",
+    "app.bootstrap",
+    "business.signing",
+    "business.cards",
+    "business.consents",
+    "business.merchants",
+    "business.commerce",
+    "business.workflows",
+    "business.ai_services",
+    "business.service_management",
+    "business.erp_bridge",
+    "business.engine",
 )
 
 
@@ -10116,6 +10657,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.gateway_host = args.host
     if args.port:
         config.gateway_port = int(args.port)
+        if config.zero_config.get("public_base_url_generated"):
+            config.public_base_url = "http://127.0.0.1:%d" % config.gateway_port
+    if config.zero_config:
+        if config.zero_config.get("admin_token_generated"):
+            # The one time this secret is ever written to a log. The file is
+            # 0600 and the next boot stays quiet; an operator who loses this
+            # line reads the file, not the logs.
+            sys.stdout.write(
+                "POPOPX zero-config admin token (shown once): %s\n"
+                % config.admin_token)
+        sys.stdout.write(
+            "POPOPX zero-config data: %s (generated: %s)\n"
+            % (config.zero_config["data_dir"],
+               ", ".join(config.zero_config["generated"]) or "nothing"))
+        sys.stdout.write(
+            "POPOPX console: %s/\n" % config.public_base_url.rstrip("/"))
+        # A redirected stdout (docker logs, systemd journal, nohup) buffers;
+        # the token must reach the log before the long-running server starts,
+        # not when the process finally exits.
+        sys.stdout.flush()
 
     # Printed before the import that can fail: when a deployment has no uvicorn
     # wheel — the exact state of a machine right after the installer synced the

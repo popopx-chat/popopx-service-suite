@@ -48,6 +48,8 @@ COPY app ./app
 COPY presets ./presets
 COPY marketplace ./marketplace
 COPY security ./security
+COPY suite ./suite
+COPY business ./business
 
 # The SQLite file, the Ed25519 key material and the voucher store all live
 # here; compose mounts a volume on it. 0750 on purpose: other users of a shared
@@ -58,6 +60,7 @@ RUN mkdir -p /var/lib/popopx-service-suite \
 USER popopx
 
 ENV POPOPX_DB_PATH=/var/lib/popopx-service-suite/gateway.db \
+    POPOPX_DATA_DIR=/var/lib/popopx-service-suite \
     POPOPX_GATEWAY_HOST=0.0.0.0 \
     POPOPX_GATEWAY_PORT=8080
 

@@ -68,7 +68,7 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
 #: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
 #: display name and status columns; existing rows read as push/active.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -2019,6 +2019,263 @@ BEFORE DELETE ON ledger_refund_records
 BEGIN
     SELECT RAISE(ABORT, 'ledger_refund_records is append-only');
 END;
+
+-- ── Business Commerce & Workflow (schema v12) ──────────────────────────────
+-- One merchant row per storefront; `service_id` is the public identity the
+-- connection URI names. Customers never get a row: every customer-facing fact
+-- hangs off an opaque pairwise_connection_id.
+CREATE TABLE IF NOT EXISTS biz_merchants (
+    merchant_id         TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL UNIQUE,
+    display_name        TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    industry            TEXT NOT NULL,
+    routing_mode        TEXT NOT NULL DEFAULT 'bot_first'
+                        CHECK (routing_mode IN ('bot_first','human_only','hybrid')),
+    availability        TEXT NOT NULL DEFAULT 'online'
+                        CHECK (availability IN ('online','offline')),
+    onboarding_state    TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (onboarding_state IN ('draft','ready')),
+    certification_status TEXT NOT NULL DEFAULT 'self_declared'
+                        CHECK (certification_status IN ('self_declared','verified')),
+    service_public_key  TEXT NOT NULL DEFAULT '',
+    welcome_message     TEXT NOT NULL DEFAULT '',
+    erp_webhook_url     TEXT NOT NULL DEFAULT '',
+    erp_key_id          TEXT NOT NULL DEFAULT '',
+    erp_enabled         INTEGER NOT NULL DEFAULT 0,
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_merchants_industry ON biz_merchants(industry);
+
+CREATE TABLE IF NOT EXISTS biz_connection_tokens (
+    token_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    token_hash          TEXT NOT NULL UNIQUE,
+    token_prefix        TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'channel'
+                        CHECK (kind IN ('channel','session')),
+    pairwise_connection_id TEXT NOT NULL DEFAULT '',
+    scopes_json         TEXT NOT NULL DEFAULT '[]',
+    state               TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS biz_connection_tokens_merchant
+    ON biz_connection_tokens(merchant_id, state);
+CREATE INDEX IF NOT EXISTS biz_connection_tokens_pair
+    ON biz_connection_tokens(pairwise_connection_id, state);
+
+CREATE TABLE IF NOT EXISTS biz_catalog_items (
+    item_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    external_item_id    TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    fulfillment_type    TEXT NOT NULL
+                        CHECK (fulfillment_type IN ('physical_goods','local_service','digital_entitlement','ai_compute')),
+    price_minor         INTEGER NOT NULL DEFAULT 0,
+    currency            TEXT NOT NULL DEFAULT 'CNY',
+    credit_unit         TEXT NOT NULL DEFAULT '',
+    inventory           INTEGER NOT NULL DEFAULT 0,
+    sku                 TEXT NOT NULL DEFAULT '',
+    listing_state       TEXT NOT NULL DEFAULT 'listed'
+                        CHECK (listing_state IN ('listed','unlisted','archived')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    UNIQUE (merchant_id, external_item_id)
+);
+CREATE INDEX IF NOT EXISTS biz_catalog_items_merchant
+    ON biz_catalog_items(merchant_id, listing_state);
+
+CREATE TABLE IF NOT EXISTS biz_carts (
+    cart_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    items_json          TEXT NOT NULL DEFAULT '[]',
+    status              TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open','ordered','abandoned')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_carts_pair
+    ON biz_carts(pairwise_connection_id, merchant_id);
+
+CREATE TABLE IF NOT EXISTS biz_orders (
+    order_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    cart_id             TEXT NOT NULL DEFAULT '',
+    external_order_id   TEXT NOT NULL DEFAULT '',
+    state               TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (state IN ('draft','pending_confirmation','confirmed','processing','fulfilled','completed','cancelled','refund_requested','refunded')),
+    items_json          TEXT NOT NULL DEFAULT '[]',
+    total_minor         INTEGER NOT NULL DEFAULT 0,
+    currency            TEXT NOT NULL DEFAULT 'CNY',
+    delivery_address_sealed TEXT NOT NULL DEFAULT '',
+    consent_id          TEXT NOT NULL DEFAULT '',
+    erp_synced          INTEGER NOT NULL DEFAULT 0,
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_orders_pair
+    ON biz_orders(pairwise_connection_id, state);
+CREATE INDEX IF NOT EXISTS biz_orders_merchant
+    ON biz_orders(merchant_id, created_at_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS biz_orders_external
+    ON biz_orders(merchant_id, external_order_id) WHERE external_order_id <> '';
+
+CREATE TABLE IF NOT EXISTS biz_order_events (
+    event_pk            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            TEXT NOT NULL REFERENCES biz_orders(order_id) ON DELETE CASCADE,
+    from_state          TEXT NOT NULL,
+    to_state            TEXT NOT NULL,
+    actor               TEXT NOT NULL DEFAULT 'merchant',
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    ts_ms               INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS biz_booking_slots (
+    slot_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    item_id             TEXT NOT NULL DEFAULT '',
+    starts_at_ms        INTEGER NOT NULL,
+    ends_at_ms          INTEGER NOT NULL,
+    capacity            INTEGER NOT NULL DEFAULT 1,
+    booked              INTEGER NOT NULL DEFAULT 0,
+    state               TEXT NOT NULL DEFAULT 'open'
+                        CHECK (state IN ('open','full','cancelled')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_booking_slots_window
+    ON biz_booking_slots(merchant_id, starts_at_ms);
+
+CREATE TABLE IF NOT EXISTS biz_workflows (
+    workflow_id         TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('booking','quote','approval','file_submission')),
+    state               TEXT NOT NULL
+                        CHECK (state IN ('open','pending','approved','rejected','expired','cancelled','completed')),
+    subject_id          TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    attachments_json    TEXT NOT NULL DEFAULT '[]',
+    receipt_signature   TEXT NOT NULL DEFAULT '',
+    expires_at_ms       INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_workflows_pair
+    ON biz_workflows(pairwise_connection_id, kind);
+
+CREATE TABLE IF NOT EXISTS biz_after_sales (
+    ticket_id           TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('refund','exchange','repair','dispute')),
+    state               TEXT NOT NULL DEFAULT 'open'
+                        CHECK (state IN ('open','approved','rejected','resolved','cancelled')),
+    reason              TEXT NOT NULL DEFAULT '',
+    resolution_json     TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_after_sales_pair
+    ON biz_after_sales(pairwise_connection_id, state);
+
+CREATE TABLE IF NOT EXISTS biz_customer_consents (
+    consent_id          TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    scopes_json         TEXT NOT NULL DEFAULT '[]',
+    refs_json           TEXT NOT NULL DEFAULT '{}',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS biz_customer_consents_pair
+    ON biz_customer_consents(pairwise_connection_id, status);
+CREATE INDEX IF NOT EXISTS biz_customer_consents_merchant
+    ON biz_customer_consents(merchant_id, pairwise_connection_id, status);
+
+CREATE TABLE IF NOT EXISTS biz_webhook_deliveries (
+    delivery_id         TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    direction           TEXT NOT NULL CHECK (direction IN ('outbound','inbound')),
+    event_type          TEXT NOT NULL,
+    event_id            TEXT NOT NULL,
+    payload_json        TEXT NOT NULL DEFAULT '{}',
+    signature           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','delivering','delivered','failed','dead_letter','received','rejected')),
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    next_attempt_ms     INTEGER,
+    last_error          TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    UNIQUE (merchant_id, direction, event_id)
+);
+CREATE INDEX IF NOT EXISTS biz_webhook_deliveries_due
+    ON biz_webhook_deliveries(status, next_attempt_ms);
+
+CREATE TABLE IF NOT EXISTS biz_audit (
+    audit_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    merchant_id         TEXT NOT NULL,
+    subject_kind        TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS biz_audit_merchant
+    ON biz_audit(merchant_id, audit_id DESC);
+
+CREATE TABLE IF NOT EXISTS biz_kb_docs (
+    doc_id              TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    title               TEXT NOT NULL,
+    body                TEXT NOT NULL,
+    digest              TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_kb_docs_merchant ON biz_kb_docs(merchant_id);
+
+CREATE TABLE IF NOT EXISTS biz_ai_tasks (
+    task_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    adapter_id          TEXT NOT NULL DEFAULT 'bot_studio',
+    kind                TEXT NOT NULL DEFAULT 'support_reply',
+    prompt              TEXT NOT NULL DEFAULT '',
+    state               TEXT NOT NULL DEFAULT 'proposed'
+                        CHECK (state IN ('proposed','approved','dispatched','completed','failed','cancelled')),
+    approval_token_hash TEXT NOT NULL DEFAULT '',
+    progress_json       TEXT NOT NULL DEFAULT '{}',
+    result_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_ai_tasks_merchant ON biz_ai_tasks(merchant_id, state);
+
+CREATE TRIGGER IF NOT EXISTS biz_audit_no_update
+BEFORE UPDATE ON biz_audit
+BEGIN
+    SELECT RAISE(ABORT, 'biz_audit is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS biz_audit_no_delete
+BEFORE DELETE ON biz_audit
+BEGIN
+    SELECT RAISE(ABORT, 'biz_audit is append-only');
+END;
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -2850,6 +3107,24 @@ class Database:
                     raise
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 12:
+            # v12 is additive: `executescript(_DDL)` above already created the
+            # `biz_*` tables and triggers, so the step verifies the upgrade
+            # left every existing reference intact and records the version.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        "schema v12 migration left %d foreign key violation(s)"
+                        % len(violations)
+                    )
+                conn.execute("PRAGMA user_version=12")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     # ── queries ─────────────────────────────────────────────────────────────
 

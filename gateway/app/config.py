@@ -27,7 +27,9 @@ import stat
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
+
+from app.bootstrap import ZeroConfigError, resolve_zero_config
 
 __all__ = [
     "Config",
@@ -772,6 +774,14 @@ class Config:
     #: Hash-chained audit log path. Empty puts ``update-audit.jsonl`` next to
     #: the database.
     update_audit_log: str
+    #: Ed25519 seed for ``popopx.business.card.v1`` signing. Empty derives a
+    #: stable seed from the admin token, so cards verify across restarts even on
+    #: a gateway that never ran zero-config. Zero-config writes a 0600 file.
+    business_signing_key: str
+    #: What ``app.bootstrap`` did at load time: empty when the deployment was
+    #: already configured (the normal state), otherwise the data directory,
+    #: generated item names and the one-time admin-token flag. Never a secret.
+    zero_config: Dict[str, Any]
     log_level: str
     #: Every key present in the merged env source (file plus process). The
     #: runtime-config layer needs presence separately from value: an explicitly
@@ -836,6 +846,17 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     for key in _NODE_POOL_ENV_KEYS:
         if key in os.environ:
             source[key] = os.environ[key]
+
+    try:
+        zero_config = resolve_zero_config(source, root=root)
+    except ZeroConfigError as exc:
+        raise ConfigError(str(exc)) from None
+    if zero_config:
+        warnings.append(
+            "zero-config bootstrap in %s generated: %s (admin token printed once "
+            "in the boot log; secrets are 0600 files)"
+            % (zero_config["data_dir"],
+               ", ".join(zero_config["generated"]) or "nothing"))
 
     # ── required: authentication ────────────────────────────────────────────
     admin_token = _as_str(source, _ENV_PREFIX + "ADMIN_TOKEN")
@@ -1059,6 +1080,8 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             source, _ENV_PREFIX + "UPDATE_HEALTH_TIMEOUT_SECONDS", 30, minimum=5, maximum=3600
         ),
         update_audit_log=_as_str(source, _ENV_PREFIX + "UPDATE_AUDIT_LOG"),
+        business_signing_key=_as_str(source, _ENV_PREFIX + "BUSINESS_SIGNING_KEY"),
+        zero_config=zero_config,
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,
@@ -1335,14 +1358,36 @@ def self_test() -> List[str]:
     check("a_clean_deployment_loads", clean.service_id == "popopx.official")
     check("a_clean_deployment_produces_no_warnings", clean.warnings == [])
     check("the_admin_token_is_taken_verbatim", load({"POPOPX_ADMIN_TOKEN": " " + "u" * 30 + " "}).admin_token == "u" * 30)
-    check("a_missing_admin_token_refuses_to_load", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: load({"POPOPX_ADMIN_TOKEN": None})))
+    check("a_missing_admin_token_refuses_to_load", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: load({"POPOPX_ADMIN_TOKEN": None, "POPOPX_ZERO_CONFIG": "off"})))
     check("a_short_admin_token_names_the_length_rule", "<24 chars" in refusal("<24 chars", lambda: load({"POPOPX_ADMIN_TOKEN": "x" * 23})))
-    check("the_token_refusal_hands_over_the_generator", "openssl rand -hex 32" in refusal("openssl rand -hex 32", lambda: load({"POPOPX_ADMIN_TOKEN": ""})))
+    check("the_token_refusal_hands_over_the_generator", "openssl rand -hex 32" in refusal("openssl rand -hex 32", lambda: load({"POPOPX_ADMIN_TOKEN": "", "POPOPX_ZERO_CONFIG": "off"})))
     check("a_random_twenty_four_character_token_is_enough", load({"POPOPX_ADMIN_TOKEN": "a" * 24}).admin_token == "a" * 24)
     for placeholder in ("change-me", "ChangeMe", "SECRET", "popopx", "Admin", "password", "example"):
         name = "the_template_token_%s_is_refused" % placeholder.lower()
         check(name, "example value" in refusal("example value", lambda placeholder=placeholder: load({"POPOPX_ADMIN_TOKEN": placeholder})))
-    check("a_blank_public_base_url_names_the_launcher_that_needs_it", "PopopxH5Launcher" in refusal("PopopxH5Launcher", lambda: load({"POPOPX_PUBLIC_BASE_URL": None})))
+    check("a_blank_public_base_url_names_the_launcher_that_needs_it", "PopopxH5Launcher" in refusal("PopopxH5Launcher", lambda: load({"POPOPX_PUBLIC_BASE_URL": None, "POPOPX_ZERO_CONFIG": "off"})))
+    zero_dir = tmp / "zero-config-boot"
+    bootstrapped = load({"POPOPX_ADMIN_TOKEN": None, "POPOPX_PUBLIC_BASE_URL": None,
+                         "POPOPX_DATA_DIR": str(zero_dir)})
+    check("an_unconfigured_development_gateway_bootstraps_instead_of_refusing",
+          len(bootstrapped.admin_token) == 64
+          and bootstrapped.public_base_url == "http://127.0.0.1:8080"
+          and Path(bootstrapped.db_path) == zero_dir / "gateway.db")
+    check("the_bootstrap_only_writes_inside_the_named_data_dir",
+          bootstrapped.zero_config != {}
+          and all(Path(path).parent == zero_dir
+                  for path in bootstrapped.zero_config["files"].values()))
+    prod_dir = tmp / "production-zero-config"
+    check("production_never_bootstraps_implicitly",
+          "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: load({
+              "POPOPX_ADMIN_TOKEN": None, "POPOPX_ENV": "production",
+              "POPOPX_DATA_DIR": str(prod_dir)}))
+          and not prod_dir.exists())
+    refuses("zero_config_on_in_production_is_refused_even_before_auth",
+            "POPOPX_ZERO_CONFIG=on is refused",
+            lambda: load({"POPOPX_ADMIN_TOKEN": None, "POPOPX_ENV": "production",
+                          "POPOPX_ZERO_CONFIG": "on",
+                          "POPOPX_DATA_DIR": str(tmp / "production-zero-on")}))
     check("a_schemeless_origin_is_refused_as_a_url_not_as_a_missing_one", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "eco.example.test"})))
     check("an_ftp_origin_is_refused", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "ftp://eco.example.test"})))
     check("an_origin_with_a_space_inside_is_refused", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test /x"})))
@@ -1603,10 +1648,20 @@ def self_test() -> List[str]:
 
     check("the_fallback_key_minimum_agrees_with_the_plugin_that_enforces_it", plugin_minimum == _MIN_FALLBACK_KEY_BYTES)
     read_keys = {"POPOPX_" + name for name in re.findall(r'_ENV_PREFIX \+ "([A-Z0-9_]+)"', Path(__file__).read_text(encoding="utf-8"))} | {"POPOPX_ENV_FILE"}
+    # The bootstrap path reads settings too (POPOPX_ZERO_CONFIG, POPOPX_DATA_DIR
+    # and the key-file overrides); a template that omits them turns the
+    # zero-config switch into folklore, so they join the same census.
+    read_keys |= {"POPOPX_" + name for name in re.findall(
+        r'_ENV_PREFIX \+ "([A-Z0-9_]+)"',
+        Path(__file__).with_name("bootstrap.py").read_text(encoding="utf-8"))}
     check("every_meter_env_key_is_documented", all("POPOPX_CP_" + attr.upper() in example_keys for _action, attr in METER_ACTIONS))
     check("every_setting_this_module_reads_is_documented", read_keys - example_keys == {"POPOPX_ENV_FILE"})
     check("env_example_documents_no_setting_this_module_ignores", example_keys - read_keys == {"POPOPX_NODE_IMAGE"})
-    check("the_example_file_cannot_be_loaded_as_a_config", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: isolate(example, None, True)))
+    # The template is allowed to boot a *development* gateway through
+    # zero-config (that is the point of `POPOPX_ZERO_CONFIG=auto`), but it must
+    # never be able to serve production: with `POPOPX_ENV=production` the
+    # bootstrap is a no-op and the empty admin token is still a refusal.
+    check("the_example_file_cannot_be_loaded_in_production", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: isolate(example, {"POPOPX_ENV": "production"}, True)))
     # The example file promises "values shown are the defaults". That is a
     # machine-checkable claim for every numeric setting: a config loaded with
     # the key *absent* must be indistinguishable from one loaded with the key
