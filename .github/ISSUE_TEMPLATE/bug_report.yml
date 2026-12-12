@@ -1,0 +1,81 @@
+name: Bug report
+description: Something in the Service Suite behaves differently than documented.
+title: "[bug] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities do not belong in a public issue.** Report them
+        privately through GitHub Security Advisories:
+        https://github.com/popopx-chat/popopx-service-suite/security/advisories/new
+
+        Before filing, check `GET /health/ready` (schema version), the
+        [production checklist](https://github.com/popopx-chat/popopx-service-suite/blob/main/docs/PRODUCTION_CHECKLIST.md)
+        and the troubleshooting table in `docs/EXAMPLES_AND_REJECT_CODES.md`.
+  - type: input
+    id: version
+    attributes:
+      label: Gateway version and commit
+      description: From `GET /healthz` (`version`) and `git rev-parse HEAD` of the checkout.
+      placeholder: "1.2.0 @ ff79fc09"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment form
+      options:
+        - Docker Compose (docker-compose.yml)
+        - Linux virtualenv + systemd
+        - macOS installer (install_macos.sh / launchd)
+        - Bare uvicorn / development checkout
+    validations:
+      required: true
+  - type: input
+    id: schema
+    attributes:
+      label: Schema version
+      description: From `GET /health/ready` → `schema_version` (e.g. 13).
+      placeholder: "13"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python and OS
+      placeholder: "Python 3.11.x, Ubuntu 24.04 / macOS 15"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence that shows the problem, including the exact request or console action.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or response bodies (secrets redacted)
+      description: >-
+        Remove admin tokens, vault keys, pxs_/pxa_/pxag_ tokens, pairing secrets and
+        any `.env` contents before pasting.
+      render: text
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: This report contains no secrets, tokens or `.env` contents.
+          required: true
+        - label: This is not a security vulnerability (those go to the private advisory link above).
+          required: true
+        - label: I re-read the production checklist and tracked docs for this behaviour.
+          required: false

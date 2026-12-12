@@ -1,7 +1,7 @@
 # DATABASE MIGRATION — POPOPX Service Suite
 
 - 数据库：单文件 SQLite（WAL，`isolation_level=None`，显式 `BEGIN IMMEDIATE`）。
-- 当前 schema 版本：`SCHEMA_VERSION = 11`（`gateway/app/database.py`）。
+- 当前 schema 版本：`SCHEMA_VERSION = 13`（`gateway/app/database.py`）。
 - 原则：**升级自动、密封显式、回滚靠备份**。任何写操作前先有已验证备份。
 
 ## 1. Schema 版本
@@ -19,9 +19,11 @@
 | 9 | 店铺商务表（`store_*`：资料、商品、库存、报价、订单、支付配置、目录与 MCP 审计等，见 `_DDL`） | 全部为新表/索引/触发器，本步只记书签 |
 | 10 | 四个 CHECK 词汇扩宽：商品种类、报价与订单履约、账本礼品卡种类 | 重建表搬迁（`foreign_keys=OFF` 在事务外，复制后 `foreign_key_check` 再 COMMIT） |
 | 11 | 账本 `kind` 词汇扩宽：`usage_reserve`/`usage_capture`/`usage_release`/`usage_refund` | 条件重建 `ledger_transactions`（旧表 SQL 缺 `usage_reserve` 才触发），append-only 触发器随重建恢复，复制后 `foreign_key_check` |
+| 12 | 商务套件表（`biz_*`：商户、卡片、同意、商务订单/预约/工作流/ERP 桥与审计等，见 `_DDL`） | 全部为新表/索引/触发器，本步只做 `foreign_key_check` 并记书签 |
+| 13 | `biz_customer_consents.revoked_reason`（客户自助断开时在同意行上记录原因） | `ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT ''`（`table_info` 守卫）；常量默认值不重写任何行 |
 
 每一步在**本步完成时**才写 `PRAGMA user_version=<本步版本>`，中途崩溃会从该步重入；
-v4 的列检测、v5–v7/v9 的 `IF NOT EXISTS` 与 v11 的词汇探测保证重启不会重复建对象/重复重建。
+v4/v13 的列检测、v5–v7/v9/v12 的 `IF NOT EXISTS` 与 v11 的词汇探测保证重启不会重复建对象/重复重建。
 v4 步骤明确写 `PRAGMA user_version=4`（此前直接跳到 `SCHEMA_VERSION`，跨多级升级会跳步）；
 v10/v11 的重建沿用 SQLite 官方表重建流程：外键执法在事务外关闭（事务内 PRAGMA 是 no-op），
 重建只改 CHECK 词汇，列值与账本哈希不变，哈希链在重建后原样通过 `verify_chain()`。
@@ -90,12 +92,14 @@ POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 
 ```bash
 DB=/var/lib/popopx-service-suite/gateway.db
-sqlite3 "$DB" 'PRAGMA user_version;'                 # 11
+sqlite3 "$DB" 'PRAGMA user_version;'                 # 13
 sqlite3 "$DB" 'PRAGMA integrity_check;'              # ok
 sqlite3 "$DB" 'PRAGMA table_info(outbox);' | grep -c claimed_at_ms   # 1
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='h5_auth_nonces';"  # 1
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name IN ('suite_entitlements','suite_usage_events','suite_channel_sessions');"  # 3（v11 起）
 sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name='ledger_transactions';" | grep -c usage_reserve  # 1
+sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='biz_customer_consents';"  # 1（v12 起）
+sqlite3 "$DB" 'PRAGMA table_info(biz_customer_consents);' | grep -c revoked_reason  # 1（v13 起）
 sqlite3 "$DB" 'PRAGMA journal_mode;'                 # wal
 ```
 

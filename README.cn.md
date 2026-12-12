@@ -41,9 +41,10 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 你可以自由使用、修改、再分发；AGPL-3.0 第 13 条的条件是：改了这个套件又通过网络给别人用，
 修改版源码要一并提供。
 
-**商标不在这份授权里。** `POPOPX` 名称、标识与 `popopx.chat` 域名归 POPOPX 所有——分发修改版请
-改名，不要以 POPOPX 的名义提供部署、服务或背书。`official_tools/` 里的示例密钥、`.env.example`
-里的示例 token 都是占位值，自托管前换成自己的。
+**商标不在这份授权里。** `POPOPX` 名称、标识、`popopx.chat` 域名与“POPOPX Service Suite”产品名
+归 POPOPX 所有——分发修改版请改名，不要以 POPOPX 的名义提供部署、服务或背书，也不要把分支
+说成官方产品。`official_tools/` 里的示例密钥、`.env.example` 里的示例 token 都是占位值，
+自托管前换成自己的。安全报告走 [`SECURITY.md`](SECURITY.md) 里的私密渠道，不要开公开 issue。
 
 ## 目录
 
@@ -915,7 +916,7 @@ Release——缺少 `POPOPX_RELEASE_SIGNING_KEY` Secret 时它上传**未签名*
 
 ## 接口一览
 
-355 条路由。本文件声明的 285 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+357 条路由。本文件声明的 287 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -950,13 +951,16 @@ root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名�
 列出/批准/完成、售后列表、工单更新/退款、总览与两个沙盒入口）。顾客断开批次再加一条公开
 路由 `POST /api/v1/business/connect/disconnect`：会话持有者一步吊销自己的同意、会话令牌与
 权益，重放得到幂等的 `200` 回执，并恰好多出一条哈希链式 `business_customer_disconnected`
-审计事件。公开路由共 62 条：
+审计事件。健康探针批次再加两条公开路由：`GET /health/live`（只证明进程/事件循环在应答，
+数据库坏了也不判失败）与 `GET /health/ready`（执行 SQLite `SELECT 1` 并核对代码期望的
+`user_version`，否则回 `503`）；Compose healthcheck 只拿前者当重启判据，后者给负载均衡摘流。
+公开路由共 64 条：
 两条目录
 `GET`，二十条店铺/联邦入口（匿名 pairwise 交易、一次性交付、厂商 HMAC 与自签名清单），
 本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
 Service Suite 的 8 个公开门（三个市场读：身份卡、目录、套餐；公开订阅；支付 webhook；
 以及签名校验的权益验签、凭证验签与凭证公钥），
-其余五条是页面、健康检查、设备签名与工作流令牌入口。另有 25 条业务顾客路由不用管理
+其余七条是页面、三个健康探针、设备签名与工作流令牌入口。另有 25 条业务顾客路由不用管理
 令牌，改用 `/api/v1/business/connect/redeem` 铸出的 pairwise/session 头对（ERP 入站改用
 商户 HMAC 密钥）；28 条业务管理路由照常走管理令牌。
 
@@ -973,7 +977,7 @@ Service Suite 的 8 个公开门（三个市场读：身份卡、目录、套餐
 路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
 控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
 一起发（`gateway/app/static/index.html:18618`–`:18620`），一个令牌不用按路由切换。六类例外：
-`/`、`/healthz`、`/h5/{article_id}` 公开；
+`/`、`/healthz`、`/health/live`、`/health/ready`、`/h5/{article_id}` 公开；
 `POST /api/v1/verifyH5Auth` 靠手机侧的 HMAC 签名证明调用者；`POST /api/v1/workflows/trigger`
 只认 `X-PPX-Workflow-Token`（带过期、可撤销、按 scope 拒绝），管理令牌对它是无意义的；插件路径以 `/webhook`、`/verify`、
 `/callback` 结尾的不问 token（它们各自有 per-source token 或背靠背调用方）；
@@ -1224,7 +1228,7 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
 cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无 SKIPPED（本机实测 4624 条）
-../.venv/bin/python -m pytest                                # 337 passed，分布在 25 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 75、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 6
+../.venv/bin/python -m pytest                                # 344 passed，分布在 26 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 75、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 6、健康探针 7
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1233,7 +1237,7 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4624 checks passed across 75 groups` 且没有任何 `group(s) skipped`，pytest 要求 `337 passed`。
+  `4624 checks passed across 75 groups` 且没有任何 `group(s) skipped`，pytest 要求 `344 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
   `fastapi` / `cryptography` 都导入失败，再要求自检 `4342 checks passed across 72 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。

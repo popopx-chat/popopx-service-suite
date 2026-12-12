@@ -3,25 +3,173 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
-## v1.2.0 — 2026-12-08
+## v1.2.0 — release pending (version aligned 2026-12-08; tag-ready tree 2026-12-12)
 
-Release preparation for the security-hardening and governance round that landed on `main`
-between `v1.1.0` (`e5c5395`) and `2fa3297`. The version is aligned at **1.2.0** in four files
-(`gateway/app/__init__.py:12`, `gateway/app/main.py:3828`, `console/package.json:4`, and the
-two root entries of `console/package-lock.json`), but **no tag or GitHub Release exists for
-this version**: the release chain is still blocked at R10 staging prerequisites. This entry is
-the release-to-be record, not a tag announcement.
+Release entry for everything between `v1.1.0` (`e5c5395`, annotated tag object `2b38c10`) and
+the tag-ready tree (`ff79fc09` plus the release-readiness branch). The version is aligned at
+**1.2.0** in four files / five places (`gateway/app/__init__.py:12`, `gateway/app/main.py:3944`,
+`console/package.json:4`, and the two root entries of `console/package-lock.json`). **No tag or
+GitHub Release exists for this version**; the release chain remains blocked at the R10 staging
+prerequisites (`docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`) — Environment, host/TLS, isolated
+database, backup drill, merchant sandbox, relay, monitoring and the execution window are
+owner-supplied inputs (`docs/audit/R10_STAGING_MANUAL_INPUT_CHECKLIST.md`, status
+`BLOCKED_STAGING_PREREQUISITES`). This entry is the release-to-be record, not a tag
+announcement.
 
-- **Release CI**: PR #5 (`release/v1.2.0` → `main`) is 8/8 at `d77a8aa` (run `47960654303`);
-  the merge commit `2fa3297` passed the post-merge main push CI 8/8 (run `47965745718`).
-- **Local verification**: self-test **3622 / 43** on Python 3.9.6 and 3.11.18; pytest **194
-  passed**; `git diff --check` clean. The wheel-less tier is **3381 / 40** with the three
-  named SKIPPED groups (re-measured 2026-12-09; the 2026-12-08 figures were 3516/40,
-  166 and 3307/37 before the runtime-config delivery below).
+- **Release chain since the RC**: PR #5 (`release/v1.2.0`, head `d77a8aa`, run `47960654303`
+  8/8 → merge `2fa3297`) certified the security-hardening round; every later delivery below
+  merged through the same 8-check gate with a real non-author approval (PRs #9–#18).
+- **Final measured tree** (2026-12-12): self-test **4624 checks / 75 groups** on 3.9.6 and
+  3.11.18; wheel-less **4342 / 72** on both tiers with the same three named SKIPPED groups
+  (identity `4342 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4624`); pytest **344 passed
+  across 26 files**; `--print-routes` declares **287** routes, **64** public, **357** total
+  (287 + 70 plugin); schema **v13**; `.env.example` **94** keys; check-tables PASS
+  `API 352 · LINKS 2 · call keys 316 · link keys 2`; console static 1,553,348 B.
 - **Production interpreter**: CPython 3.11 only (D1). Python 3.9 remains a CI compatibility
   tier; AnyIO 4.12.1 keeps CVE-2026-63374 as a recorded, unaccepted residual risk.
 - **No default security switch was turned on**: H5 nonce remains off, card seal remains
   disabled, and the plugin sandbox remains design-only.
+
+### Release readiness: health probes, ops docs, community governance (2026-12-12)
+
+Two public probes split the two questions a restart-vs-drain decision needs, and the release
+documentation and community files were brought up to the tree's actual state. No tag, Release
+or deployment accompanies this entry.
+
+- **`GET /health/live`** answers `200 {"status":"live","version":"1.2.0"}` whenever the process
+  and event loop respond; a monkeypatched `sqlite3.OperationalError` from the real query path
+  does not fail it, because restarting a database problem only loops.
+- **`GET /health/ready`** runs `SELECT 1` and reads `PRAGMA user_version`; a raising database
+  answers `503 database_unavailable`, a schema other than this code's `SCHEMA_VERSION` answers
+  `503 schema_mismatch` with both versions, and only a matching pair answers
+  `200 {"status":"ready","schema_version":13}`. Fail-closed on every exception.
+- **Wiring**: `docker-compose.yml` now restarts on `/health/live` (readiness is for load
+  balancers, not the container restart gate); both probes are in `PUBLIC_ROUTE_KEYS` and the
+  console drift gate gained an explicit `CONSOLE_MACHINE_ONLY` exemption instead of inventing
+  operator buttons for machine endpoints. Seven pytest cases (`test_health_probes.py`) cover
+  the exact bodies, the security headers, both failure modes and the public/gating inventory.
+- **`docs/PRODUCTION_CHECKLIST.md`**: the ten `POPOPX_ENV=production` refusal conditions in
+  one table with a read-only preflight command; probe semantics; H5 V2 nonce enable/rollback
+  steps (default off), Card Seal "not enabled, no switch", plugin default-on/off table; vault
+  key rotation dry-run → apply with exit codes 0/1/3; verified-backup restore runbook;
+  `popopx-suite update status|check|apply|update|daemon` quick reference; single-instance
+  boundary.
+- **`docs/ECOSYSTEM_BOUNDARIES.md`**: one boundary table plus a selection table for Service
+  Suite / Bot Studio / Mac Node / POPOPX Embedded (PECS) / clients; the loopback-only node
+  relationship and the "builtin identity ≠ bundled code" clarification; six common
+  misunderstandings, including the untagged 1.2.0 and the unsigned cards.
+- **`docs/EXAMPLES_AND_REJECT_CODES.md`**: workflow outbound/inbound HMAC examples with a
+  raw-byte-capturing Node-RED middleware and an Activepieces code step (including the
+  re-serialization caveat), CardDAV/CalDAV probes, a runnable stdlib-only MCP anonymous-buyer
+  client for the five store tools, and reject-code tables (gift card, booking, quote, MCP,
+  business) whose code/status pairs were diffed against the actual `StoreError`/`BusinessError`
+  raises.
+- **`docs/operations/DATABASE_MIGRATION.md`** caught up from schema 11 to 13, with the v12
+  additive `biz_*` bookmark and the v13 guarded `revoked_reason` column added to the table and
+  to the verification commands.
+- **Community governance**: root `SECURITY.md` (private GitHub advisories, response targets,
+  in/out of scope, and an explicit "what we do not claim" crypto baseline);
+  `.github/ISSUE_TEMPLATE/bug_report.yml` and `protocol_compat.yml` with secret-redaction and
+  private-security confirmations; `config.yml` disables blank issues and routes security to
+  the advisory channel; both READMEs now name the product in the trademark boundary and point
+  security reports at `SECURITY.md`.
+- **Counts and gates**: routes 285→**287** declared, 355→**357** total, 62→**64** public; pytest
+  337→**344** (health probes 7, 26 files); ci.yml re-pinned to `^344 passed`; self-test counts
+  unchanged (4624/75 wheeled, 4342/72 wheel-less) because no `check()` was added.
+
+### Customer self-service disconnect (2026-12-12)
+
+PR #18 (`d0a6d7a1` → `ff79fc09`): the customer can close the relationship without the merchant.
+
+- `POST /api/v1/business/connect/disconnect` resolves the presented pairwise/session pair,
+  accepts an already-revoked token so a retry can read its receipt, refuses a forged token with
+  `401 business_session_invalid` and another pair's id with `403 business_session_scope_mismatch`
+  before any mutation, and acts only on the token row's own pair.
+- One step revokes every active consent of that pair with `revoked_at_ms` plus the new v13
+  `revoked_reason` (optional `{"reason": …}` body, empty body valid), cascades session tokens
+  and referenced entitlements, and leaves the merchant channel token untouched. A replay
+  answers the original `200` receipt with no second event.
+- Consent and disconnect audit rows are hash-chained in `detail_json`
+  (`entry_hash = sha256(prev_hash | canonical core)`, genesis 64 zeros);
+  `business.consents.verify_audit_chain(db)` re-walks and raises at the first break.
+- Schema v13 is one guarded `ADD COLUMN` with a constant default (no rebuild). Counts:
+  self-test **4624/75**, wheel-less **4342/72**, pytest **337** (business E2E 6), routes
+  **285/355/62**; PR run `48937456773` and post-merge push run `48939518784` both 8/8.
+
+### Business commerce and workflow suite (2026-12-12)
+
+PR #17 (`0662dc7` → `6698b1c`): a merchant-facing suite on top of the store node.
+
+- `gateway/business/` gains thirteen modules: pairwise `pw_` merchant/customer identity,
+  signed merchant cards (`popopx.business.card.v1`), catalog/cart/orders/after-sales, booking
+  and quote passthroughs, an AI support seam, ERP inbound with the merchant's HMAC key, and
+  digital settlement through the Service Suite ledger.
+- Zero-config first boot mints the merchant identity/signing seed; `scripts/quickstart.sh`
+  walks the flow. Schema v12 adds the `biz_*` tables additively (foreign-key check bookmarked).
+- Counts at merge: self-test **4605/75**, wheel-less **4323/72**, pytest **335**, routes
+  **284 / 354 / 61**; a `docker build` of the image was not run.
+
+### Signed auto-update (2026-12-12)
+
+PR #16 (`942119f` → `cf0a2f8`): `popopx-suite update` is a signed transaction, not `git pull`.
+
+- Manifest `popopx.release.manifest.v1`; Ed25519 signature verified over the raw bytes
+  **before** JSON parsing; the built-in public key is an explicit ceremony placeholder, so the
+  channel fails closed until the key ceremony happens.
+- Fetch → verify → gate (`schema_too_old`) → streamed size + SHA-256 → SQLite hot backup
+  (`integrity_check`, 0600, `O_EXCL`) → atomic `releases/<ver>` + `current` switch (or legacy
+  rename switch) → argv restart → `/healthz` version probe → automatic rollback with per-step
+  `rollback_failed`. Hash-chained JSONL audit; pid-checked single-node lock; no downgrade.
+- CLI `status|check|apply|update|daemon`; `status` works offline. `release.yml` builds and
+  uploads assets but never creates a GitHub Release. Counts: **4345/64**, wheel-less
+  **4063/61**, pytest **320**. Unverified: a live release event and launchd/systemd restarts.
+
+### Service Suite 2.0 (2026-12-12)
+
+PR #15 (`589e8e5` → `376b4dd`): independent service identity, entitlements and metering.
+
+- Service identity/keys/sessions, a package registry with review/publish/rollback, public
+  directory and plans, subscriptions with a payment webhook, signed entitlements
+  (issue/verify/delegate/consume/revoke), meter prices/usage/reservations, settlement and
+  reconciliation, encrypted channel open/rotate/revoke/close, and the adapter supervisor with
+  signed service credentials.
+- Twenty-one `suite_*` tables land additively under schema v11. Counts: **4270/61**,
+  wheel-less **3988/58**, pytest **310**, routes **229/299/37**.
+
+### Booking and gift cards (2026-12-12)
+
+PR #14 (`6df7cc5` → `688d820`): slot booking and bearer gift cards on the store node.
+
+- Weekly schedules, generated slots with capacity/buffer, holds with expiry recycling,
+  confirm/cancel/reschedule, one-time check-in credentials; bearer gift cards mint, claim,
+  redeem for orders, refund/revoke with balance invariants and one-time payment idempotency.
+- Schema v10 widens four CHECK vocabularies via the table-rebuild procedure. Counts:
+  **3951/53**, wheel-less **3669/50**, pytest **293**.
+
+### Independent store node (2026-12-12)
+
+PR #13 (`e2a3d20` → `5caa4f8`): a self-hosted store without a central account system.
+
+- `gateway/commerce/`: storefront identity, Ed25519-signed quotes and orders (verified before
+  parse), federation directory paths, the five anonymous-buyer MCP tools, and the immutable
+  `PlatformLedger` (reserve → capture → refund in `BEGIN IMMEDIATE` transactions with
+  idempotency keys and price snapshots).
+- Schema v9 adds seventeen tables; the batch added 37 declared routes (150 total, 220 with
+  plugins). Commercial billing defaults to the voucher-compatible mode and only deducts when
+  explicitly enabled. Counts: **3903/51**, wheel-less **3621/48**, pytest **284**.
+
+### P1 agent identity and vault hardening (2026-12-11)
+
+PR #11 (`c691b74` → `f4cc4a4`) plus the docs-only citation fix PR #12 (`7a42671` → `ebc05ad`).
+
+- `pxag_` agent credentials with six closed scopes and route-exact matching (hash + prefix
+  only, no plaintext); pull transport leases (`pls_…`, ack requires the lease); SSRF-pinned PAP
+  delivery (metadata/link-local always refused, private only with an explicit opt-in);
+  one-shot `pxca1.` compute approvals consumed in the allocation transaction; periodic
+  weak-vault-key refusal in production.
+- Known gaps stay labelled: no credential expiry (revoke-only), no organization routes,
+  `agent_grants` unwired, single-instance scheduler. Counts: **3780/46**, wheel-less
+  **3501/43**, pytest **266**.
 
 ### PAP v1 cross-product scheduler (2026-12-10)
 
@@ -152,8 +300,10 @@ the release entry does not assert that a tag or deployment exists.
 
 ## v1.1.0 — 2026-12-05
 
-Tagged at `0708e9d`. Everything between `v1.0.0` (`f727323`, 2026-11-21) and that commit: **27 commits,
-116 files, +73,794 / −4,069**. Two threads run through the range — the admin console became a real
+Tagged at `e5c5395` (annotated tag object `2b38c10`); the console rebuild is `0708e9d`, one
+`chore(release)` commit before the tag. Everything between `v1.0.0` (`f727323`, 2026-11-21) and
+the console rebuild: **27 commits, 116 files, +73,794 / −4,069** (`f727323..0708e9d`); the tag
+adds the release commit itself. Two threads run through the range — the admin console became a real
 frontend on Apple's Liquid Glass, and the credential surface stopped being one super-admin token. The
 dated sections below carry the console (`2026-12-04`) and the connectors (`2026-11-30`) in full; this one
 is the release summary and records the security work, which had no section of its own.

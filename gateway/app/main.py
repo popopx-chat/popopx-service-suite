@@ -4426,6 +4426,60 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             "version": __version__,
         }
 
+    @app.get("/health/live")
+    async def health_live() -> Dict[str, Any]:
+        """Process liveness: the event loop answers, nothing else is asserted.
+
+        Deliberately narrower than :func:`health`: a liveness probe must never fail
+        because a dependency (SQLite file, node socket) is down — restarting the
+        process cannot fix those, and a launcher that treats this path as
+        "restart me" would loop on them. The Compose healthcheck probes this path;
+        `/healthz` stays the richer JSON for humans, the installers' post-start
+        check, and deployments that already probe it.
+        """
+        from app import __version__
+
+        return {"status": "live", "version": __version__}
+
+    @app.get("/health/ready")
+    async def health_ready() -> JSONResponse:
+        """Readiness: SQLite answers a real query and reports the schema this code expects.
+
+        A `SELECT 1` alone would pass on an empty file that SQLite happily creates;
+        the `PRAGMA user_version` half is what catches "the database migrated
+        halfway" or "this process is pointed at a pre-v13 file". Both halves fail
+        closed: any exception (locked file, corrupt page, missing directory) and any
+        version mismatch answer 503, so a load balancer takes the instance out
+        instead of routing orders into a database that cannot record them.
+        """
+        from app import __version__
+        from app.database import SCHEMA_VERSION
+
+        try:
+            gw.db.scalar("SELECT 1")
+            schema_version = int(gw.db.scalar("PRAGMA user_version", default=0) or 0)
+        except Exception:  # noqa: BLE001 — every failure mode is "not ready"
+            LOG.exception("readiness probe failed: database unavailable")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unready", "version": __version__, "error": "database_unavailable"},
+            )
+        if schema_version != SCHEMA_VERSION:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unready",
+                    "version": __version__,
+                    "error": "schema_mismatch",
+                    "schema_version": schema_version,
+                    "expected_schema_version": SCHEMA_VERSION,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ready", "version": __version__, "schema_version": schema_version},
+        )
+
     @app.post("/api/v1/verifyH5Auth")
     async def verify_h5(request: Request) -> JSONResponse:
         """The H5 authorisation check (`PopopxH5Launcher` signs the URL client-side).
@@ -7524,7 +7578,10 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 # ─────────────────────────────────────────────────────────────────────────────
 
 #: The only routes that answer without `X-Admin-Token`, and why each is allowed to:
-#: `/healthz` carries no data, `/` is the static console shell, `/h5` and
+#: `/healthz` carries no data, `/health/live` and `/health/ready` are the
+#: launcher/load-balancer probes (live: process answers; ready: SQLite answers and
+#: the schema version matches — both fail closed without touching credentials),
+#: `/` is the static console shell, `/h5` and
 #: `/api/v1/verifyH5Auth` authenticate the caller with the per-follower H5 HMAC,
 #: `/api/v1/workflows/trigger` authenticates with a scoped workflow token that
 #: an operator mints and can revoke, the two `GET /api/catalog/services…`
@@ -7546,6 +7603,8 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 PUBLIC_ROUTE_KEYS = frozenset(
     {
         ("GET", "/healthz"),
+        ("GET", "/health/live"),
+        ("GET", "/health/ready"),
         ("GET", "/"),
         ("GET", "/h5/{article_id}"),
         ("POST", "/api/v1/verifyH5Auth"),
@@ -7855,6 +7914,14 @@ CONSOLE_ROUTE_ALIASES: Dict[str, str] = {
     "GET /api/v1/plugins/alerts/": "GET /api/v1/plugins/alerts",
 }
 
+#: Routes the console is deliberately *not* meant to call. Both health probes are
+#: machine surfaces — Docker health checks and load balancers call them — while the
+#: console already renders the same underlying state from `GET /healthz`. Naming
+#: them here keeps `every_registered_route_is_reachable_from_the_console` meaningful
+#: (it still demands a panel for every operator-facing route) without inventing
+#: console buttons for endpoints no operator is supposed to click.
+CONSOLE_MACHINE_ONLY: Tuple[str, ...] = ("GET /health/live", "GET /health/ready")
+
 
 def _console_block(source: str, name: str) -> str:
     """The body of one `var NAME = { … };` table in the console.
@@ -7941,6 +8008,8 @@ def console_drift_checks(source: str, server_routes: Sequence[str]) -> Dict[str,
     linked = set(console_link_sites(source))
     unreachable = set()
     for route in sorted(served - declared):
+        if route in CONSOLE_MACHINE_ONLY:
+            continue
         stands_for = CONSOLE_ROUTE_ALIASES.get(route)
         if stands_for is not None and stands_for in declared:
             continue

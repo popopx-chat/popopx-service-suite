@@ -49,10 +49,12 @@ to that licence. You may use, modify and redistribute it freely; section 13 of A
 thing: if you run a modified version for other people over a network, ship them the modified
 source too.
 
-**The trademarks are not part of that grant.** The POPOPX name, the logo and the popopx.chat
-domain belong to POPOPX — rename a modified distribution, and do not offer deployments, services
-or endorsements under the POPOPX name. Sample keys in `official_tools/` and the sample token in
-`.env.example` are placeholders; replace them before self-hosting.
+**The trademarks are not part of that grant.** The POPOPX name, the logo, the popopx.chat
+domain and the "POPOPX Service Suite" product name belong to POPOPX — rename a modified
+distribution, do not offer deployments, services or endorsements under the POPOPX name, and
+do not present a fork as the official product. Sample keys in `official_tools/` and the sample
+token in `.env.example` are placeholders; replace them before self-hosting. Security reports go
+through the private channel in [`SECURITY.md`](SECURITY.md), never a public issue.
 
 ## Layout
 
@@ -1137,7 +1139,7 @@ command, legacy crash window, no downgrade path, the manual key ceremony) live i
 
 ## API overview
 
-355 routes. The 285 declared in this file's tree are printed by
+357 routes. The 287 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1186,13 +1188,18 @@ ticket update/refund, overview and the two sandbox doors). The customer-disconne
 adds one public customer route, `POST /api/v1/business/connect/disconnect`: the session
 holder revokes its own consents, session tokens and entitlements in one step, a retry
 answers an idempotent `200` receipt, and exactly one hash-chained
-`business_customer_disconnected` event is appended. Sixty-two routes are public: the two catalog
+`business_customer_disconnected` event is appended. The health-probe batch adds two public
+routes, `GET /health/live` (the process answers; a broken database does not fail it) and
+`GET /health/ready` (SQLite `SELECT 1` plus the `user_version` this code expects, `503`
+otherwise); the Compose healthcheck restarts on liveness only, and readiness is for load
+balancers. Sixty-four routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
 with the provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
 reads — identity card, directory, plans — public subscribe, the payment webhook, and the
 signature-verified entitlement verify, credential verify and credential public key), and the
-other five are pages, health, and the device-signed and workflow-token entries. The
+other seven are the two pages, the three health probes, and the device-signed and
+workflow-token entries. The
 twenty-five business customer routes replace the admin token with the pairwise/session
 header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
 merchant's HMAC key); the twenty-eight business admin routes follow the usual token rule.
@@ -1213,7 +1220,8 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
 (`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it lands on.
-Six classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
+Six classes of exception: `/`, `/healthz`, `/health/live`, `/health/ready` and
+`/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
 scope-checked), for which the admin token is meaningless; plugin paths ending in `/webhook`,
@@ -1537,7 +1545,7 @@ apply 202) are exercised at the API level.
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
 cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, no SKIPPED (4624 here)
-../.venv/bin/python -m pytest                                # 337 passed across 25 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 6
+../.venv/bin/python -m pytest                                # 344 passed across 26 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 6, health probes 7
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1548,7 +1556,7 @@ jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
   requires the self-test line `4624 checks passed across 75 groups` with no
-  `group(s) skipped`, and pytest `337 passed`.
+  `group(s) skipped`, and pytest `344 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
   `4342 checks passed across 72 groups` with exactly 3 named SKIPPED groups

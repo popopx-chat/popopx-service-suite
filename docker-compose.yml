@@ -67,11 +67,12 @@ services:
       POPOPX_GATEWAY_PORT: ${POPOPX_GATEWAY_PORT:-8080}
     volumes:
       - suite-data:/var/lib/popopx-service-suite
-    # Compose-level liveness: an HTTP GET against /healthz, which reports the
-    # node link state without failing the container while a reconnect is in
-    # progress (start_period absorbs the first SMP handshake).
+    # Compose-level liveness: an HTTP GET against /health/live, the probe that
+    # asserts only "the process answers". Readiness (SQLite + schema version)
+    # lives at /health/ready for a load balancer; making it the restart gate
+    # would restart a container over a database problem a restart cannot fix.
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${POPOPX_GATEWAY_PORT:-8080}/healthz >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${POPOPX_GATEWAY_PORT:-8080}/health/live >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 5
