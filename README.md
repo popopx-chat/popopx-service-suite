@@ -25,9 +25,23 @@ No `.env` and no configuration file. Pick one:
 
 ```bash
 docker compose up -d && docker compose logs gateway | grep 'admin token'   # container; token shown once
-./scripts/quickstart.sh                                                    # from a checkout
-curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/scripts/quickstart.sh | bash
+./scripts/quickstart.sh                                                    # from a git checkout (developers)
+
+# anywhere else: run an immutable pin, never the moving main branch
+PIN=1f9d3e481d1f27089a2af6ac0f1f512a042d50b6   # 1.2.0-ready tree; v1.1.0 predates this script
+curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
+echo "f8abb88a9ae2d231476d261842d04245a00a3f3f8120a905bbf7e86f5c44e496  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
+
+A digest mismatch is a stop sign: delete the file, do not run it. The `main` URL in older
+instructions is for developers tracking the branch; production installs execute immutable
+bytes. The current Latest Release is still `v1.1.0` (2026-12-05, tag object `2b38c10`,
+peeled `e5c5395`), which predates `scripts/quickstart.sh`; installs that must match the
+published Release use that tag's own `install_macos.sh` / `install_ubuntu22.sh` /
+`docker-compose.yml`. When `v1.2.0` is tagged (the release itself is still blocked at the
+R10 staging prerequisites), re-pin `PIN` to the tag and take the digest from the tagged
+file — do not carry this commit pin forward as "1.2.0".
 
 The first boot is the zero-config bootstrap: it mints the admin token, the vault master
 key, the business signing seed and the v13 SQLite database under `POPOPX_DATA_DIR`
@@ -36,9 +50,14 @@ once. Open `http://127.0.0.1:8080/#business` — the three-step free onboarding 
 one of eight industry templates, publishes a signed identity card and a
 `popopx://service/<id>?fp=<fingerprint>&channel=<token>` connect URI with an inline QR,
 and the console's sandbox walks order, booking, quote, after-sales and AI support without a
-second device. `POPOPX_ZERO_CONFIG=off` requires explicit configuration; production
-(`POPOPX_ENV=production`) never auto-bootstraps. Details:
-[`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md).
+second device.
+
+**Zero-config is a bootstrap path, not a production mode.** It exists for local evaluation
+and the one boot that mints bootstrap keys. Before going live set `POPOPX_ENV=production`
+**and** `POPOPX_ZERO_CONFIG=off`, and supply `POPOPX_ADMIN_TOKEN` and `POPOPX_VAULT_KEY`
+yourself: production refuses `ZERO_CONFIG=on` (`ZeroConfigError`) and treats `auto` as a
+no-op, so a "let production mint its own keys" plan fails closed rather than becoming the
+deployment. Details: [`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md).
 
 ## License and trademarks
 
@@ -70,7 +89,7 @@ popopx-service-suite/
 ├── .env.example             every configuration key, commented; copy to .env
 ├── scripts/
 │   ├── popopx-suite         operator CLI: popopx-suite update status|check|apply|update|daemon
-│   └── quickstart.sh        30-second zero-config launch (checkout, or curl | bash)
+│   └── quickstart.sh        30-second zero-config launch (checkout, or pinned curl | bash)
 ├── official_tools/
 │   ├── gen_voucher.py       offline POPX-CP voucher minting and verification
 │   ├── sign_release_manifest.py   build / sign / verify release-manifest.json (keygen, self-test)

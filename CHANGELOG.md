@@ -6,15 +6,26 @@ history and the READMEs.
 ## v1.2.0 — release pending (version aligned 2026-12-08; tag-ready tree 2026-12-12)
 
 Release entry for everything between `v1.1.0` (`e5c5395`, annotated tag object `2b38c10`) and
-the tag-ready tree (`ff79fc09` plus the release-readiness branch). The version is aligned at
-**1.2.0** in four files / five places (`gateway/app/__init__.py:12`, `gateway/app/main.py:3944`,
-`console/package.json:4`, and the two root entries of `console/package-lock.json`). **No tag or
+the tag-ready tree (`1f9d3e48`, PR #19: `ff79fc09` plus the release-readiness branch). The
+version is aligned at
+**1.2.0** in four files / five places (`gateway/app/__init__.py`, `gateway/app/main.py`,
+`console/package.json`, and the two root entries of `console/package-lock.json`). **No tag or
 GitHub Release exists for this version**; the release chain remains blocked at the R10 staging
 prerequisites (`docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`) — Environment, host/TLS, isolated
 database, backup drill, merchant sandbox, relay, monitoring and the execution window are
 owner-supplied inputs (`docs/audit/R10_STAGING_MANUAL_INPUT_CHECKLIST.md`, status
 `BLOCKED_STAGING_PREREQUISITES`). This entry is the release-to-be record, not a tag
 announcement.
+
+- **Draft release notes**: [`docs/RELEASE_NOTES_v1.2.0_DRAFT.md`](docs/RELEASE_NOTES_v1.2.0_DRAFT.md)
+  compares `v1.1.0` (`e5c5395`: schema v3, 3460/40, wheel-less 3271/37, pytest 125) with the
+  1.2.0-ready tree (schema v13, 4624/75, 4342/72, pytest 344), states the upgrade boundary
+  (verified hot backup before v3 → v13, no database downgrade) and the pinned-install policy
+  (`main` is developer-only; production runs a commit/tag pin plus SHA-256), and carries the
+  explicit not-verified list (Docker image build, real Stripe/Shopify/WooCommerce, real-device
+  card rendering, cross-product PAP roundtrip, updater live event/restarts, `--with-node` real
+  download, live Node-RED/Activepieces/DAV stacks). Draft only: **no tag or Release was
+  created**.
 
 - **Release chain since the RC**: PR #5 (`release/v1.2.0`, head `d77a8aa`, run `47960654303`
   8/8 → merge `2fa3297`) certified the security-hardening round; every later delivery below

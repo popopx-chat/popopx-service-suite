@@ -21,18 +21,34 @@ Node-RED / Activepieces，并把入站动作强制转成人工确认卡片；`ca
 
 ```bash
 docker compose up -d && docker compose logs gateway | grep 'admin token'   # 容器方式；令牌只打印一次
-./scripts/quickstart.sh                                                    # 在仓库里直接跑
-curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/scripts/quickstart.sh | bash
+./scripts/quickstart.sh                                                    # 在 git 检出里直接跑（开发者）
+
+# 其他任何位置：按不可变钉死源执行，不要跑移动的 main
+PIN=1f9d3e481d1f27089a2af6ac0f1f512a042d50b6   # 1.2.0 待发布树；v1.1.0 还没有这个脚本
+curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
+echo "f8abb88a9ae2d231476d261842d04245a00a3f3f8120a905bbf7e86f5c44e496  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux 用 sha256sum -c -
+POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
+
+摘要对不上就停：删掉文件，不执行。旧说明里指向 `main` 的 URL 只给跟分支的开发者用——生产
+安装执行的是不可变字节。当前 Latest Release 仍是 `v1.1.0`（2026-12-05，tag 对象 `2b38c10`，
+peeled `e5c5395`），早于 `scripts/quickstart.sh`；要与已发布 Release 对齐的安装用该 tag
+自带的 `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`。等 `v1.2.0`
+打 Tag 后（发布本身仍卡在 R10 staging 前置项），把 `PIN` 改钉 tag，并从 tag 内文件重取
+摘要——不要把这个 commit 钉当成「1.2.0」。
 
 首次启动就是零配置引导：自动生成管理员令牌、保险库主密钥、商户签名种子与 v13 SQLite
 数据库，落在 `POPOPX_DATA_DIR`（默认 `~/.popopx`；目录 `0700`、文件 `0600`），并且只把
 管理员令牌打印一次。打开 `http://127.0.0.1:8080/#business`——三步免费开店向导会从 8 个
 行业模板里播种示例商品/预约时段与欢迎语，签发企业身份卡片和
 `popopx://service/<id>?fp=<指纹>&channel=<令牌>` 连接 URI 及内联二维码；控制台里的沙盒不用
-第二台设备就能走完下单、预约、报价、售后与 AI 客服。`POPOPX_ZERO_CONFIG=off` 要求显式配置，
-生产环境（`POPOPX_ENV=production`）永不自举。细节见
-[`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md)。
+第二台设备就能走完下单、预约、报价、售后与 AI 客服。
+
+**零配置是引导路径，不是生产模式。** 它只用于本地评估和铸造引导密钥的那一次首启。上线前
+必须设置 `POPOPX_ENV=production` **且** `POPOPX_ZERO_CONFIG=off`，并自行提供
+`POPOPX_ADMIN_TOKEN` 与 `POPOPX_VAULT_KEY`：生产下 `ZERO_CONFIG=on` 直接拒启
+（`ZeroConfigError`），`auto` 是 no-op——「让生产自己铸钥」不是兜底，是 fail-closed。
+细节见 [`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md)。
 
 ## 协议与商标
 
@@ -60,7 +76,7 @@ popopx-service-suite/
 ├── .env.example             全部配置项与注释；复制为 .env
 ├── scripts/
 │   ├── popopx-suite         运维入口：popopx-suite update status|check|apply|update|daemon
-│   └── quickstart.sh        30 秒零配置启动（仓库内直跑，或 curl | bash）
+│   └── quickstart.sh        30 秒零配置启动（仓库内直跑，或钉死源 curl | bash）
 ├── official_tools/
 │   ├── gen_voucher.py       POPX-CP 算力码离线铸造与校验
 │   ├── sign_release_manifest.py   生成/签名/校验 release-manifest.json（keygen、self-test）
