@@ -29,6 +29,20 @@
 #   docker compose up -d                              # gateway only
 #   docker compose --profile node up -d               # gateway + managed node
 #   docker compose --profile node --profile console up -d
+#
+# ─── Zero-config first boot ──────────────────────────────────────────────────
+# `docker compose up -d` with no .env already works: the gateway's zero-config
+# bootstrap mints the admin token, the vault master key, the business signing
+# seed and the SQLite database under the suite-data volume (0600 files, 0700
+# dir) and prints the admin token exactly once. Retrieve it before the log
+# rotates:
+#
+#   docker compose logs gateway | grep 'admin token'
+#
+# Set POPOPX_ZERO_CONFIG=off (or POPOPX_ENV=production) to require an explicit
+# .env instead. Sealed secrets live on the volume; changing keys after real
+# data exists makes the sealed rows unreadable, so back the volume up as one
+# unit.
 
 name: popopx-service-suite
 
@@ -46,6 +60,7 @@ services:
       - path: .env
         required: false
     environment:
+      POPOPX_DATA_DIR: /var/lib/popopx-service-suite
       POPOPX_DB_PATH: /var/lib/popopx-service-suite/gateway.db
       POPOPX_NODE_WS_URL: ${POPOPX_NODE_WS_URL:-ws://127.0.0.1:5225}
       POPOPX_GATEWAY_HOST: ${POPOPX_GATEWAY_HOST:-0.0.0.0}

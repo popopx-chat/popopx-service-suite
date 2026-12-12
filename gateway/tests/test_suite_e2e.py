@@ -544,7 +544,7 @@ def test_schema_v11_migrates_a_v10_ledger_check(tmp_path):
     db = Database(path)
     try:
         version = int(db.query_one("PRAGMA user_version")["user_version"])
-        assert version == SCHEMA_VERSION == 11
+        assert version == SCHEMA_VERSION >= 11
         sql = db.query_one(
             "SELECT sql FROM sqlite_master WHERE type='table'"
             " AND name='ledger_transactions'")["sql"]
@@ -577,6 +577,7 @@ def test_schema_v11_migrates_a_v10_ledger_check(tmp_path):
 def test_backup_restores_into_a_second_gateway(suite_client, tmp_path):
     from dataclasses import replace
 
+    from app.database import SCHEMA_VERSION
     from app.main import Gateway
 
     client, root, gw, config = (suite_client["client"], suite_client["root"],
@@ -613,6 +614,6 @@ def test_backup_restores_into_a_second_gateway(suite_client, tmp_path):
         assert restored.suite_subscriptions.subscriptions()
         assert restored.platform_ledger.verify_chain() == \
             gw.platform_ledger.verify_chain()
-        assert int(restored.db.query_one("PRAGMA user_version")["user_version"]) == 11
+        assert int(restored.db.query_one("PRAGMA user_version")["user_version"]) == SCHEMA_VERSION
     finally:
         restored.db.close()

@@ -212,6 +212,17 @@ function Shell({
       } catch (e) {
         if ((e as ApiError).status !== 401) toast(errorMessage(e), "bad");
       }
+      /* 尚未创建商户档案时，把首次打开控制台的运营者直接带到 3 步开店向导。
+       * 这只在未指定页签（默认总览）时发生一次，之后由运营者自己导航。 */
+      try {
+        const onboarding = await call("bizOnboarding");
+        const hash = window.location.hash || "#overview";
+        if (onboarding && onboarding.needs_onboarding && hash === "#overview") {
+          window.location.hash = "#business";
+        }
+      } catch {
+        /* 老库尚未迁移或商业层未启用时静默：不阻塞其余面板。 */
+      }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

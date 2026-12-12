@@ -19046,6 +19046,10 @@ var NAV = [
 				n: "线上店铺与账本"
 			},
 			{
+				k: "business",
+				n: "商业套件与开店"
+			},
+			{
 				k: "suite",
 				n: "服务套件操作中心"
 			},
@@ -21466,7 +21470,7 @@ function MenuEditor({ item, isTop, path, onPatch, onKind, onMove, onRemove, onAd
 	});
 }
 // src/panels/cards.tsx
-function parseJson$2(v, fallback) {
+function parseJson$3(v, fallback) {
 	if (v === null || v === void 0) return fallback;
 	if (typeof v !== "string") return v;
 	try {
@@ -21579,12 +21583,12 @@ function CardsPanel() {
 	async function loadCard(cardId) {
 		try {
 			const row = (await call("cardGet", { params: { card_id: cardId } })).card || {};
-			const pr = parseJson$2(row.progress_json, null);
+			const pr = parseJson$3(row.progress_json, null);
 			const next = {
 				title: row.title || "",
 				style: row.style || "standard",
 				body: row.body || "",
-				fields: parseJson$2(row.fields_json, []) || [],
+				fields: parseJson$3(row.fields_json, []) || [],
 				progress: pr ? {
 					on: true,
 					l: pr.l || "",
@@ -21596,7 +21600,7 @@ function CardsPanel() {
 					p: 0,
 					d: ""
 				},
-				actions: (parseJson$2(row.actions_json, []) || []).map((a) => ({
+				actions: (parseJson$3(row.actions_json, []) || []).map((a) => ({
 					id: a.id || "",
 					title: a.title || "",
 					action: a.action || "callback",
@@ -32799,7 +32803,7 @@ var PROVIDERS = [
 	["btcpay", "btcpay（HMAC 回调）"],
 	["webhook", "webhook（HMAC 回调）"]
 ];
-function parseJson$1(text, fallback = {}) {
+function parseJson$2(text, fallback = {}) {
 	const body = text.trim();
 	if (!body) return fallback;
 	return JSON.parse(body);
@@ -33052,7 +33056,7 @@ function StorePanel() {
 	async function saveSchedule() {
 		if (await act("保存排期", () => call("storeScheduleSet", {
 			params: { product_id: bkProduct.trim() },
-			body: parseJson$1(scheduleJson)
+			body: parseJson$2(scheduleJson)
 		}))) toast("排期已保存", "good");
 	}
 	async function readSlots() {
@@ -34310,12 +34314,12 @@ var TABS = [
 		n: "隐私与审计"
 	}
 ];
-function parseJson(text, fallback = {}) {
+function parseJson$1(text, fallback = {}) {
 	const body = text.trim();
 	if (!body) return fallback;
 	return JSON.parse(body);
 }
-function ActionBlock({ title, hint, body, bodyLabel = "请求体（JSON）", onRun }) {
+function ActionBlock$1({ title, hint, body, bodyLabel = "请求体（JSON）", onRun }) {
 	const [text, setText] = (0, import_react.useState)(body);
 	const [busy, setBusy] = (0, import_react.useState)(false);
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -34638,11 +34642,11 @@ function SuitePanel() {
 						marginTop: 12
 					},
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "注册新服务",
 							hint: "public_key 为 32 字节 Ed25519 公钥的 base64url；可留空后轮换",
 							body: "{\"service_id\": \"demo.example\", \"service_name\": \"Demo\", \"trust_level\": \"community\",\n \"capabilities\": [\"demo.run\"], \"endpoint\": \"\", \"public_key\": \"\"}",
-							onRun: (t) => act("注册服务", () => call("suiteServiceNew", { body: parseJson(t) }))
+							onRun: (t) => act("注册服务", () => call("suiteServiceNew", { body: parseJson$1(t) }))
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "目标 service_id",
@@ -34707,55 +34711,55 @@ function SuitePanel() {
 								}
 							]
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "状态流转",
 							hint: "active ⇄ suspended；active/suspended → revoked → retired",
 							body: "{\"state\": \"active\", \"note\": \"console\"}",
 							onRun: (t) => act("状态流转", () => call("suiteServiceState", {
 								params: { service_id: serviceId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "轮换密钥",
 							hint: "旧钥在 overlap 窗口内仍可验签（默认 1 小时，上限 7 天）",
 							body: "{\"public_key\": \"\", \"overlap_ms\": 3600000, \"note\": \"\"}",
 							onRun: (t) => act("轮换密钥", () => call("suiteKeyRotate", {
 								params: { service_id: serviceId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "吊销密钥",
 							hint: "立即生效；显式 key_version",
 							body: "{\"key_version\": 1, \"reason\": \"rotation\"}",
 							onRun: (t) => act("吊销密钥", () => call("suiteKeyRevoke", {
 								params: { service_id: serviceId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "登记操作者 / 客户端",
 							hint: "Operator 与 Client 是不同主体；客户端默认不持有服务能力",
 							body: "{\"operator_id\": \"operator.demo\", \"display_name\": \"Demo Operator\"}",
-							onRun: (t) => act("登记操作者", () => call("suiteOperatorNew", { body: parseJson(t) }))
+							onRun: (t) => act("登记操作者", () => call("suiteOperatorNew", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "登记客户端",
 							body: "{\"client_id\": \"client.demo\", \"display_name\": \"Demo Client\"}",
-							onRun: (t) => act("登记客户端", () => call("suiteClientNew", { body: parseJson(t) }))
+							onRun: (t) => act("登记客户端", () => call("suiteClientNew", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "开启会话",
 							hint: "会话携带授予的 scope；过期自动失效",
 							body: "{\"client_id\": \"client.demo\", \"service_id\": \"chat.popopx\", \"scopes\": [\"*\"], \"ttl_ms\": 3600000}",
-							onRun: (t) => act("开启会话", () => call("suiteSessionOpen", { body: parseJson(t) }))
+							onRun: (t) => act("开启会话", () => call("suiteSessionOpen", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "吊销会话",
 							body: "{\"session_id\": \"ss_…\"}",
 							onRun: async (t) => {
-								const body = parseJson(t);
+								const body = parseJson$1(t);
 								return act("吊销会话", () => call("suiteSessionRevoke", { params: { session_id: body.session_id } }));
 							}
 						})
@@ -34871,11 +34875,11 @@ function SuitePanel() {
 						marginTop: 12
 					},
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "提交服务包清单",
 							hint: "schema=popopx.service.package.v1；字段集封闭，manifest_hash 由服务端计算",
 							body: "{\"manifest\": {\"schema\": \"popopx.service.package.v1\", \"service_id\": \"chat.popopx\",\n \"name\": \"Chat\", \"version\": \"1.0.0\", \"capabilities\": [\"chat.message\"],\n \"meters\": [\"requests\"], \"endpoint\": \"\", \"description\": \"\"}}",
-							onRun: (t) => act("提交服务包", () => call("suitePackageNew", { body: parseJson(t) }))
+							onRun: (t) => act("提交服务包", () => call("suitePackageNew", { body: parseJson$1(t) }))
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "目标 package_id",
@@ -34947,21 +34951,21 @@ function SuitePanel() {
 								})
 							]
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "健康上报",
 							hint: "health_status 与生命周期状态分开；不得借健康改状态",
 							body: "{\"health_status\": \"healthy\"}",
 							onRun: (t) => act("健康上报", () => call("suitePackageHealth", {
 								params: { package_id: packageId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "回滚注册表指针",
 							hint: "回滚到已 deprecated 的历史版本；不改变包自身状态",
 							body: "{\"target_package_id\": \"spk_…\"}",
 							onRun: async (t) => {
-								const body = parseJson(t);
+								const body = parseJson$1(t);
 								return act("回滚", () => call("suiteRollback", {
 									params: { service_id: serviceId },
 									body: { target_package_id: body.target_package_id }
@@ -35118,25 +35122,25 @@ function SuitePanel() {
 						marginTop: 12
 					},
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "创建套餐",
 							hint: "八种类型；currency 固定 POPX-CP；quota_json.capabilities 决定激活时签发哪些权益",
 							body: "{\"service_id\": \"chat.popopx\", \"name\": \"月度专业版\", \"kind\": \"monthly\",\n \"price_minor\": 990, \"period_days\": 30,\n \"quota_json\": {\"capabilities\": [{\"capability_id\": \"chat.message\", \"quota\": 1000}]}}",
-							onRun: (t) => act("创建套餐", () => call("suitePlanNew", { body: parseJson(t) }))
+							onRun: (t) => act("创建套餐", () => call("suitePlanNew", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "下架套餐",
 							body: "{\"plan_id\": \"pln_…\"}",
 							onRun: async (t) => {
-								const body = parseJson(t);
+								const body = parseJson$1(t);
 								return act("下架套餐", () => call("suitePlanRetire", { params: { plan_id: body.plan_id } }));
 							}
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "订阅（公开入口，幂等）",
 							hint: "free/trial 立即生效并同步权益；付费套餐进入 pending 等回调",
 							body: "{\"plan_id\": \"pln_…\", \"subject_id\": \"pw_subject_01\", \"idempotency_key\": \"idem-0001\"}",
-							onRun: (t) => act("订阅", () => call("suiteSubscribe", { body: parseJson(t) }))
+							onRun: (t) => act("订阅", () => call("suiteSubscribe", { body: parseJson$1(t) }))
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "目标 subscription_id",
@@ -35173,12 +35177,12 @@ function SuitePanel() {
 								})
 							]
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "变更套餐",
 							hint: "仅 active 状态；同服务内升降级并重签权益",
 							body: "{\"plan_id\": \"pln_…\"}",
 							onRun: async (t) => {
-								const body = parseJson(t);
+								const body = parseJson$1(t);
 								return act("变更套餐", () => call("suiteSubscriptionChangePlan", {
 									params: { subscription_id: subscriptionId },
 									body: { plan_id: body.plan_id }
@@ -35271,11 +35275,11 @@ function SuitePanel() {
 						marginTop: 12
 					},
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "签发权益（运营授予）",
 							hint: "订阅/委托类权益由引擎签发，这里只接受 operator_grant / offline_credential",
 							body: "{\"subject_id\": \"pw_subject_01\", \"service_id\": \"chat.popopx\", \"capability_id\": \"chat.message\",\n \"quota_total\": 100, \"source\": \"operator_grant\", \"scope\": \"*\"}",
-							onRun: (t) => act("签发权益", () => call("suiteEntitlementNew", { body: parseJson(t) }))
+							onRun: (t) => act("签发权益", () => call("suiteEntitlementNew", { body: parseJson$1(t) }))
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "目标 entitlement_id",
@@ -35315,28 +35319,28 @@ function SuitePanel() {
 								})
 							]
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "委托能力",
 							hint: "链深度 ≤ 3；子配额不超过父剩余；吊销父级级联子级",
 							body: "{\"to_service_id\": \"botstudio.popopx\", \"quota_total\": 50}",
 							onRun: (t) => act("委托", () => call("suiteEntitlementDelegate", {
 								params: { entitlement_id: entitlementId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "消耗配额",
 							body: "{\"quantity\": 1}",
 							onRun: (t) => act("消耗", () => call("suiteEntitlementConsume", {
 								params: { entitlement_id: entitlementId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "离线验签（公开入口）",
 							hint: "把导出的 wire（含 signature）贴进来；无需数据库即可验证签名与时效",
 							body: "{\"wire\": {\"schema\": \"popopx.suite.entitlement.v1\"}}",
-							onRun: (t) => act("离线验签", () => call("suiteEntitlementVerify", { body: parseJson(t) }))
+							onRun: (t) => act("离线验签", () => call("suiteEntitlementVerify", { body: parseJson$1(t) }))
 						})
 					]
 				})
@@ -35411,23 +35415,23 @@ function SuitePanel() {
 						marginTop: 12
 					},
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "设置单价",
 							hint: "计量器：requests / tokens / compute_ms / storage_mb / media",
 							body: "{\"service_id\": \"chat.popopx\", \"meter\": \"requests\", \"unit_price_minor\": 3}",
-							onRun: (t) => act("设置单价", () => call("suitePriceSet", { body: parseJson(t) }))
+							onRun: (t) => act("设置单价", () => call("suitePriceSet", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "记录用量（幂等）",
 							hint: "amount 由单价×数量服务端计算；重复 key 返回原事件不再计费",
 							body: "{\"service_id\": \"chat.popopx\", \"subject_id\": \"pw_subject_01\", \"meter\": \"requests\",\n \"quantity\": 5, \"idempotency_key\": \"usage-0001\", \"entitlement_id\": \"\"}",
-							onRun: (t) => act("记录用量", () => call("suiteUsage", { body: parseJson(t) }))
+							onRun: (t) => act("记录用量", () => call("suiteUsage", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "预留额度",
 							hint: "带 wallet_id 时先记账本 reservations；随后捕获/释放/退款",
 							body: "{\"service_id\": \"chat.popopx\", \"subject_id\": \"pw_subject_01\", \"meter\": \"requests\",\n \"quantity\": 10, \"idempotency_key\": \"resv-0001\", \"wallet_id\": \"\"}",
-							onRun: (t) => act("预留", () => call("suiteReserve", { body: parseJson(t) }))
+							onRun: (t) => act("预留", () => call("suiteReserve", { body: parseJson$1(t) }))
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "目标 reservation_id",
@@ -35464,17 +35468,17 @@ function SuitePanel() {
 								})
 							]
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "周期结算",
 							hint: "平台费 = 总额 × bps ÷ 10000（整数）；写结算运行与账本",
 							body: "{\"period_start_ms\": 0, \"period_end_ms\": 0}",
-							onRun: (t) => act("结算", () => call("suiteSettle", { body: parseJson(t) }))
+							onRun: (t) => act("结算", () => call("suiteSettle", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "对账",
 							hint: "比对事件总额与账本流水；差异逐条列出",
 							body: "{\"service_id\": \"chat.popopx\"}",
-							onRun: (t) => act("对账", () => call("suiteReconcile", { body: parseJson(t) }))
+							onRun: (t) => act("对账", () => call("suiteReconcile", { body: parseJson$1(t) }))
 						})
 					]
 				})
@@ -35542,11 +35546,11 @@ function SuitePanel() {
 						marginTop: 12
 					},
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "开启通道",
 							hint: "三种通道：user_service / service_service / private；TTL 60s–30d",
 							body: "{\"channel_kind\": \"user_service\", \"initiator_id\": \"pw_subject_01\",\n \"responder_id\": \"chat.popopx\", \"ttl_ms\": 3600000}",
-							onRun: (t) => act("开启通道", () => call("suiteChannelOpen", { body: parseJson(t) }))
+							onRun: (t) => act("开启通道", () => call("suiteChannelOpen", { body: parseJson$1(t) }))
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 							label: "目标 channel_session_id",
@@ -35591,11 +35595,11 @@ function SuitePanel() {
 								})
 							]
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "吊销单纪元",
 							body: "{\"epoch\": 1}",
 							onRun: async (t) => {
-								const body = parseJson(t);
+								const body = parseJson$1(t);
 								return act("吊销纪元", () => call("suiteChannelEpochRevoke", { params: {
 									channel_session_id: channelSessionId,
 									epoch: body.epoch
@@ -35689,37 +35693,37 @@ function SuitePanel() {
 								onChange: (e) => setAdapterId(e.target.value)
 							})
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "启用 / 停用 / 吊销适配器",
 							hint: "吊销是终态；停用可再启用",
 							body: "{\"action\": \"enable\"}",
 							onRun: (t) => act("适配器状态", () => call("suiteAdapterState", {
 								params: { adapter_id: adapterId },
-								body: parseJson(t)
+								body: parseJson$1(t)
 							}))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "主动探测",
 							hint: "留空 adapter_id 时仅探测到期且启用中的适配器；失败计入退避",
 							body: "{\"adapter_id\": \"\"}",
-							onRun: (t) => act("探测", () => call("suiteAdapterProbe", { body: parseJson(t) }))
+							onRun: (t) => act("探测", () => call("suiteAdapterProbe", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "签发服务凭证",
 							hint: "popopx.service.credential.v1：绑定 client/service/capability/audience/时效/唯一 id，Ed25519 签名",
 							body: "{\"client_id\": \"client.demo\", \"service_id\": \"chat.popopx\",\n \"capability_id\": \"chat.message\", \"audience\": \"botstudio.popopx\", \"ttl_ms\": 600000, \"quota\": 100}",
-							onRun: (t) => act("签发凭证", () => call("suiteCredentialNew", { body: parseJson(t) }))
+							onRun: (t) => act("签发凭证", () => call("suiteCredentialNew", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "验证凭证（公开入口）",
 							body: "{\"credential\": {}, \"audience\": \"\"}",
-							onRun: (t) => act("验证凭证", () => call("suiteCredentialVerify", { body: parseJson(t) }))
+							onRun: (t) => act("验证凭证", () => call("suiteCredentialVerify", { body: parseJson$1(t) }))
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock$1, {
 							title: "吊销凭证",
 							body: "{\"credential_id\": \"pxsc_…\"}",
 							onRun: async (t) => {
-								const body = parseJson(t);
+								const body = parseJson$1(t);
 								return act("吊销凭证", () => call("suiteCredentialRevoke", { params: { credential_id: body.credential_id } }));
 							}
 						}),
@@ -35882,6 +35886,1612 @@ function SuitePanel() {
 		})
 	] });
 }
+// src/panels/business.tsx
+var INDUSTRIES = [
+	["ecommerce", "电商 ecommerce"],
+	["retail", "零售 retail"],
+	["service", "预约服务 service"],
+	["consulting", "专业咨询 consulting"],
+	["ai_agent", "AI 智能体 ai_agent"],
+	["saas", "SaaS 软件 saas"],
+	["creator", "内容创作者 creator"],
+	["automation", "企业自动化 automation"]
+];
+var ROUTING = [
+	["bot_first", "智能自动（bot_first）"],
+	["hybrid", "混合（hybrid）"],
+	["human_only", "人工（human_only）"]
+];
+var SANDBOX_STEPS = [
+	["connect", "① 连接（生成 pairwise 会话）"],
+	["catalog", "② 浏览目录卡片"],
+	["order", "③ 一键下单并确认"],
+	["booking", "④ 预约时段"],
+	["quote", "⑤ 报价审批 → 转订单"],
+	["after_sales", "⑥ 售后申请 → 退款"],
+	["ai", "⑦ AI 客服问答"],
+	["reset", "⑧ 撤销同意并断开"]
+];
+var ORDER_STATES = [
+	["confirmed", "confirmed"],
+	["processing", "processing"],
+	["fulfilled", "fulfilled"],
+	["completed", "completed"],
+	["cancelled", "cancelled"],
+	["refund_requested", "refund_requested"],
+	["refunded", "refunded"]
+];
+var CUSTOMER_ROUTES = [
+	{
+		key: "bizMerchantInfo",
+		label: "商家身份卡 GET /business/merchant"
+	},
+	{
+		key: "bizCatalog",
+		label: "目录卡片 GET /business/catalog"
+	},
+	{
+		key: "bizCart",
+		label: "购物车 POST /business/cart"
+	},
+	{
+		key: "bizOrderNew",
+		label: "下单 POST /business/orders"
+	},
+	{
+		key: "bizOrders",
+		label: "我的订单 GET /business/orders"
+	},
+	{
+		key: "bizOrderConfirm",
+		label: "确认订单 POST /business/orders/confirm"
+	},
+	{
+		key: "bizOrderCancel",
+		label: "取消订单 POST /business/orders/cancel"
+	},
+	{
+		key: "bizSlots",
+		label: "可约时段 GET /business/bookings/slots"
+	},
+	{
+		key: "bizBook",
+		label: "预约 POST /business/bookings"
+	},
+	{
+		key: "bizBookCancel",
+		label: "取消预约 POST /business/bookings/cancel"
+	},
+	{
+		key: "bizBookMove",
+		label: "改约 POST /business/bookings/reschedule"
+	},
+	{
+		key: "bizQuoteNew",
+		label: "申请报价 POST /business/quotes"
+	},
+	{
+		key: "bizQuoteDecide",
+		label: "审批报价 POST /business/quotes/decide"
+	},
+	{
+		key: "bizWorkflows",
+		label: "我的流程 GET /business/workflows"
+	},
+	{
+		key: "bizFile",
+		label: "文件提交 POST /business/files"
+	},
+	{
+		key: "bizTicketList",
+		label: "售后列表 GET /business/after-sales"
+	},
+	{
+		key: "bizTicketNew",
+		label: "发起售后 POST /business/after-sales"
+	},
+	{
+		key: "bizTicketCancel",
+		label: "撤销售后 POST /business/after-sales/cancel"
+	},
+	{
+		key: "bizTicketProgress",
+		label: "售后进度 GET /business/after-sales/progress"
+	},
+	{
+		key: "bizSupport",
+		label: "AI 客服 POST /business/ai/support"
+	},
+	{
+		key: "bizTask",
+		label: "AI 任务 GET /business/ai/task"
+	},
+	{
+		key: "bizMine",
+		label: "我的服务 GET /business/mine"
+	},
+	{
+		key: "bizErpInbound",
+		label: "ERP 回调 POST /business/erp/inbound/{merchant_id}"
+	}
+];
+function parseJson(text, fallback = {}) {
+	const body = text.trim();
+	if (!body) return fallback;
+	return JSON.parse(body);
+}
+function ActionBlock({ title, hint, body, onRun }) {
+	const [text, setText] = (0, import_react.useState)(body);
+	const [busy, setBusy] = (0, import_react.useState)(false);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "item",
+		style: {
+			display: "grid",
+			gap: 8
+		},
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+				style: { fontSize: 13 },
+				children: title
+			}),
+			hint ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				className: "field-hint",
+				children: hint
+			}) : null,
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+				rows: body.split("\n").length + 1,
+				className: "mono",
+				value: text,
+				onChange: (e) => setText(e.target.value),
+				"aria-label": title
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				onClick: async () => {
+					setBusy(true);
+					try {
+						await onRun(text);
+					} finally {
+						setBusy(false);
+					}
+				},
+				disabled: busy,
+				children: busy ? "执行中…" : "执行"
+			}) })
+		]
+	});
+}
+function CardPreview({ card }) {
+	if (!card) return null;
+	const actions = Array.isArray(card.actions) ? card.actions : [];
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "item",
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "item-head",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+					className: "item-title",
+					children: card.title || card.card_type
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+					tone: "i",
+					children: card.card_type || "card"
+				})]
+			}),
+			card.body ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: card.body
+			}) : null,
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "subitems",
+				children: actions.map((a, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+					className: "chip",
+					children: [
+						a.label || a.action_id,
+						" → ",
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "mono",
+							children: a.endpoint
+						})
+					]
+				}, i))
+			})
+		]
+	});
+}
+function BusinessPanel() {
+	const [tab, setTab] = (0, import_react.useState)("wizard");
+	const [error, setError] = (0, import_react.useState)(null);
+	const [out, setOut] = (0, import_react.useState)([]);
+	async function act(name, fn) {
+		setError(null);
+		try {
+			const payload = await fn();
+			setOut((prev) => [{
+				title: name,
+				payload
+			}, ...prev].slice(0, 14));
+			return payload;
+		} catch (e) {
+			setError(e);
+			return null;
+		}
+	}
+	const [onboarding, setOnboarding] = (0, import_react.useState)(null);
+	const [merchants, setMerchants] = (0, import_react.useState)([]);
+	const [merchantId, setMerchantId] = (0, import_react.useState)("");
+	const [merchant, setMerchant] = (0, import_react.useState)(null);
+	const [card, setCard] = (0, import_react.useState)(null);
+	const [overview, setOverview] = (0, import_react.useState)(null);
+	async function loadMerchants() {
+		const r = await act("开店状态", () => call("bizOnboarding"));
+		if (!r) return null;
+		setOnboarding(r);
+		setMerchants(r.merchants || []);
+		if (!merchantId && (r.merchants || []).length) setMerchantId(r.merchants[0].merchant_id);
+		return r;
+	}
+	async function loadOverview() {
+		const r = await act("商业总览", () => call("bizOverview"));
+		if (r) setOverview(r);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		loadMerchants().then((r) => {
+			if (r && r.needs_onboarding) setTab("wizard");
+		});
+		loadOverview();
+	}, []);
+	async function loadMerchantList() {
+		const r = await act("商户列表", () => call("bizMerchants", { query: { industry: "" } }));
+		if (r) {
+			setMerchants(r.merchants || []);
+			if (!merchantId && (r.merchants || []).length) setMerchantId(r.merchants[0].merchant_id);
+		}
+		return r;
+	}
+	async function loadMerchant(id = merchantId) {
+		if (!id) return null;
+		const r = await act("商家档案", () => call("bizMerchant", { params: { merchant_id: id } }));
+		if (r) {
+			setMerchant(r.merchant);
+			setCard(r.card);
+			setBizName(r.merchant.display_name || "");
+			setBizDesc(r.merchant.description || "");
+			setBizRouting(r.merchant.routing_mode || "bot_first");
+			setBizWelcome(r.merchant.welcome_message || "");
+			setBizAvailability(r.merchant.availability || "online");
+		}
+		return r;
+	}
+	const [wizStep, setWizStep] = (0, import_react.useState)(1);
+	const [wizName, setWizName] = (0, import_react.useState)("");
+	const [wizDesc, setWizDesc] = (0, import_react.useState)("");
+	const [wizRouting, setWizRouting] = (0, import_react.useState)("bot_first");
+	const [wizIndustry, setWizIndustry] = (0, import_react.useState)("ecommerce");
+	const [wizMerchant, setWizMerchant] = (0, import_react.useState)(null);
+	const [done, setDone] = (0, import_react.useState)(null);
+	function resetWizard() {
+		setWizStep(1);
+		setWizName("");
+		setWizDesc("");
+		setWizRouting("bot_first");
+		setWizIndustry("ecommerce");
+		setWizMerchant(null);
+		setDone(null);
+	}
+	async function wizardCreate() {
+		const r = await act("向导：创建商家并应用行业模板", () => call("bizMerchantCreate", { body: {
+			display_name: wizName.trim(),
+			description: wizDesc.trim(),
+			industry: wizIndustry,
+			routing_mode: wizRouting,
+			apply_template: true
+		} }));
+		if (r) {
+			setWizMerchant(r.merchant);
+			setMerchantId(r.merchant.merchant_id);
+			setWizStep(3);
+			await loadMerchants();
+			await loadOverview();
+		}
+	}
+	async function wizardComplete() {
+		if (!wizMerchant) return;
+		const r = await act("向导：生成签名身份卡与连接令牌", () => call("bizMerchantComplete", { params: { merchant_id: wizMerchant.merchant_id } }));
+		if (r) {
+			setDone(r);
+			setMerchant(r.merchant);
+			setCard(r.card);
+			await loadMerchants();
+			await loadOverview();
+		}
+	}
+	const [bizName, setBizName] = (0, import_react.useState)("");
+	const [bizDesc, setBizDesc] = (0, import_react.useState)("");
+	const [bizRouting, setBizRouting] = (0, import_react.useState)("bot_first");
+	const [bizWelcome, setBizWelcome] = (0, import_react.useState)("");
+	const [bizAvailability, setBizAvailability] = (0, import_react.useState)("online");
+	const [applyIndustry, setApplyIndustry] = (0, import_react.useState)("ecommerce");
+	async function saveMerchant() {
+		if (!merchantId) return;
+		const r = await act("更新商家资料", () => call("bizMerchantUpdate", {
+			params: { merchant_id: merchantId },
+			body: {
+				display_name: bizName.trim(),
+				description: bizDesc.trim(),
+				routing_mode: bizRouting,
+				welcome_message: bizWelcome,
+				availability: bizAvailability
+			}
+		}));
+		if (r) {
+			setMerchant(r.merchant);
+			await loadMerchants();
+		}
+	}
+	const [items, setItems] = (0, import_react.useState)([]);
+	const [itemId, setItemId] = (0, import_react.useState)("");
+	async function loadCatalog() {
+		if (!merchantId) return null;
+		const r = await act("商品目录", () => call("bizCatalogAdmin", { params: { merchant_id: merchantId } }));
+		if (r) setItems(r.items || []);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "catalog" && merchantId) loadCatalog();
+	}, [tab, merchantId]);
+	const [orders, setOrders] = (0, import_react.useState)([]);
+	const [orderId, setOrderId] = (0, import_react.useState)("");
+	const [orderState, setOrderState] = (0, import_react.useState)("processing");
+	async function loadOrders() {
+		const r = await act("订单列表", () => call("bizOrdersAdmin", { query: { merchant_id: merchantId } }));
+		if (r) setOrders(r.orders || []);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "orders" && merchantId) loadOrders();
+	}, [tab, merchantId]);
+	const [tickets, setTickets] = (0, import_react.useState)([]);
+	const [ticketId, setTicketId] = (0, import_react.useState)("");
+	const [ticketState, setTicketState] = (0, import_react.useState)("approved");
+	async function loadTickets() {
+		const r = await act("售后工单", () => call("bizTicketsAdmin", { params: { merchant_id: merchantId } }));
+		if (r) setTickets(r.tickets || []);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "orders" && merchantId) loadTickets();
+	}, [tab, merchantId]);
+	const [tasks, setTasks] = (0, import_react.useState)([]);
+	const [taskId, setTaskId] = (0, import_react.useState)("");
+	const [deliveries, setDeliveries] = (0, import_react.useState)([]);
+	const [erpUrl, setErpUrl] = (0, import_react.useState)("");
+	const [erpEnabled, setErpEnabled] = (0, import_react.useState)(true);
+	async function loadAiTasks() {
+		const r = await act("AI 工单", () => call("bizAiTasks", { query: { merchant_id: merchantId } }));
+		if (r) setTasks(r.tasks || []);
+		return r;
+	}
+	async function loadDeliveries() {
+		if (!merchantId) return null;
+		const r = await act("ERP 投递记录", () => call("bizDeliveries", {
+			params: { merchant_id: merchantId },
+			query: { limit: 100 }
+		}));
+		if (r) setDeliveries(r.deliveries || []);
+		return r;
+	}
+	(0, import_react.useEffect)(() => {
+		if (tab === "ai" && merchantId) {
+			loadAiTasks();
+			loadDeliveries();
+		}
+	}, [tab, merchantId]);
+	const [sand, setSand] = (0, import_react.useState)(null);
+	const [sandStep, setSandStep] = (0, import_react.useState)("order");
+	const [sandCards, setSandCards] = (0, import_react.useState)([]);
+	const [sandHistory, setSandHistory] = (0, import_react.useState)([]);
+	async function sandboxStart() {
+		if (!merchantId) return;
+		const r = await act("沙盒：连接", () => call("bizSandboxStart", { params: { merchant_id: merchantId } }));
+		if (r) {
+			setSand(r);
+			setSandCards(Array.isArray(r.cards) ? r.cards : []);
+			setSandHistory([{
+				step: "connect",
+				payload: r
+			}]);
+		}
+	}
+	async function sandboxStep(step) {
+		if (!merchantId || !sand) return;
+		const r = await act("沙盒：" + step, () => call("bizSandboxStep", {
+			params: { merchant_id: merchantId },
+			body: {
+				step,
+				pairwise_connection_id: sand.pairwise_connection_id,
+				message: "What do you sell?"
+			}
+		}));
+		if (r) {
+			setSandCards(Array.isArray(r.cards) ? r.cards : []);
+			setSandHistory((prev) => [{
+				step,
+				payload: r
+			}, ...prev].slice(0, 12));
+			if (step === "reset") setSand(null);
+		}
+	}
+	const [customerKey, setCustomerKey] = (0, import_react.useState)("bizCatalog");
+	const [customerBody, setCustomerBody] = (0, import_react.useState)("{}");
+	const [customerResult, setCustomerResult] = (0, import_react.useState)(null);
+	const [redeemToken, setRedeemToken] = (0, import_react.useState)("");
+	const [redeemNonce, setRedeemNonce] = (0, import_react.useState)("console-" + Math.random().toString(36).slice(2));
+	async function runCustomer() {
+		const headers = sand ? {
+			"X-Business-Pairwise": sand.pairwise_connection_id,
+			"X-Business-Session": sand.session_token,
+			"X-Business-Merchant": merchantId
+		} : {};
+		const r = await act("顾客协议：" + customerKey, () => call(customerKey, {
+			headers,
+			params: { merchant_id: merchantId },
+			body: customerBody.trim() ? parseJson(customerBody) : void 0
+		}));
+		setCustomerResult(r);
+		if (r && Array.isArray(r.cards)) setSandCards(r.cards);
+	}
+	async function redeem() {
+		const r = await act("兑换连接令牌", () => call("bizRedeem", { body: {
+			token: redeemToken.trim(),
+			client_nonce: redeemNonce.trim()
+		} }));
+		if (r) {
+			setSand(r);
+			setSandCards(Array.isArray(r.cards) ? r.cards : []);
+			setSandHistory([{
+				step: "redeem",
+				payload: r
+			}]);
+		}
+	}
+	const tabChips = [
+		["wizard", "开店向导"],
+		["merchant", "商家与目录"],
+		["orders", "订单与售后"],
+		["ai", "AI 与 ERP"],
+		["sandbox", "沙盒演练"]
+	].map(([k, n]) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+		size: "sm",
+		variant: tab === k ? "filled" : void 0,
+		onClick: () => setTab(k),
+		children: n
+	}, k));
+	const merchantOptions = merchants.map((m) => [m.merchant_id, (m.display_name || m.merchant_id) + " · " + m.onboarding_state]);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelHead, {
+			title: "商业套件 Business Commerce & Workflow",
+			note: "零配置免费开店 · 六类原生商业模块 · popopx.business.card.v1 卡片协议 · 成对匿名顾客标识（无手机号/邮箱/全局 ID）· 数字商品走权益与计量核销"
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "row",
+			style: {
+				flexWrap: "wrap",
+				gap: 6,
+				marginBottom: 14
+			},
+			children: tabChips
+		}),
+		error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorNote, { error }) : null,
+		tab === "wizard" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "3 步免费开店向导",
+			note: onboarding && !onboarding.needs_onboarding ? "已有商户完成开店；向导仍可创建新商户，每个商户拥有独立的签名身份与连接入口" : "填写店铺资料 → 选择行业预置包 → 生成签名身份卡与可连接服务号；不需要任何外部账号或付费",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("ol", {
+					style: {
+						margin: "0 0 12px 18px",
+						lineHeight: 1.9
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", {
+							className: wizStep === 1 ? "mono" : void 0,
+							children: "Step 1：企业/店铺名称、简介与客服接待模式"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", {
+							className: wizStep === 2 ? "mono" : void 0,
+							children: "Step 2：选择行业模板，一键预置商品、时段、欢迎语与问答"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", {
+							className: wizStep === 3 ? "mono" : void 0,
+							children: "Step 3：完成开店，生成身份卡与连接 URI/二维码"
+						})
+					]
+				}),
+				wizStep === 1 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "form-grid",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "企业/店铺名称（必填，≤120 字）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: wizName,
+								onChange: (e) => setWizName(e.target.value),
+								placeholder: "例如：山丘咖啡 / Acme Studio"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "简介（会写入签名身份卡）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: wizDesc,
+								onChange: (e) => setWizDesc(e.target.value),
+								placeholder: "一句话说明你提供什么"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "客服接待模式",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								value: wizRouting,
+								onChange: setWizRouting,
+								options: ROUTING,
+								label: "客服接待模式"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "span-2 row",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								variant: "filled",
+								size: "sm",
+								disabled: !wizName.trim(),
+								onClick: () => setWizStep(2),
+								children: "下一步：选择行业模板"
+							})
+						})
+					]
+				}) : null,
+				wizStep === 2 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "form-grid",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "行业模板",
+						hint: "模板会预置示例商品/服务、可用预约时段、自动客服欢迎语与常见问答；之后可随时修改",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+							value: wizIndustry,
+							onChange: setWizIndustry,
+							options: INDUSTRIES,
+							label: "行业模板"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "span-2 row",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => setWizStep(1),
+							children: "上一步"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Button, {
+							variant: "filled",
+							size: "sm",
+							onClick: () => wizardCreate(),
+							children: [
+								"创建店铺并应用「",
+								INDUSTRIES.find(([k]) => k === wizIndustry)?.[1] || wizIndustry,
+								"」模板"
+							]
+						})]
+					})]
+				}) : null,
+				wizStep === 3 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12
+					},
+					children: [wizMerchant ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "stat-grid",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "店铺",
+								value: wizMerchant.display_name,
+								sub: wizMerchant.service_id
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "行业",
+								value: wizMerchant.industry,
+								sub: wizMerchant.routing_mode
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "状态",
+								value: wizMerchant.onboarding_state,
+								sub: "认证 " + wizMerchant.certification_status
+							})
+						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							size: "sm",
+							onClick: () => wizardComplete(),
+							children: "完成开店：生成身份卡与连接入口"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: resetWizard,
+							children: "重新开始向导"
+						})]
+					})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "hint",
+						children: "还没有创建店铺，请回到 Step 2。"
+					}), done ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "grid2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", {
+								className: "subhead",
+								children: "可连接服务号"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "mono",
+								style: {
+									wordBreak: "break-all",
+									fontSize: 12.5
+								},
+								children: done.uri
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CopyButton, {
+									value: done.uri,
+									label: "复制连接 URI"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+									tone: "g",
+									children: [
+										"token ",
+										done.token_prefix,
+										"…"
+									]
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "hint",
+								children: "顾客用 POPOPX Chat 扫码或打开 URI 后，客户端以随机 nonce 兑换 成对匿名连接标识；商户侧只知道 pairwise，不知道顾客的手机号、邮箱或平台 ID。"
+							})
+						] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(QrImage, {
+							svg: done.qr_svg || "",
+							alt: "商业连接二维码"
+						}), !done.qr_svg ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "warnline",
+							children: "本机未安装 qrcode 可选依赖；URI 仍可复制使用。"
+						}) : null] })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", {
+							className: "subhead",
+							children: "签名身份卡（popopx.business.card.v1）"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CardPreview, { card: done.card }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+							title: "身份卡原始 JSON",
+							payload: done.card
+						})
+					] })] }) : null]
+				}) : null
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "现有商户",
+			note: "每个商户独立签名、独立目录与独立客户关系；选择商户后可进入其余页签管理",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadMerchants(),
+						children: "刷新"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadOverview(),
+						children: "刷新总览"
+					})]
+				}),
+				overview ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "stat-grid",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "商户",
+							value: fmtInt(overview.merchants?.total),
+							sub: "ready " + fmtInt(overview.merchants?.ready)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "商品",
+							value: fmtInt(overview.catalog?.items),
+							sub: "listed " + fmtInt(overview.catalog?.listed)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "订单",
+							value: fmtInt(overview.orders?.total)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "待处理售后",
+							value: fmtInt(overview.after_sales?.open)
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+							label: "ERP 待投递",
+							value: fmtInt(overview.erp_deliveries?.pending),
+							sub: "dead " + fmtInt(overview.erp_deliveries?.dead_letter)
+						})
+					]
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: merchants,
+					cols: [
+						{
+							label: "merchant_id",
+							render: (m) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(m.merchant_id, 20)
+							})
+						},
+						{
+							label: "店铺",
+							render: (m) => m.display_name
+						},
+						{
+							label: "service_id",
+							render: (m) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: m.service_id
+							})
+						},
+						{
+							label: "行业",
+							render: (m) => m.industry
+						},
+						{
+							label: "接待",
+							render: (m) => m.routing_mode
+						},
+						{
+							label: "状态",
+							render: (m) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: m.onboarding_state === "ready" ? "g" : "w",
+								children: m.onboarding_state
+							})
+						}
+					]
+				})
+			]
+		})] }) : null,
+		tab === "merchant" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+				title: "选择商户",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						style: {
+							marginBottom: 8,
+							flexWrap: "wrap"
+						},
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								style: { minWidth: 320 },
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+									value: merchantId,
+									onChange: (v) => {
+										setMerchantId(v);
+										loadMerchant(v);
+									},
+									options: merchantOptions,
+									label: "选择商户"
+								})
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: () => loadMerchant(),
+								children: "读取档案"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: () => loadMerchantList(),
+								children: "刷新列表"
+							})
+						]
+					}),
+					merchant ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "stat-grid",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "店铺",
+								value: merchant.display_name,
+								sub: merchant.service_id
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "merchant_id",
+								value: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									children: short(merchant.merchant_id, 22)
+								}),
+								sub: merchant.industry
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "接待模式",
+								value: merchant.routing_mode,
+								sub: merchant.availability
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Stat, {
+								label: "认证",
+								value: merchant.certification_status,
+								sub: merchant.onboarding_state
+							})
+						]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "hint",
+						children: "选择商户后读取档案。"
+					}),
+					card ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", {
+							className: "subhead",
+							children: "签名身份卡"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CardPreview, { card }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+							title: "身份卡原始 JSON",
+							payload: card
+						})
+					] }) : null
+				]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+				title: "资料与行业模板",
+				note: "修改会立即反映到之后下发的签名身份卡；重新应用模板只会补齐缺失的种子商品与时段，不覆盖已改内容",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "form-grid",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "店铺名称",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: bizName,
+								onChange: (e) => setBizName(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "简介",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: bizDesc,
+								onChange: (e) => setBizDesc(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "接待模式",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								value: bizRouting,
+								onChange: setBizRouting,
+								options: ROUTING,
+								label: "接待模式"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "可用状态",
+							hint: "online / away / offline",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: bizAvailability,
+								onChange: (e) => setBizAvailability(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "自动客服欢迎语",
+							className: "span-2",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: bizWelcome,
+								onChange: (e) => setBizWelcome(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "span-2 row",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								variant: "filled",
+								size: "sm",
+								onClick: () => saveMerchant(),
+								disabled: !merchantId,
+								children: "保存资料"
+							})
+						})
+					]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						marginTop: 12,
+						flexWrap: "wrap"
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: { minWidth: 260 },
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+							value: applyIndustry,
+							onChange: setApplyIndustry,
+							options: INDUSTRIES,
+							label: "行业模板"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						disabled: !merchantId,
+						onClick: () => act("重新应用行业模板", () => call("bizTemplate", {
+							params: { merchant_id: merchantId },
+							body: { industry: applyIndustry }
+						})).then(() => loadCatalog()),
+						children: "应用行业模板"
+					})]
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+				title: "商品目录",
+				note: "四种履约类型：physical_goods / local_service / digital_entitlement / ai_compute；后两者由权益与计量引擎核销，目录与卡片拒绝任何外部支付链接",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "row",
+						style: { marginBottom: 8 },
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => loadCatalog(),
+							children: "刷新目录"
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+						rows: items,
+						cols: [
+							{
+								label: "item_id",
+								render: (i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									children: short(i.item_id, 20)
+								})
+							},
+							{
+								label: "标题",
+								render: (i) => i.title
+							},
+							{
+								label: "履约",
+								render: (i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: i.fulfillment_type === "physical_goods" ? "i" : "g",
+									children: i.fulfillment_type
+								})
+							},
+							{
+								label: "价格(分)",
+								render: (i) => fmtInt(i.price_minor) + " " + i.currency
+							},
+							{
+								label: "库存",
+								render: (i) => fmtInt(i.inventory)
+							},
+							{
+								label: "上架",
+								render: (i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: i.listing_state === "listed" ? "g" : "w",
+									children: i.listing_state
+								})
+							}
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						style: {
+							display: "grid",
+							gap: 12,
+							marginTop: 12
+						},
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+								title: "新建商品",
+								hint: "数字/算力商品不需要库存；ai_compute 建议在 metadata 里写明 credit_unit",
+								body: "{\"external_item_id\": \"sku.handmade.mug\", \"title\": \"手作马克杯\",\n \"description\": \"每只略有不同。\", \"fulfillment_type\": \"physical_goods\",\n \"price_minor\": 5900, \"currency\": \"CNY\", \"inventory\": 20}",
+								onRun: (t) => act("新建商品", () => call("bizCatalogCreate", {
+									params: { merchant_id: merchantId },
+									body: parseJson(t)
+								})).then(() => loadCatalog())
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+								title: "批量同步目录",
+								hint: "按 external_item_id 幂等：存在则更新，不存在则创建",
+								body: "{\"items\": [{\"external_item_id\": \"sku.handmade.mug\", \"title\": \"手作马克杯\",\n \"fulfillment_type\": \"physical_goods\", \"price_minor\": 6200, \"currency\": \"CNY\", \"inventory\": 18}]}",
+								onRun: (t) => act("同步目录", () => call("bizCatalogSync", {
+									params: { merchant_id: merchantId },
+									body: parseJson(t)
+								})).then(() => loadCatalog())
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+								label: "目标 item_id（更新单个商品）",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									value: itemId,
+									onChange: (e) => setItemId(e.target.value),
+									placeholder: "item_…"
+								})
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+								title: "更新单个商品",
+								body: "{\"price_minor\": 5500, \"inventory\": 16, \"listing_state\": \"listed\"}",
+								onRun: (t) => act("更新商品", () => call("bizCatalogUpdate", {
+									params: {
+										merchant_id: merchantId,
+										item_id: itemId
+									},
+									body: parseJson(t)
+								})).then(() => loadCatalog())
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+								title: "发布可预约时段",
+								hint: "starts_at_ms/ends_at_ms 为毫秒时间戳；留空 item_id 表示通用时段",
+								body: "{\"slots\": [{\"starts_at_ms\": 1893456000000, \"ends_at_ms\": 1893459600000,\n \"capacity\": 1, \"item_id\": \"\"}]}",
+								onRun: (t) => act("发布时段", () => call("bizSlotsPublish", {
+									params: { merchant_id: merchantId },
+									body: parseJson(t)
+								}))
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+								title: "新增知识库问答",
+								hint: "AI 客服先查知识库；未命中且无人接单时生成需要人工审批的任务",
+								body: "{\"title\": \"退换货政策\", \"body\": \"签收后 7 天内可申请无理由退货，数字商品激活后不支持退款。\"}",
+								onRun: (t) => act("新增知识库", () => call("bizKbAdd", {
+									params: { merchant_id: merchantId },
+									body: parseJson(t)
+								}))
+							})
+						]
+					})
+				]
+			})
+		] }) : null,
+		tab === "orders" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "订单状态机",
+			note: "draft → pending_confirmation → confirmed → processing → fulfilled → completed；取消/退款会回补库存；每次流转都会生成新的订单卡并触发 ERP 出站（已配置且启用时）",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadOrders(),
+						children: "刷新订单"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: orders,
+					cols: [
+						{
+							label: "order_id",
+							render: (o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(o.order_id, 20)
+							})
+						},
+						{
+							label: "顾客（pairwise）",
+							render: (o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(o.pairwise_connection_id, 20)
+							})
+						},
+						{
+							label: "金额(分)",
+							render: (o) => fmtInt(o.total_minor) + " " + o.currency
+						},
+						{
+							label: "状态",
+							render: (o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: o.state === "completed" ? "g" : o.state === "cancelled" || o.state === "refunded" ? "b" : "w",
+								children: o.state
+							})
+						},
+						{
+							label: "外部单号",
+							render: (o) => o.external_order_id ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: o.external_order_id
+							}) : "—"
+						},
+						{
+							label: "更新时间",
+							render: (o) => ago(o.updated_at_ms)
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "grid2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 order_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: orderId,
+								onChange: (e) => setOrderId(e.target.value),
+								placeholder: "ord_…"
+							})
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标状态",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								value: orderState,
+								onChange: setOrderState,
+								options: ORDER_STATES,
+								label: "订单目标状态"
+							})
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						style: { flexWrap: "wrap" },
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("流转订单", () => call("bizOrderTransition", {
+								params: { order_id: orderId },
+								body: { state: orderState }
+							})).then(() => loadOrders()),
+							children: "执行流转"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("绑定外部单号", () => call("bizOrderExternal", {
+								params: { order_id: orderId },
+								body: { external_order_id: "EXT-" + Date.now().toString(36) }
+							})).then(() => loadOrders()),
+							children: "绑定外部单号"
+						})]
+					})]
+				})
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "售后工单",
+			note: "顾客在卡片里发起退款/退货/咨询；商户审批后完成退款会流转订单并回补库存。工单卡片只带相对动作端点，不含外部支付链接",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadTickets(),
+						children: "刷新工单"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: tickets,
+					cols: [
+						{
+							label: "ticket_id",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(t.ticket_id, 20)
+							})
+						},
+						{
+							label: "类型",
+							render: (t) => t.kind
+						},
+						{
+							label: "原因",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								title: t.reason,
+								children: short(t.reason, 40)
+							})
+						},
+						{
+							label: "订单",
+							render: (t) => t.order_id ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(t.order_id, 18)
+							}) : "—"
+						},
+						{
+							label: "状态",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: t.state === "resolved" || t.state === "approved" ? "g" : t.state === "open" ? "w" : "b",
+								children: t.state
+							})
+						},
+						{
+							label: "更新时间",
+							render: (t) => ago(t.updated_at_ms)
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "grid2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 ticket_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: ticketId,
+								onChange: (e) => setTicketId(e.target.value),
+								placeholder: "tc_…"
+							})
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标状态",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+								value: ticketState,
+								onChange: setTicketState,
+								options: [
+									["approved", "approved"],
+									["rejected", "rejected"],
+									["resolved", "resolved"],
+									["cancelled", "cancelled"]
+								],
+								label: "售后目标状态"
+							})
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("更新工单", () => call("bizTicketUpdate", {
+								params: { ticket_id: ticketId },
+								body: { state: ticketState }
+							})).then(() => loadTickets()),
+							children: "更新工单"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("完成退款", () => call("bizTicketRefund", {
+								params: { ticket_id: ticketId },
+								body: {}
+							})).then(() => {
+								loadTickets();
+								loadOrders();
+							}),
+							children: "完成退款"
+						})]
+					})]
+				})
+			]
+		})] }) : null,
+		tab === "ai" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "AI 客服与人工任务",
+			note: "AI 先查商户知识库与商品目录；超出能力或顾客要求人工时生成 human_review 任务，审批后附带卡片回复，完成结果回写流程",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginBottom: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => loadAiTasks(),
+						children: "刷新任务"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: tasks,
+					cols: [
+						{
+							label: "task_id",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(t.task_id, 20)
+							})
+						},
+						{
+							label: "顾客（pairwise）",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(t.pairwise_connection_id, 20)
+							})
+						},
+						{
+							label: "问题",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								title: t.question,
+								children: short(t.question, 48)
+							})
+						},
+						{
+							label: "状态",
+							render: (t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: t.state === "completed" ? "g" : t.state === "pending_review" ? "w" : "b",
+								children: t.state
+							})
+						},
+						{
+							label: "创建",
+							render: (t) => ago(t.created_at_ms)
+						}
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "grid",
+						gap: 12,
+						marginTop: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "目标 task_id",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: taskId,
+								onChange: (e) => setTaskId(e.target.value),
+								placeholder: "task_…"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "row",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: () => act("审批 AI 任务", () => call("bizAiApprove", {
+									params: { task_id: taskId },
+									body: {}
+								})).then(() => loadAiTasks()),
+								children: "审批通过"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ActionBlock, {
+							title: "完成 AI 任务",
+							hint: "附带的人工答复会作为卡片回复顾客；ok=false 表示无法处理并转入售后",
+							body: "{\"ok\": true, \"result\": {\"answer\": \"已为您登记，客服会在 24 小时内联系。\"}}",
+							onRun: (t) => act("完成 AI 任务", () => call("bizAiComplete", {
+								params: { task_id: taskId },
+								body: parseJson(t)
+							})).then(() => loadAiTasks())
+						})
+					]
+				})
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "ERP 出站与回调",
+			note: "出站事件按商户密钥做 HMAC-SHA256（X-Popopx-Signature），失败指数退避、可重放，超过上限进入 dead_letter；入站回调先验签再解析，event_id 按商户去重",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "form-grid",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "ERP Webhook URL",
+						hint: "留空保存表示停用出站；回调地址模板：POST /api/v1/business/erp/inbound/{merchant_id}",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: erpUrl,
+							onChange: (e) => setErpUrl(e.target.value),
+							placeholder: "https://erp.example.com/popopx"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "启用出站",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, {
+							label: erpEnabled ? "已启用" : "已停用",
+							checked: erpEnabled,
+							onChange: setErpEnabled
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						marginTop: 8,
+						flexWrap: "wrap"
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("配置 ERP", () => call("bizErpConfigure", {
+								params: { merchant_id: merchantId },
+								body: {
+									webhook_url: erpUrl.trim(),
+									enabled: erpEnabled
+								}
+							})),
+							children: "保存 ERP 配置"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => act("立即补投", () => call("bizErpFlush", {
+								params: { merchant_id: merchantId },
+								body: {}
+							})).then(() => loadDeliveries()),
+							children: "立即补投"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => loadDeliveries(),
+							children: "刷新投递记录"
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: deliveries,
+					cols: [
+						{
+							label: "event_id",
+							render: (d) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: short(d.event_id, 18)
+							})
+						},
+						{
+							label: "方向",
+							render: (d) => d.direction
+						},
+						{
+							label: "类型",
+							render: (d) => d.event_type
+						},
+						{
+							label: "状态",
+							render: (d) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: d.status === "delivered" ? "g" : d.status === "dead_letter" ? "b" : "w",
+								children: d.status
+							})
+						},
+						{
+							label: "尝试",
+							render: (d) => fmtInt(d.attempts)
+						},
+						{
+							label: "下次重试",
+							render: (d) => d.next_attempt_at_ms ? ago(d.next_attempt_at_ms) : "—"
+						},
+						{
+							label: "响应",
+							render: (d) => d.last_status ? String(d.last_status) : "—"
+						}
+					]
+				})
+			]
+		})] }) : null,
+		tab === "sandbox" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "内置互动沙盒",
+			note: "不需要外接 ERP 或手机端：服务端用真实 consent/session 机制模拟一位顾客，逐步返回客户端将收到的 popopx.business.card.v1 卡片",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						marginBottom: 8,
+						flexWrap: "wrap"
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							size: "sm",
+							onClick: () => sandboxStart(),
+							disabled: !merchantId,
+							children: "开始沙盒（生成 pairwise 会话）"
+						}),
+						sand && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+							tone: "g",
+							children: ["pairwise ", short(sand.pairwise_connection_id, 22)]
+						}),
+						!merchantId ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "warnline",
+							children: "先在「商家与目录」选择商户。"
+						}) : null
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "沙盒会话保存在页面内存里；关闭页面或在最后一步执行「撤销同意并断开」后， 会话令牌与由同意派生的权益立刻失效，数据库里只留下不可逆的成对标识。"
+				}),
+				sand ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: {
+						flexWrap: "wrap",
+						gap: 6,
+						margin: "10px 0"
+					},
+					children: SANDBOX_STEPS.filter(([k]) => k !== "connect").map(([k, n]) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => sandboxStep(k),
+						children: n
+					}, k))
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", {
+						className: "subhead",
+						children: "最近一次返回的卡片"
+					}), sandCards.length ? sandCards.map((c, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CardPreview, { card: c }, i)) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "hint",
+						children: "点击上方任一步骤生成卡片。"
+					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", {
+						className: "subhead",
+						children: "会话摘要"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+						className: "mono",
+						style: { fontSize: 12 },
+						children: [
+							"merchant ",
+							short(sand.merchant?.merchant_id || merchantId, 22),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+							"pairwise ",
+							short(sand.pairwise_connection_id, 26),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+							"scopes ",
+							Array.isArray(sand.consent?.scopes) ? sand.consent.scopes.join(", ") : "—"
+						]
+					})] })]
+				})] }) : null
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "顾客协议演练",
+			note: "用沙盒会话直接调用顾客侧公开路由（带 X-Business-Pairwise / X-Business-Session），看到的是真实客户端会收到的响应；成对标识之外没有任何用户信息",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "form-grid",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "顾客路由",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+							value: customerKey,
+							onChange: (v) => setCustomerKey(v),
+							options: CUSTOMER_ROUTES.map((r) => [r.key, r.label]),
+							label: "顾客路由"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "请求体（JSON；GET 可留空）",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+							rows: 3,
+							className: "mono",
+							value: customerBody,
+							onChange: (e) => setCustomerBody(e.target.value),
+							"aria-label": "顾客请求体"
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						marginTop: 8,
+						flexWrap: "wrap"
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => runCustomer(),
+						children: sand ? "以沙盒会话发送" : "发送（无会话）"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => {
+							setCustomerBody("{}");
+							setCustomerResult(null);
+						},
+						children: "清空"
+					})]
+				}),
+				customerResult !== null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+					title: "顾客路由响应",
+					payload: customerResult
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", {
+					className: "subhead",
+					style: { marginTop: 16 },
+					children: "连接令牌兑换（顾客首次连接）"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "form-grid",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "连接令牌（bct_…）",
+						hint: "完成开店或沙盒开始时由服务端签发",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: redeemToken,
+							onChange: (e) => setRedeemToken(e.target.value),
+							mono: true,
+							placeholder: "bct_…"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "客户端随机 nonce",
+						hint: "同一 nonce 重放会被拒绝；这里每次使用新的随机值",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: redeemNonce,
+							onChange: (e) => setRedeemNonce(e.target.value),
+							mono: true
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "row",
+					style: { marginTop: 8 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => redeem(),
+						disabled: !redeemToken.trim() || !redeemNonce.trim(),
+						children: "兑换为 pairwise 会话"
+					})
+				})
+			]
+		})] }) : null,
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
+			title: "最近结果",
+			note: "最近 14 次操作的服务端原始响应",
+			children: out.length ? out.map((item, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+				title: item.title,
+				payload: item.payload
+			}, i)) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: "还没有操作。所有管理操作都要求管理令牌。"
+			})
+		})
+	] });
+}
 // src/views.ts
 var VIEWS = {
 	overview: Overview,
@@ -35910,7 +37520,8 @@ var VIEWS = {
 	diagnostics: DiagnosticsPanel,
 	pap: PapPanel,
 	store: StorePanel,
-	suite: SuitePanel
+	suite: SuitePanel,
+	business: BusinessPanel
 };
 // src/app.tsx
 function currentRoute() {
@@ -36088,6 +37699,11 @@ function Shell({ route, nonce, onGo, onRefresh, onLogout }) {
 			} catch (e) {
 				if (e.status !== 401) toast(errorMessage(e), "bad");
 			}
+			try {
+				const onboarding = await call("bizOnboarding");
+				const hash = window.location.hash || "#overview";
+				if (onboarding && onboarding.needs_onboarding && hash === "#overview") window.location.hash = "#business";
+			} catch {}
 		})();
 	}, []);
 	(0, import_react.useEffect)(() => {
@@ -37484,7 +39100,63 @@ var API = {
   /* —— 版本与安全更新（Signed Release Updates） —— */
   suiteUpdateStatus:    ["GET",  "/api/v1/admin/update/status"],
   suiteUpdateCheck:     ["POST", "/api/v1/admin/update/check"],
-  suiteUpdateApply:     ["POST", "/api/v1/admin/update/apply"]
+  suiteUpdateApply:     ["POST", "/api/v1/admin/update/apply"],
+
+  /* —— 商业套件（v12）：开店、目录、订单、售后、AI、ERP —— */
+  bizOverview:          ["GET",  "/api/v1/admin/business/overview"],
+  bizOnboarding:        ["GET",  "/api/v1/admin/business/onboarding"],
+  bizMerchantCreate:    ["POST", "/api/v1/admin/business/merchants"],
+  bizMerchants:         ["GET",  "/api/v1/admin/business/merchants"],
+  bizMerchant:          ["GET",  "/api/v1/admin/business/merchants/{merchant_id}"],
+  bizMerchantComplete:  ["POST", "/api/v1/admin/business/merchants/{merchant_id}/complete"],
+  bizMerchantUpdate:    ["POST", "/api/v1/admin/business/merchants/{merchant_id}/update"],
+  bizTemplate:          ["POST", "/api/v1/admin/business/merchants/{merchant_id}/templates"],
+  bizCatalogAdmin:      ["GET",  "/api/v1/admin/business/merchants/{merchant_id}/catalog"],
+  bizCatalogCreate:     ["POST", "/api/v1/admin/business/merchants/{merchant_id}/catalog"],
+  bizCatalogSync:       ["POST", "/api/v1/admin/business/merchants/{merchant_id}/catalog/sync"],
+  bizCatalogUpdate:     ["POST", "/api/v1/admin/business/merchants/{merchant_id}/catalog/{item_id}"],
+  bizOrdersAdmin:       ["GET",  "/api/v1/admin/business/orders"],
+  bizOrderTransition:   ["POST", "/api/v1/admin/business/orders/{order_id}/transition"],
+  bizOrderExternal:     ["POST", "/api/v1/admin/business/orders/{order_id}/external"],
+  bizErpConfigure:      ["POST", "/api/v1/admin/business/merchants/{merchant_id}/erp"],
+  bizErpFlush:          ["POST", "/api/v1/admin/business/merchants/{merchant_id}/erp/flush"],
+  bizDeliveries:        ["GET",  "/api/v1/admin/business/merchants/{merchant_id}/deliveries"],
+  bizTicketsAdmin:      ["GET",  "/api/v1/admin/business/merchants/{merchant_id}/after-sales"],
+  bizTicketUpdate:      ["POST", "/api/v1/admin/business/after-sales/{ticket_id}/update"],
+  bizTicketRefund:      ["POST", "/api/v1/admin/business/after-sales/{ticket_id}/refund"],
+  bizAiTasks:           ["GET",  "/api/v1/admin/business/ai/tasks"],
+  bizAiApprove:         ["POST", "/api/v1/admin/business/ai/tasks/{task_id}/approve"],
+  bizAiComplete:        ["POST", "/api/v1/admin/business/ai/tasks/{task_id}/complete"],
+  bizKbAdd:             ["POST", "/api/v1/admin/business/merchants/{merchant_id}/kb"],
+  bizSlotsPublish:      ["POST", "/api/v1/admin/business/merchants/{merchant_id}/slots"],
+  bizSandboxStart:      ["GET",  "/api/v1/admin/business/sandbox/{merchant_id}/start"],
+  bizSandboxStep:       ["POST", "/api/v1/admin/business/sandbox/{merchant_id}/step"],
+
+  /* —— 商业套件（v12）：顾客侧公开协议 —— */
+  bizRedeem:            ["POST", "/api/v1/business/connect/redeem"],
+  bizMerchantInfo:      ["GET",  "/api/v1/business/merchant"],
+  bizCatalog:           ["GET",  "/api/v1/business/catalog"],
+  bizCart:              ["POST", "/api/v1/business/cart"],
+  bizOrderNew:          ["POST", "/api/v1/business/orders"],
+  bizOrders:            ["GET",  "/api/v1/business/orders"],
+  bizOrderConfirm:      ["POST", "/api/v1/business/orders/confirm"],
+  bizOrderCancel:       ["POST", "/api/v1/business/orders/cancel"],
+  bizSlots:             ["GET",  "/api/v1/business/bookings/slots"],
+  bizBook:              ["POST", "/api/v1/business/bookings"],
+  bizBookCancel:        ["POST", "/api/v1/business/bookings/cancel"],
+  bizBookMove:          ["POST", "/api/v1/business/bookings/reschedule"],
+  bizQuoteNew:          ["POST", "/api/v1/business/quotes"],
+  bizQuoteDecide:       ["POST", "/api/v1/business/quotes/decide"],
+  bizWorkflows:         ["GET",  "/api/v1/business/workflows"],
+  bizFile:              ["POST", "/api/v1/business/files"],
+  bizTicketList:        ["GET",  "/api/v1/business/after-sales"],
+  bizTicketNew:         ["POST", "/api/v1/business/after-sales"],
+  bizTicketCancel:      ["POST", "/api/v1/business/after-sales/cancel"],
+  bizTicketProgress:    ["GET",  "/api/v1/business/after-sales/progress"],
+  bizSupport:           ["POST", "/api/v1/business/ai/support"],
+  bizTask:              ["GET",  "/api/v1/business/ai/task"],
+  bizMine:              ["GET",  "/api/v1/business/mine"],
+  bizErpInbound:        ["POST", "/api/v1/business/erp/inbound/{merchant_id}"]
 };
 
 var LINKS = {
