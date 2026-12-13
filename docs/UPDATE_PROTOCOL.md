@@ -67,16 +67,21 @@ The verifying key is **never taken from the manifest**. It is either:
   or
 - the operator's `POPOPX_UPDATE_PUBLIC_KEY` (self-hosted mirror key).
 
-The shipped built-in key is a **ceremony placeholder**: its private half was
-discarded when it was generated, so no manifest can currently verify against
-it — fail-closed by construction. Before the first signed release the
-maintainer runs the ceremony:
+The built-in key was replaced by the **2026-12-13 key ceremony**; fingerprint
+`sha256(public)` =
+`6db88636d56283bcbe159665f77e3b098d530a413280887c014c2d54b34ac436`. The
+maintainer ran:
 
 ```bash
 python3 official_tools/sign_release_manifest.py keygen --out release-signing.key
-# store the file's one-line content as the POPOPX_RELEASE_SIGNING_KEY repo secret
-# replace BUILTIN_OFFICIAL_PUBLIC_KEY with the printed public key
+# stored the file's one-line content as the POPOPX_RELEASE_SIGNING_KEY repo secret
+# replaced BUILTIN_OFFICIAL_PUBLIC_KEY with the printed public key
 ```
+
+The private half never entered this tree: the release workflow signs with the
+repository secret and verifies the signature against the built-in key before
+uploading. A missing secret still yields an unsigned manifest that every node
+refuses (`signature_invalid`) — fail-closed by construction.
 
 The pure-Python Ed25519 used here (`gateway/commerce/ed25519.py`) deliberately
 does not reject the eight small-order public keys. That is not an opening in
@@ -233,7 +238,7 @@ bytes that do not verify produces `fetch_failed` / `fetch_http_error` /
   recovery) serialises updates on one host; it is not an orchestrator.
 - **No downgrade path.** Only strictly newer versions apply; restoring an old
   release is an operator action on the tree and the `.bak` file.
-- **Key ceremony is manual.** Until the maintainer replaces the placeholder
-  key, signed updates cannot verify — deliberately.
+- **Key ceremony is manual.** Completed 2026-12-13 (fingerprint above); any
+  future key rotation is again an offline, owner-run ceremony.
 - **The probe trusts the local URL.** `POPOPX_UPDATE_HEALTH_URL` defaults to
   loopback; pointing it at another host makes that host's answer the gate.

@@ -3,37 +3,41 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
-## v1.2.0 — release pending (version aligned 2026-12-08; tag-ready tree 2026-12-12)
+## v1.2.0 — 2026-12-13
 
 Release entry for everything between `v1.1.0` (`e5c5395`, annotated tag object `2b38c10`) and
-the tag-ready tree (`1f9d3e48`, PR #19: `ff79fc09` plus the release-readiness branch). The
-version is aligned at
-**1.2.0** in four files / five places (`gateway/app/__init__.py`, `gateway/app/main.py`,
-`console/package.json`, and the two root entries of `console/package-lock.json`). **No tag or
-GitHub Release exists for this version**; the release chain remains blocked at the R10 staging
-prerequisites (`docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`) — Environment, host/TLS, isolated
-database, backup drill, merchant sandbox, relay, monitoring and the execution window are
-owner-supplied inputs (`docs/audit/R10_STAGING_MANUAL_INPUT_CHECKLIST.md`, status
-`BLOCKED_STAGING_PREREQUISITES`). This entry is the release-to-be record, not a tag
-announcement.
+the `v1.2.0` release tree. The version is aligned at **1.2.0** in four files / five places
+(`gateway/app/__init__.py`, `gateway/app/main.py`, `console/package.json`, and the two root
+entries of `console/package-lock.json`). **Released 2026-12-13**: annotated tag `v1.2.0` and a
+GitHub Release (not draft, not pre-release) carrying the update tarball,
+`release-manifest.json`, its detached Ed25519 signature and `SHA256SUMS`, produced by
+`.github/workflows/release.yml` from the published Release event. Publishing is not a staging
+acceptance: the R10 staging prerequisites (Environment, host/TLS, isolated database, backup
+drill, merchant sandbox, relay, monitoring, execution window — owner-supplied inputs,
+`docs/audit/R10_STAGING_MANUAL_INPUT_CHECKLIST.md`) remain
+`BLOCKED_STAGING_PREREQUISITES`.
 
-- **Draft release notes**: [`docs/RELEASE_NOTES_v1.2.0_DRAFT.md`](docs/RELEASE_NOTES_v1.2.0_DRAFT.md)
+- **Release notes**: [`docs/RELEASE_NOTES_v1.2.0.md`](docs/RELEASE_NOTES_v1.2.0.md)
   compares `v1.1.0` (`e5c5395`: schema v3, 3460/40, wheel-less 3271/37, pytest 125) with the
-  1.2.0-ready tree (schema v13, 4624/75, 4342/72, pytest 344), states the upgrade boundary
+  release tree (schema v13, 4624/75, 4342/72, pytest 344), states the upgrade boundary
   (verified hot backup before v3 → v13, no database downgrade) and the pinned-install policy
-  (`main` is developer-only; production runs a commit/tag pin plus SHA-256), and carries the
-  explicit not-verified list (Docker image build, real Stripe/Shopify/WooCommerce, real-device
-  card rendering, cross-product PAP roundtrip, updater live event/restarts, `--with-node` real
-  download, live Node-RED/Activepieces/DAV stacks). Draft only: **no tag or Release was
-  created**.
-
+  (production runs the `v1.2.0` tag pin plus SHA-256; `main` is developer-only), and carries
+  the explicit not-verified list (Docker image build, real Stripe/Shopify/WooCommerce,
+  real-device card rendering, cross-product PAP roundtrip, launchd/systemd update restarts,
+  `--with-node` real download, live Node-RED/Activepieces/DAV stacks).
+- **Release signing key ceremony (2026-12-13)**: the built-in verifying key was replaced with
+  the production Ed25519 key (fingerprint
+  `6db88636d56283bcbe159665f77e3b098d530a413280887c014c2d54b34ac436`); the private half is
+  stored only as the `POPOPX_RELEASE_SIGNING_KEY` repository secret and never entered the
+  tree. A local sign → verify roundtrip against the embedded key passed before publication.
 - **Release chain since the RC**: PR #5 (`release/v1.2.0`, head `d77a8aa`, run `47960654303`
   8/8 → merge `2fa3297`) certified the security-hardening round; every later delivery below
-  merged through the same 8-check gate with a real non-author approval (PRs #9–#18).
-- **Final measured tree** (2026-12-12): self-test **4624 checks / 75 groups** on 3.9.6 and
-  3.11.18; wheel-less **4342 / 72** on both tiers with the same three named SKIPPED groups
-  (identity `4342 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4624`); pytest **344 passed
-  across 26 files**; `--print-routes` declares **287** routes, **64** public, **357** total
+  merged through the same 8-check gate with a real non-author approval (PRs #9–#20).
+- **Final measured tree** (release tree, 2026-12-13; counts unchanged since 2026-12-12):
+  self-test **4624 checks / 75 groups** on 3.9.6 and 3.11.18; wheel-less **4342 / 72** on
+  both tiers with the same three named SKIPPED groups (identity
+  `4342 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4624`); pytest **344 passed across
+  26 files**; `--print-routes` declares **287** routes, **64** public, **357** total
   (287 + 70 plugin); schema **v13**; `.env.example` **94** keys; check-tables PASS
   `API 352 · LINKS 2 · call keys 316 · link keys 2`; console static 1,553,348 B.
 - **Production interpreter**: CPython 3.11 only (D1). Python 3.9 remains a CI compatibility
@@ -45,7 +49,7 @@ announcement.
 
 Two public probes split the two questions a restart-vs-drain decision needs, and the release
 documentation and community files were brought up to the tree's actual state. No tag, Release
-or deployment accompanies this entry.
+or deployment accompanied that round; the tag was cut later, on 2026-12-13.
 
 - **`GET /health/live`** answers `200 {"status":"live","version":"1.2.0"}` whenever the process
   and event loop respond; a monkeypatched `sqlite3.OperationalError` from the real query path
@@ -68,7 +72,8 @@ or deployment accompanies this entry.
 - **`docs/ECOSYSTEM_BOUNDARIES.md`**: one boundary table plus a selection table for Service
   Suite / Bot Studio / Mac Node / POPOPX Embedded (PECS) / clients; the loopback-only node
   relationship and the "builtin identity ≠ bundled code" clarification; six common
-  misunderstandings, including the untagged 1.2.0 and the unsigned cards.
+  misunderstandings, including the release status of 1.2.0 (then untagged; released
+  2026-12-13) and the unsigned cards.
 - **`docs/EXAMPLES_AND_REJECT_CODES.md`**: workflow outbound/inbound HMAC examples with a
   raw-byte-capturing Node-RED middleware and an Activepieces code step (including the
   re-serialization caveat), CardDAV/CalDAV probes, a runnable stdlib-only MCP anonymous-buyer
@@ -125,8 +130,9 @@ PR #17 (`0662dc7` → `6698b1c`): a merchant-facing suite on top of the store no
 PR #16 (`942119f` → `cf0a2f8`): `popopx-suite update` is a signed transaction, not `git pull`.
 
 - Manifest `popopx.release.manifest.v1`; Ed25519 signature verified over the raw bytes
-  **before** JSON parsing; the built-in public key is an explicit ceremony placeholder, so the
-  channel fails closed until the key ceremony happens.
+  **before** JSON parsing; at merge time the built-in public key was an explicit ceremony
+  placeholder (replaced by the production key in the 2026-12-13 ceremony above), so the
+  channel fails closed until a real key is in place.
 - Fetch → verify → gate (`schema_too_old`) → streamed size + SHA-256 → SQLite hot backup
   (`integrity_check`, 0600, `O_EXCL`) → atomic `releases/<ver>` + `current` switch (or legacy
   rename switch) → argv restart → `/healthz` version probe → automatic rollback with per-step
