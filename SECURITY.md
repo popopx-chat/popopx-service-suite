@@ -9,7 +9,7 @@ than read about it later.
 | Version | Supported |
 |---|---|
 | `main` (latest commit) | Yes — fixes land here first |
-| `1.2.0` (version literal; **no tag/Release yet**) | Yes, once tagged; until then `main` is the support line |
+| `v1.2.0` (released 2026-12-13) | Yes — current release; fixes land on `main` first |
 | Older tags/releases | No — no backports |
 
 Hardening defaults, known residual risks and rollback steps are documented in

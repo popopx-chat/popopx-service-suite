@@ -41,14 +41,13 @@ MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ARTIFACTS = 32
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024 * 1024
 
-#: Baseline verifying key shipped built in. This is a **ceremony placeholder**:
-#: its private half was discarded when it was generated, so no manifest can be
-#: signed against it. Before the first signed release the maintainer runs
-#: ``python -m updater keygen``, stores the private key as the
-#: ``POPOPX_RELEASE_SIGNING_KEY`` repository secret and replaces this constant
-#: with the printed public key. Hosts that run a self-hosted mirror set
+#: Official verifying key shipped built in. Generated in the 2026-12-13 release
+#: ceremony; fingerprint ``sha256(public)`` =
+#: ``6db88636d56283bcbe159665f77e3b098d530a413280887c014c2d54b34ac436``. The
+#: private half exists only as the ``POPOPX_RELEASE_SIGNING_KEY`` repository
+#: secret, never in this tree. Hosts that run a self-hosted mirror set
 #: ``POPOPX_UPDATE_PUBLIC_KEY`` instead of replacing the constant.
-BUILTIN_OFFICIAL_PUBLIC_KEY = "DMlQ-dVtkVd4qs3-NQCe3pmshKqKeNSvNQVmb3NDzoo"
+BUILTIN_OFFICIAL_PUBLIC_KEY = "cRopkIGGYr20T9zW27bnOel0iid3Z5FsIBVtXCGrb_w"
 
 _VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

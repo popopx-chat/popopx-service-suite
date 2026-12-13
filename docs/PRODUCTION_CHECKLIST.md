@@ -1,6 +1,6 @@
 # PRODUCTION CHECKLIST — POPOPX Service Suite
 
-- 适用版本：`main` @ `1f9d3e48` + 本分支（2026-12-13；schema v13，版本字面量 1.2.0，**尚无 tag/Release**）。
+- 适用版本：`v1.2.0`（annotated tag，2026-12-13 发布；schema v13，版本字面量 1.2.0）。
 - 定位：这是一页式上线清单，回答"生产环境要打开什么、默认关着什么、怎么开、怎么回滚"。
   逐项命令、nginx 片段与主机基线的完整版在
   [`docs/security/PRODUCTION_SECURITY_CHECKLIST.md`](security/PRODUCTION_SECURITY_CHECKLIST.md)，
@@ -14,15 +14,16 @@
 
 - 生产安装**不得**执行 `main` 分支上的脚本——它的字节每天都可能变。开发者跟分支才用
   `main` 检出里的 `./scripts/quickstart.sh`。
-- 当前 Latest Release **`v1.1.0`（2026-12-05，tag 对象 `2b38c10`，peeled `e5c5395`）早于
-  `scripts/quickstart.sh`**（该脚本随 1.2.0 待发布树引入），所以 v1.1.0 的一键安装用该 tag
-  自带的 `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`；quickstart 只能
-  按不可变 commit 钉死（v1.2.0 打 Tag 后改钉 `refs/tags/v1.2.0^{}`，并从 tag 内文件重取摘要）：
+- 当前 Latest Release 是 **`v1.2.0`（annotated tag，2026-12-13）**，quickstart 直接钉
+  `refs/tags/v1.2.0`（URL 里写 `v1.2.0`），摘要从 tag 内文件重取，不要复制到更晚的树。
+  `v1.1.0`（2026-12-05，tag 对象 `2b38c10`，peeled `e5c5395`）早于
+  `scripts/quickstart.sh`（该脚本随 1.2.0 树引入），要与它对齐的安装用该 tag 自带的
+  `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`：
 
 ```bash
-PIN=1f9d3e481d1f27089a2af6ac0f1f512a042d50b6
+PIN=v1.2.0
 curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
-echo "f8abb88a9ae2d231476d261842d04245a00a3f3f8120a905bbf7e86f5c44e496  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
@@ -224,8 +225,11 @@ popopx-suite update daemon    # update 循环（--once 供 cron）
 - 更新是**签名事务**：验签（签名先于解析）→ 校验 artifact SHA-256/大小 →
   热备份（`integrity_check`）→ 原子切换 → 重启 → `/healthz` 探针，失败自动回滚。
   不是 `git pull`。
-- 只升不降；单机锁 `.popopx-update.lock`（pid 检查）；内置公钥是仪式占位符，
-  key ceremony 完成前验证不了任何 manifest——fail-closed，别把更新通道当已开通。
+- 只升不降；单机锁 `.popopx-update.lock`（pid 检查）。内置发布公钥已于 2026-12-13
+  仪式替换为生产键（指纹 `sha256(public)` =
+  `6db88636d56283bcbe159665f77e3b098d530a413280887c014c2d54b34ac436`，完整值见
+  `gateway/updater/manifest.py`）；私钥只存在于仓库 secret
+  `POPOPX_RELEASE_SIGNING_KEY`，不在代码树中。发布事件缺失签名时节点仍 fail-closed。
 
 ## 7. 单实例边界（写进值班手册）
 
@@ -253,7 +257,7 @@ popopx-suite update daemon    # update 循环（--once 供 cron）
 - 新增 `POPOPX_*` 键必须同步 `.env.example`（自测有漂移门）。
 - 自检/pytest/路由计数变化必须与 CI 门禁、README 双语计数同一次提交更新。
 - 密码学格式、协议字段、迁移方式的改动：先停下、出方案、等确认。
-- 发布边界：`1.2.0` 已对齐但**没有 tag/Release**；R10 staging 前置项
+- 发布边界：`v1.2.0` 已于 2026-12-13 打 annotated tag 并发布 GitHub Release
+  （资产由 `release.yml` 生成、Ed25519 签名并附 `SHA256SUMS`）；R10 staging 前置项
   （Environment、主机/TLS、隔离 DB、备份演练、商户沙箱、relay、监控、执行窗口）
-  仍为外部署主提供项，状态 `BLOCKED_STAGING_PREREQUISITES`。不要从绿色 CI
-  推断已发布。
+  仍为外部署主提供项，状态 `BLOCKED_STAGING_PREREQUISITES`。发布 ≠ staging/生产验收。

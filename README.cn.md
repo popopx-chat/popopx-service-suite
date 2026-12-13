@@ -24,18 +24,19 @@ docker compose up -d && docker compose logs gateway | grep 'admin token'   # 容
 ./scripts/quickstart.sh                                                    # 在 git 检出里直接跑（开发者）
 
 # 其他任何位置：按不可变钉死源执行，不要跑移动的 main
-PIN=1f9d3e481d1f27089a2af6ac0f1f512a042d50b6   # 1.2.0 待发布树；v1.1.0 还没有这个脚本
+PIN=v1.2.0   # annotated 发布 tag；v1.1.0 还没有这个脚本
 curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
-echo "f8abb88a9ae2d231476d261842d04245a00a3f3f8120a905bbf7e86f5c44e496  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux 用 sha256sum -c -
+echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux 用 sha256sum -c -
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
 摘要对不上就停：删掉文件，不执行。旧说明里指向 `main` 的 URL 只给跟分支的开发者用——生产
-安装执行的是不可变字节。当前 Latest Release 仍是 `v1.1.0`（2026-12-05，tag 对象 `2b38c10`，
-peeled `e5c5395`），早于 `scripts/quickstart.sh`；要与已发布 Release 对齐的安装用该 tag
-自带的 `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`。等 `v1.2.0`
-打 Tag 后（发布本身仍卡在 R10 staging 前置项），把 `PIN` 改钉 tag，并从 tag 内文件重取
-摘要——不要把这个 commit 钉当成「1.2.0」。
+安装执行的是不可变字节。本钉是 annotated `v1.2.0` tag（2026-12-13 发布）；上面的摘要已按
+该 tag 内的 `scripts/quickstart.sh` 重新取值——不要把它复制到更晚的树。`v1.1.0`
+（2026-12-05，tag 对象 `2b38c10`，peeled `e5c5395`）早于 `scripts/quickstart.sh`；要与该
+旧 Release 对齐的安装用其自带的 `install_macos.sh` / `install_ubuntu22.sh` /
+`docker-compose.yml`。R10 staging 准入仍为 `BLOCKED_STAGING_PREREQUISITES`：本次 Release
+发布的是不可变安装字节，不是 staging 验收。
 
 首次启动就是零配置引导：自动生成管理员令牌、保险库主密钥、商户签名种子与 v13 SQLite
 数据库，落在 `POPOPX_DATA_DIR`（默认 `~/.popopx`；目录 `0700`、文件 `0600`），并且只把
@@ -926,7 +927,7 @@ HTTP 200 应答 `/healthz` **并且**报出刚装上的版本号；切换之后�
 其 `.sig`、归档与 `SHA256SUMS` 附加到**已存在**的 Release 上——它自己绝不创建 Tag 或
 Release——缺少 `POPOPX_RELEASE_SIGNING_KEY` Secret 时它上传**未签名**清单，升级节点以
 `signature_invalid` 拒绝：失败关闭是设计好的结局。清单 schema、事务的精确顺序、模式表与
-诚实边界（重启命令按配置受信、legacy 布局的崩溃窗口、没有降级路径、手工密钥仪式）都在
+诚实边界（重启命令按配置受信、legacy 布局的崩溃窗口、没有降级路径、2026-12-13 密钥仪式）都在
 [`docs/UPDATE_PROTOCOL.md`](docs/UPDATE_PROTOCOL.md)；运维入口是 `scripts/popopx-suite`
 （`popopx-suite update status|check|apply|update|daemon`）。
 

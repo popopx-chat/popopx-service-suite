@@ -28,20 +28,21 @@ docker compose up -d && docker compose logs gateway | grep 'admin token'   # con
 ./scripts/quickstart.sh                                                    # from a git checkout (developers)
 
 # anywhere else: run an immutable pin, never the moving main branch
-PIN=1f9d3e481d1f27089a2af6ac0f1f512a042d50b6   # 1.2.0-ready tree; v1.1.0 predates this script
+PIN=v1.2.0   # annotated release tag; v1.1.0 predates this script
 curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
-echo "f8abb88a9ae2d231476d261842d04245a00a3f3f8120a905bbf7e86f5c44e496  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
 A digest mismatch is a stop sign: delete the file, do not run it. The `main` URL in older
 instructions is for developers tracking the branch; production installs execute immutable
-bytes. The current Latest Release is still `v1.1.0` (2026-12-05, tag object `2b38c10`,
-peeled `e5c5395`), which predates `scripts/quickstart.sh`; installs that must match the
-published Release use that tag's own `install_macos.sh` / `install_ubuntu22.sh` /
-`docker-compose.yml`. When `v1.2.0` is tagged (the release itself is still blocked at the
-R10 staging prerequisites), re-pin `PIN` to the tag and take the digest from the tagged
-file — do not carry this commit pin forward as "1.2.0".
+bytes. This pin is the annotated `v1.2.0` tag (released 2026-12-13); the digest above was
+re-derived from `scripts/quickstart.sh` at that tag — never copy it forward to a later
+tree. `v1.1.0` (2026-12-05, tag object `2b38c10`, peeled `e5c5395`) predates
+`scripts/quickstart.sh`; installs that must match that older Release use its own
+`install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`. R10 staging admission
+remains `BLOCKED_STAGING_PREREQUISITES`: the Release publishes immutable install bytes, it
+is not a staging acceptance.
 
 The first boot is the zero-config bootstrap: it mints the admin token, the vault master
 key, the business signing seed and the v13 SQLite database under `POPOPX_DATA_DIR`
@@ -1152,7 +1153,7 @@ after spawning a detached child so the request survives the restart). The releas
 without the `POPOPX_RELEASE_SIGNING_KEY` secret it uploads the manifest **unsigned**, which
 updating nodes refuse with `signature_invalid`: fail-closed by design. The manifest schema,
 the exact transaction ordering, the modes table and the honest limits (trusted restart
-command, legacy crash window, no downgrade path, the manual key ceremony) live in
+command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) live in
 [`docs/UPDATE_PROTOCOL.md`](docs/UPDATE_PROTOCOL.md); the operator entry point is
 `scripts/popopx-suite` (`popopx-suite update status|check|apply|update|daemon`).
 

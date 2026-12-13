@@ -1,22 +1,31 @@
-# RELEASE NOTES — v1.2.0 (DRAFT)
+# RELEASE NOTES — v1.2.0 (2026-12-13)
 
-**Status: draft for review. No tag and no GitHub Release exist for 1.2.0.** The version string
-is aligned (`1.2.0`, in four files / five places: `gateway/app/__init__.py`, `gateway/app/main.py`,
-`console/package.json` and the two root entries of `console/package-lock.json`), but the release
-chain is blocked at the R10 staging prerequisites (`docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`;
-status `BLOCKED_STAGING_PREREQUISITES`). Do not quote this document as an announcement and do not
-infer a release from green CI.
+**Status: released 2026-12-13.** Annotated tag `v1.2.0` plus a GitHub Release (not draft, not
+pre-release) carrying `popopx-service-suite-1.2.0.tar.gz`, `release-manifest.json`, its
+detached Ed25519 signature and `SHA256SUMS`. The version string is aligned at `1.2.0` in four
+files / five places (`gateway/app/__init__.py`, `gateway/app/main.py`, `console/package.json`
+and the two root entries of `console/package-lock.json`). The release was published on
+explicit owner authorization; **R10 staging admission remains
+`BLOCKED_STAGING_PREREQUISITES`** (`docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`) — a
+published Release is not a staging acceptance and not a production deployment.
 
-草稿：`v1.2.0` 尚未打 Tag、未发 Release；R10 staging 前置项（Environment、主机/TLS、隔离 DB、
-备份演练、商户沙箱、relay、监控、执行窗口）仍未完成。本文件不是发布公告。
+中文：`v1.2.0` 已于 2026-12-13 打 annotated Tag 并发布 GitHub Release（非 Draft、非
+Pre-release），资产含更新归档、`release-manifest.json`、其 Ed25519 分离签名与
+`SHA256SUMS`。R10 staging 前置项（Environment、主机/TLS、隔离 DB、备份演练、商户沙箱、
+relay、监控、执行窗口）仍未完成，状态 `BLOCKED_STAGING_PREREQUISITES`——发布不等于预发或
+生产验收。
 
-- Baseline for this draft: `main @ 1f9d3e481d1f27089a2af6ac0f1f512a042d50b6` (2026-12-12).
+- Release tree: the commit peeled from annotated tag `v1.2.0` (the tag object and peeled
+  commit are shown on the GitHub Release page).
+- Signing: Ed25519 key ceremony completed 2026-12-13; built-in verifying key fingerprint
+  `sha256(public)` = `6db88636d56283bcbe159665f77e3b098d530a413280887c014c2d54b34ac436`.
+  The private half exists only as the `POPOPX_RELEASE_SIGNING_KEY` repository secret.
 - Previous release: `v1.1.0`, annotated tag object `2b38c10`, peeled commit `e5c5395`,
-  published 2026-12-05T00:34:31Z — still the only GitHub Release.
+  published 2026-12-05T00:34:31Z.
 
 ## What changed since v1.1.0
 
-| Area | v1.1.0 (`e5c5395`, 2026-12-05) | 1.2.0-ready main (`1f9d3e48`, 2026-12-12) |
+| Area | v1.1.0 (`e5c5395`, 2026-12-05) | v1.2.0 (2026-12-13) |
 |---|---|---|
 | SQLite schema | **v3** | **v13** (ten automatic, guarded migration steps; see the upgrade boundary below) |
 | Self-test | 3460 checks / 40 groups | **4624 / 75** wheeled; **4342 / 72** wheel-less with 3 named SKIPPED groups |
@@ -49,15 +58,15 @@ infer a release from green CI.
 
 ## Install and pinning policy
 
-- Production installs execute immutable bytes. The old `curl | bash` one-liner pointed at
-  `main`; the pinned form now in `README.md` / `README.cn.md` downloads
-  `scripts/quickstart.sh` from commit `1f9d3e48…`, verifies its SHA-256, and pins
-  `POPOPX_QUICKSTART_TARBALL` to the archive of the same commit so the script cannot fall back
-  to the moving branch.
-- `v1.1.0` **predates `scripts/quickstart.sh`** (the script arrived with the 1.2.0-ready tree).
-  Installs that must match the published Release use that tag's own `install_macos.sh` /
-  `install_ubuntu22.sh` / `docker-compose.yml`. When `v1.2.0` is actually tagged, re-pin to the
-  tag (peeled commit) and re-derive the digest from the tagged file.
+- Production installs execute immutable bytes. `README.md` / `README.cn.md` pin
+  `scripts/quickstart.sh` to the annotated `v1.2.0` tag, verify its SHA-256
+  (`a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43`), and pin
+  `POPOPX_QUICKSTART_TARBALL` to the archive of the same tag so the script cannot fall back
+  to the moving branch. Re-derive the digest from the tagged file for every future pin; never
+  copy this one forward.
+- `v1.1.0` **predates `scripts/quickstart.sh`** (the script arrived with the 1.2.0 tree).
+  Installs that must match the older Release use that tag's own `install_macos.sh` /
+  `install_ubuntu22.sh` / `docker-compose.yml`.
 - Zero-config is a bootstrap path only: run production with `POPOPX_ENV=production` **and**
   `POPOPX_ZERO_CONFIG=off`, supplying `POPOPX_ADMIN_TOKEN` and `POPOPX_VAULT_KEY` yourself.
   Production refuses `ZERO_CONFIG=on` (`ZeroConfigError`) and treats `auto` as a no-op.
@@ -79,19 +88,23 @@ the release announcement until evidence exists.
 | Real Stripe / Shopify / WooCommerce connectors | adapters default off; only sandbox/HMAC unit paths exercised; no live merchant account, webhook or settlement witnessed | README connector sections; `docs/EXAMPLES_AND_REJECT_CODES.md` |
 | Real-device signed-card rendering | card seal disabled; existing iOS clients neither verify nor display `cards.sig_hex` | `docs/PRODUCTION_CHECKLIST.md` §3.2; `docs/security/CARD_SEAL_DECISION.md` |
 | Cross-product PAP roundtrip (Suite ↔ Bot Studio / Mac Node) | Suite-side protocol + loopback tests only; no real register → dispatch → callback across products | `docs/PAP-PROTOCOL-V1.md`; ecosystem status tables |
-| Signed auto-update live event and service restarts | rollback/atomic-switch exercised in tests; a real GitHub release event and launchd/systemd restart through `popopx-suite update` not witnessed | CHANGELOG signed-update entry |
+| Signed auto-update: live release event and service restarts | the v1.2.0 publication is the first live `release: published` event and exercises asset/manifest/signature production; a `popopx-suite update` restart through launchd/systemd is still not witnessed | CHANGELOG signed-update entry |
 | `--with-node` real download path | SHA2-256 verification and wrapper generation linted; actual binary download/start against `smp1..8.popopx.chat` not verified in this sandbox | README macOS production section |
 | launchd `KeepAlive` after `kill -9`; `--uninstall` leftovers | not measured on real launchd | README macOS production section |
 | Live Node-RED / Activepieces / CardDAV / CalDAV servers | payload shapes and HMAC verified offline; no live stack witnessed | README connector sections |
 
-## Release-day checklist (only when the owner authorizes a tag)
+## Release record (2026-12-13)
 
-1. Decide the version: `v1.2.0` if the scope above is accepted, otherwise re-version and update
-   `CHANGELOG.md` plus this file (the 1.2.0 ghost-version problem is exactly what the draft
-   exists to avoid).
-2. Build assets on CI, sign `release-manifest.json`, publish `SHA256SUMS`; the release workflow
-   uploads assets to an existing Release — it never creates the tag or the Release itself.
-3. Re-pin the quickstart URLs and digest to the tag, and re-derive the SHA-256 from the tagged
-   file (never copy this commit-pinned digest forward).
-4. Remove the DRAFT banner, date these notes, and keep the not-verified table.
-5. Tag + Release is an owner-authorized step; nothing in this draft creates either.
+1. Version confirmed at `1.2.0` in all five literal sites; the finalization commit adds no
+   `check()` and changes no count pin.
+2. This document, `CHANGELOG.md`, the README twins and the production checklist were
+   finalized in one commit and merged through the reviewed 8-check gate.
+3. Annotated tag `v1.2.0` was created on the release merge commit and pushed.
+4. `gh release create v1.2.0` published the Release (not draft, not pre-release). The
+   `release: published` event runs `.github/workflows/release.yml`, which builds the update
+   tarball, writes and signs `release-manifest.json`, verifies the signature against the
+   built-in key, writes `SHA256SUMS` and uploads all four assets. The workflow never creates
+   a tag or a Release itself.
+5. The quickstart digest above was re-derived from `scripts/quickstart.sh` at the tag.
+6. Any future release re-derives its own digest from its own tagged file; the key ceremony is
+   repeated only when the signing key is rotated.
