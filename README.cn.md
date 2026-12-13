@@ -111,7 +111,7 @@ popopx-service-suite/
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
   `gateway/app/main.py:3916`）。这种机器能做的是跑 75 组自检里的 72 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4342 条 / 72 组** 就是这么来的，它不是一台正在
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4357 条 / 72 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -1020,7 +1020,7 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（94 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（95 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
@@ -1048,7 +1048,9 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 （默认 `auto`，只给未配置的部署自举；`POPOPX_ENV=production` 下 `on` 会被拒绝；`off` 关闭）、
 `POPOPX_DATA_DIR`（默认 `~/.popopx`；零配置生成的令牌、保险库钥、签名种子与数据库都在这，
 目录 `0700`、文件 `0600`）与 `POPOPX_BUSINESS_SIGNING_KEY`（留空从管理令牌派生 Ed25519
-种子，卡片跨重启仍可验）。
+种子，卡片跨重启仍可验）。接网关批次再加一个：`POPOPX_BUSINESS_GATEWAY_URL`（留空跟随
+`POPOPX_PUBLIC_BASE_URL`；`off`/`none` 关闭 `&gateway=` 参数；填 http(s) URL 则以它为准并
+去掉末尾斜杠，`complete` 请求还可以按次覆写 `{"gateway": "…"}` 或用 `""` 临时关掉）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
 `/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
@@ -1079,12 +1081,12 @@ cd gateway && python3 -m app.main --self-test
 token 盖住的_admin 路由就不该开始监听），完整套件是开发/发布前的入口，三条命令分别由
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
-权威计数是这条命令自己打出来的最后一行。本机 2026-12-12 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4342 条 / 72 组**：
+权威计数是这条命令自己打出来的最后一行。本机 2026-12-13 用一个无 wheel 的 3.11.18 venv
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4357 条 / 72 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4624 条 / 75 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4639 条 / 75 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -1097,7 +1099,7 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 （公布向量、验签/篡改/异钥与 e2e 派发/回调/重放检查在无 wheel 时折成一条具名的
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
-所以 4342 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4624。Phase 2.5 批次给两档
+所以 4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639。Phase 2.5 批次给两档
 再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
 签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
 Service Suite 2.0 批次给两档加同样的 319 条：八个 `suite.*` 组——identity 40、registry 55、
@@ -1114,11 +1116,14 @@ ai_services 19、service_management 19、erp_bridge 28、engine 28（235 条）�
 同意与断开事件的哈希链及伪造链节对照、幂等重放回执）与 `business.merchants` 31→35
 （`resolve_session` 为幂等重放接受已吊销的令牌行、伪造令牌回 401、他人成对回 403）；
 都不需要 wheel。
+接网关批次给两档加同样的 15 条：`app.config` 250→255、`business.merchants` 35→40（默认/
+覆写/关闭三种后缀、未配置基址与非 http 拒绝）、`business.engine` 28→31，协议层 317→319
+（`request_origin` 保留 scheme/host/port 并拒绝非 http 输入）；都不需要 wheel。
 协议层在两种解释器下
-都是同样的 317 条；缺少 `cryptography` 时新增的 invite 断言改为验证
-`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-12 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4624 条 / 75 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4342 条 / 72 组**。CI 每次推送都会
+都是同样的 319 条；缺少 `cryptography` 时新增的 invite 断言改为验证
+`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-13 重测过：
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4639 条 / 75 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4357 条 / 72 组**。CI 每次推送都会
 同时重测 3.9 与 3.11。更新器那三组是 `updater.manifest`（37）、`updater.audit`（9）与
 `updater.manager`（20）：先验签后解析（未签名字节不进 JSON 解析器）、product/format/version/
 schema 四道门槛、按签名 size+SHA-256 的流式下载、哈希链审计（创世、篡改检测、链断拒绝追加）、
@@ -1244,8 +1249,8 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无 SKIPPED（本机实测 4624 条）
-../.venv/bin/python -m pytest                                # 344 passed，分布在 26 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 75、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 6、健康探针 7
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无 SKIPPED（本机实测 4639 条）
+../.venv/bin/python -m pytest                                # 345 passed，分布在 26 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 75、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1254,9 +1259,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4624 checks passed across 75 groups` 且没有任何 `group(s) skipped`，pytest 要求 `344 passed`。
+  `4639 checks passed across 75 groups` 且没有任何 `group(s) skipped`，pytest 要求 `345 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `4342 checks passed across 72 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `4357 checks passed across 72 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

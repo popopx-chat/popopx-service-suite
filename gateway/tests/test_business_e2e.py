@@ -31,6 +31,7 @@ import hmac
 import json
 import os
 import sqlite3
+from urllib.parse import quote
 
 import pytest
 
@@ -204,6 +205,9 @@ def test_zero_config_cold_start_wizard_connect_uri_and_sandbox(zero_config_gatew
     uri = done["uri"]
     assert uri.startswith("popopx://service/%s?fp=" % done["merchant"]["service_id"])
     assert "&channel=%s" % done["token"] in uri
+    # the zero-config public origin is the default ``&gateway=`` base
+    assert uri.endswith(
+        "&gateway=" + quote(config.public_base_url.rstrip("/"), safe=""))
     _assert_business_card(
         done["card"], zero_config_gateway["gateway"].business.merchants.signer.public_key)
 
@@ -512,6 +516,62 @@ def test_compliance_negatives(business_gateway):
     assert stolen.json()["error"] == "order_not_yours"
     still = client.get("/api/v1/business/orders", headers=alice["headers"]).json()
     assert still["orders"][0]["state"] == "pending_confirmation"
+
+
+def test_complete_uri_gateway_parameter_default_override_and_off(business_gateway):
+    client = business_gateway["client"]
+    root = business_gateway["root"]
+    gateway = business_gateway["gateway"]
+    config = business_gateway["config"]
+
+    # the configured public origin (trailing slash trimmed) is the default base
+    assert config.public_base_url == "http://127.0.0.1:8099"
+    assert config.business_gateway_url == "http://127.0.0.1:8099"
+    merchant = _create_merchant(client, root, display_name="Acme Gateway",
+                                industry="ecommerce", routing_mode="bot_first")
+    merchant_id = merchant["merchant_id"]
+    endpoint = "/api/v1/admin/business/merchants/%s/complete" % merchant_id
+
+    # 1. no request input: the configured base is appended, percent-encoded
+    default = _complete(client, root, merchant_id)
+    assert default["uri"].endswith(
+        "&gateway=" + quote("http://127.0.0.1:8099", safe=""))
+    assert "channel=%s" % default["token"] in default["uri"]
+
+    # 2. a body gateway overrides the configured base for this call only
+    overridden = client.post(
+        endpoint, headers=root,
+        json={"gateway": "https://alt.example.test/"}).json()
+    assert overridden["uri"].endswith(
+        "&gateway=" + quote("https://alt.example.test", safe=""))
+    assert "127.0.0.1" not in overridden["uri"]
+    assert "channel=%s" % overridden["token"] in overridden["uri"]
+
+    # 3. the query string is the second explicit per-call channel
+    queried = client.post(
+        endpoint + "?gateway=" + quote("https://q.example.test", safe=""),
+        headers=root).json()
+    assert queried["uri"].endswith(
+        "&gateway=" + quote("https://q.example.test", safe=""))
+
+    # 4. an empty gateway switches the parameter off
+    off = client.post(endpoint, headers=root, json={"gateway": ""}).json()
+    assert "&gateway=" not in off["uri"]
+    assert "channel=%s" % off["token"] in off["uri"]
+
+    # 5. a non-http gateway is refused before a channel token is minted
+    def channel_tokens():
+        return gateway.db.query_one(
+            "SELECT COUNT(*) AS n FROM biz_connection_tokens"
+            " WHERE merchant_id = ? AND kind = 'channel'",
+            (merchant_id,))["n"]
+
+    before = channel_tokens()
+    refused = client.post(endpoint, headers=root,
+                          json={"gateway": "ftp://files.example.test"})
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_gateway_url"
+    assert channel_tokens() == before
 
 
 def test_customer_disconnect_revokes_the_session_and_is_idempotent(business_gateway):

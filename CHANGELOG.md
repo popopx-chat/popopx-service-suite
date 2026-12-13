@@ -3,6 +3,17 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
+## Unreleased
+
+- **Connect URIs carry `&gateway=` by default.** `popopx://service/<service_id>` connect
+  URIs now append `&gateway=<percent-encoded origin>`: `POPOPX_BUSINESS_GATEWAY_URL` when
+  set (trailing slashes trimmed), otherwise the trimmed `POPOPX_PUBLIC_BASE_URL`;
+  `off`/`none` switches the parameter off, and `POST …/merchants/{id}/complete` may override
+  it per call with `{"gateway": "https://…"}` or `{"gateway": ""}`. A non-http(s) value is
+  refused with 400 `invalid_gateway_url` before any channel token is minted. New key:
+  `POPOPX_BUSINESS_GATEWAY_URL` (`.env.example` 94 → 95 keys). Counts: self-test
+  **4639 / 75** wheeled and **4357 / 72** wheel-less, pytest **345 passed**.
+
 ## v1.2.0 — 2026-12-13
 
 Release entry for everything between `v1.1.0` (`e5c5395`, annotated tag object `2b38c10`) and

@@ -45,8 +45,8 @@ Then open `http://127.0.0.1:8080/#business`:
    appointment industries) bookable slots; edit anything.
 3. **Step 3** — finish: the gateway registers the merchant as a self-hosted active
    Service Suite service, signs the identity card and returns the connect URI
-   `popopx://service/<service_id>?fp=<fingerprint>&channel=<token>` plus an inline
-   SVG QR. Scan it from POPOPX Chat, or press **sandbox** in the console to walk the
+   `popopx://service/<service_id>?fp=<fingerprint>&channel=<token>&gateway=<url-encoded-gateway>`
+   plus an inline SVG QR. Scan it from POPOPX Chat, or press **sandbox** in the console to walk the
    whole flow without a second device.
 
 Useful switches: `--port`, `--host 0.0.0.0` (LAN/iPhone), `--data-dir`;
@@ -61,7 +61,7 @@ vault key itself). The engine never writes or edits `.env`.
 种子与 v13 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录 0700、文件 0600），
 并且只在这一条日志里打印一次管理员令牌。打开 `http://127.0.0.1:8080/#business`，
 三步免费开店：选行业模板 → 自动播种商品/预约时段/欢迎语 → 完成并签发企业身份卡片与
-`popopx://service/<id>?fp=<指纹>&channel=<令牌>` 连接二维码；也可以直接点「一键沙盒」
+`popopx://service/<id>?fp=<指纹>&channel=<令牌>&gateway=<URL 编码的网关基址>` 连接二维码；也可以直接点「一键沙盒」
 体验下单、预约、报价、售后与 AI 客服。
 
 ## The eight industry templates
@@ -77,14 +77,20 @@ with proper fulfillment types; appointment-shaped templates also publish free sl
 merchant exists in the Service Suite identity registry as an active self-hosted
 service (required for entitlement settlement), signs the `merchant_profile` card and
 mints the first connection token (stored as SHA-256 plus a short prefix; the token
-itself is shown once).
+itself is shown once). The returned URI appends `&gateway=` with the percent-encoded
+gateway base: `POPOPX_BUSINESS_GATEWAY_URL` when set, otherwise the trimmed
+`POPOPX_PUBLIC_BASE_URL` (`off`/`none` switches the parameter off). A caller may
+override it per request with `{"gateway": "https://…"}` or suppress it with
+`{"gateway": ""}`; a non-http(s) value is refused (400 `invalid_gateway_url`) before
+any token is minted.
 
 ## Connecting a customer
 
 The merchant shows the QR (or the URI) to the customer. The customer client:
 
-1. Parses `popopx://service/<service_id>?fp=<fingerprint>&channel=<token>` and pins
-   `fingerprint` as the verifying key for that service.
+1. Parses `popopx://service/<service_id>?fp=<fingerprint>&channel=<token>&gateway=<url-encoded-gateway>`,
+   pins `fingerprint` as the verifying key for that service and uses `gateway` (when
+   present) as the HTTPS origin for the redeem call and later requests.
 2. Redeems the token with `POST /api/v1/business/connect/redeem`:
    `{"token": "bct_…", "client_nonce": "<client-generated, kept locally>"}`.
 3. Receives `pairwise_connection_id` (`pw_` + 48 hex), a session token, the granted

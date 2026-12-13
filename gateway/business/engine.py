@@ -43,6 +43,7 @@ class BusinessSuite:
                  metering: Any = None, adapters: Any = None, vault: Any = None,
                  erp_sender: Optional[Callable[..., Any]] = None,
                  subscriptions: Any = None, identity: Any = None,
+                 gateway_base_url: Optional[str] = None,
                  clock: Callable[[], int] = now_ms) -> None:
         if signer is None:
             if signing_seed is None:
@@ -63,7 +64,8 @@ class BusinessSuite:
             clock=clock)
         self.merchants = MerchantService(db, signer=signer,
                                          consents=self.consents,
-                                         identity=identity, clock=clock)
+                                         identity=identity, clock=clock,
+                                         gateway_base_url=gateway_base_url)
         self.commerce = CommerceService(
             db, signer=signer, merchants=self.merchants,
             consents=self.consents, entitlements=entitlements,
@@ -107,8 +109,9 @@ class BusinessSuite:
             apply_template=bool(data.get("apply_template", True)),
         )
 
-    def complete_merchant(self, merchant_id: str) -> Dict[str, Any]:
-        return self.merchants.complete(merchant_id)
+    def complete_merchant(self, merchant_id: str,
+                          *, gateway: Optional[str] = None) -> Dict[str, Any]:
+        return self.merchants.complete(merchant_id, gateway=gateway)
 
     def overview(self) -> Dict[str, Any]:
         overview = self.merchants.overview()
@@ -366,6 +369,18 @@ def self_test() -> List[str]:
               and "fp=" in done["uri"] and "channel=" in done["uri"])
         check("onboarding_no_longer_flagged",
               suite.onboarding_status()["needs_onboarding"] is False)
+        check("the_connect_uri_omits_an_unconfigured_gateway",
+              "gateway=" not in done["uri"])
+
+        gated = BusinessSuite(db, signing_seed="88" * 32,
+                              gateway_base_url="https://suite.popopx.chat")
+        published = gated.complete_merchant(draft["merchant_id"])
+        check("the_connect_uri_carries_the_configured_gateway",
+              published["uri"].endswith(
+                  "&gateway=https%3A%2F%2Fsuite.popopx.chat"))
+        silenced = gated.complete_merchant(draft["merchant_id"], gateway="")
+        check("complete_can_turn_the_gateway_parameter_off",
+              "gateway=" not in silenced["uri"])
 
         started = suite.sandbox_start(draft["merchant_id"])
         pairwise = started["pairwise_connection_id"]
