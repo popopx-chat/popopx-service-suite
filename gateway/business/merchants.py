@@ -22,6 +22,7 @@ import hmac
 import json
 import re
 import secrets
+import urllib.parse
 from typing import Any, Dict, List, Optional
 
 from app.database import Database, now_ms
@@ -203,12 +204,17 @@ class MerchantService:
     def __init__(self, db: Database, *, signer: BusinessSigner,
                  consents: Optional[ConsentService] = None,
                  identity: Any = None,
-                 clock=now_ms) -> None:
+                 clock=now_ms,
+                 gateway_base_url: Optional[str] = None) -> None:
         self.db = db
         self.signer = signer
         self.consents = consents
         self.identity = identity
         self.clock = clock
+        #: ``None`` = no gateway configured (a caller may derive one from the
+        #: request); ``""`` = an operator switched the URI parameter off; a
+        #: string = the origin published as ``&gateway=`` on every connect URI.
+        self.gateway_base_url = gateway_base_url
         self.pairwise_key = signer.hmac_key(purpose="pairwise")
 
     # ── onboarding ──────────────────────────────────────────────────────────
@@ -308,7 +314,8 @@ class MerchantService:
             )
         return self.get(merchant_id)
 
-    def complete(self, merchant_id: str) -> Dict[str, Any]:
+    def complete(self, merchant_id: str, *,
+                 gateway: Optional[str] = None) -> Dict[str, Any]:
         """Step 3: publish the signed identity card and a connect token.
 
         The merchant also becomes an active suite service here. Digital lines
@@ -316,7 +323,13 @@ class MerchantService:
         that was never registered — so onboarding is the moment the merchant
         enters that ledger. A service an operator pre-created keeps its state;
         a suspended one is not silently reactivated.
+
+        ``gateway`` follows :meth:`connection_uri`: ``None`` publishes the
+        configured base, a string overrides it for this call, and ``""``
+        turns the URI parameter off.
         """
+        # Refuse a bad gateway before minting a token the caller never sees.
+        self._gateway_suffix(gateway)
         merchant = self.get(merchant_id)
         self._ensure_service_identity(merchant)
         ts = self.clock()
@@ -329,14 +342,15 @@ class MerchantService:
         merchant = self.get(merchant_id)
         card = self.identity_card(merchant_id)
         issued = self.issue_connection_token(merchant_id)
+        uri = self.connection_uri(issued["token"], merchant=merchant, gateway=gateway)
         return {
             "merchant": merchant,
             "card": card,
             "token": issued["token"],
             "token_prefix": issued["token_prefix"],
             "token_id": issued["token_id"],
-            "uri": self.connection_uri(issued["token"], merchant=merchant),
-            "qr_svg": self.qr_svg(self.connection_uri(issued["token"], merchant=merchant)),
+            "uri": uri,
+            "qr_svg": self.qr_svg(uri),
         }
 
     # ── reads and updates ───────────────────────────────────────────────────
@@ -544,12 +558,36 @@ class MerchantService:
         }
 
     def connection_uri(self, token: str, *, merchant: Optional[Dict[str, Any]] = None,
-                       merchant_id: str = "") -> str:
+                       merchant_id: str = "",
+                       gateway: Optional[str] = None) -> str:
+        """The ``popopx://service/`` connect URI, with the gateway base baked in.
+
+        A scanning client must know which gateway to redeem against — nothing
+        production is compiled into it. ``gateway=None`` publishes the
+        configured base (``gateway_base_url``, normally the public origin), a
+        string overrides it for one call, and an empty string turns the
+        parameter off. The base is trimmed of trailing slashes and
+        percent-encoded whole (``https%3A%2F%2Fsuite.example``), so the client
+        decodes exactly the configured origin; a non-http(s) value is a 400,
+        never a silently dropped parameter.
+        """
         if merchant is None:
             merchant = self.get(merchant_id)
-        return "popopx://service/%s?fp=%s&channel=%s" % (
+        uri = "popopx://service/%s?fp=%s&channel=%s" % (
             merchant["service_id"], self.signer.fingerprint, str(token),
         )
+        return uri + self._gateway_suffix(gateway)
+
+    def _gateway_suffix(self, gateway: Optional[str]) -> str:
+        """The validated, percent-encoded ``&gateway=`` suffix (or ``""``)."""
+        base = self.gateway_base_url if gateway is None else gateway
+        text = str(base or "").strip().rstrip("/")
+        if not text:
+            return ""
+        if not text.lower().startswith(("http://", "https://")) or " " in text:
+            raise BusinessError(400, "invalid_gateway_url",
+                                "gateway must be an http(s) URL: %r" % (text,))
+        return "&gateway=" + urllib.parse.quote(text, safe="")
 
     @staticmethod
     def qr_svg(text: str) -> Optional[str]:
@@ -754,6 +792,26 @@ def self_test() -> List[str]:
               and "channel=" + done["token"] in done["uri"])
         check("the_qr_is_svg_or_absent",
               done["qr_svg"] is None or "<svg" in done["qr_svg"])
+
+        gated = MerchantService(db, signer=signer, consents=consents,
+                                gateway_base_url="https://suite.popopx.chat/")
+        live = service.get(shop["merchant_id"])
+        gated_uri = gated.connection_uri(done["token"], merchant=live)
+        check("the_default_gateway_is_appended_percent_encoded",
+              gated_uri.endswith("&gateway=https%3A%2F%2Fsuite.popopx.chat"))
+        override_uri = gated.connection_uri(done["token"], merchant=live,
+                                            gateway="https://alt.example.test/")
+        check("an_explicit_gateway_overrides_the_configured_base",
+              override_uri.endswith("&gateway=https%3A%2F%2Falt.example.test")
+              and "suite.popopx.chat" not in override_uri)
+        off_uri = gated.connection_uri(done["token"], merchant=live, gateway="")
+        check("an_empty_gateway_turns_the_parameter_off",
+              "gateway=" not in off_uri and off_uri.endswith(done["token"]))
+        check("an_unconfigured_gateway_adds_nothing",
+              "gateway=" not in service.connection_uri(done["token"], merchant=live))
+        refuses("a_non_http_gateway_is_refused", "invalid_gateway_url",
+                lambda: gated.connection_uri(done["token"], merchant=live,
+                                             gateway="ftp://suite.popopx.chat"))
 
         nonce = "client-nonce-0001"
         first = service.redeem(done["token"], nonce)

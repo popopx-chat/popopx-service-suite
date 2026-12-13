@@ -82,6 +82,7 @@ import sqlite3
 import sys
 import textwrap
 import time
+import urllib.parse
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -350,6 +351,20 @@ def normalize_base_url(url: str) -> str:
     if not text.startswith(("http://", "https://")):
         raise ValueError("public_base_url must be http(s): %r" % (url,))
     return text
+
+
+def request_origin(url: str) -> str:
+    """The normalized ``scheme://host[:port]`` origin of a request URL, or ``""``.
+
+    The last-resort gateway base for an embedded BusinessSuite that carries no
+    configured origin; a configured base is never replaced by it. A scheme
+    other than http(s), or a URL without a host, yields ``""`` — the caller
+    then publishes URIs without the parameter rather than a broken one.
+    """
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    return "%s://%s" % (parts.scheme, parts.netloc)
 
 
 def next_monotonic_ms(previous: Optional[int], now: Optional[int] = None) -> int:
@@ -3406,6 +3421,7 @@ class Gateway:
             vault=vault_for(config.vault_key, config.vault_keys_old),
             subscriptions=self.suite_subscriptions,
             identity=self.suite_identity,
+            gateway_base_url=config.business_gateway_url,
         )
         self.docs = docs_connector.DocsAdapter(
             self.db,
@@ -7362,7 +7378,17 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def business_admin_merchant_complete(request: Request,
                                                merchant_id: str) -> Dict[str, Any]:
         admin_required(request)
-        return {"ok": True, **gw.business.complete_merchant(merchant_id)}
+        body = await json_body(request)
+        gateway = body.get("gateway", None)
+        if gateway is None:
+            gateway = request.query_params.get("gateway")
+        if gateway is None and gw.business.merchants.gateway_base_url is None:
+            # No configured base anywhere: publish the origin this caller
+            # reached the gateway on, normalized. An operator who switched the
+            # parameter off ("") lands here with gateway="" and stays off.
+            gateway = request_origin(str(request.url))
+        return {"ok": True, **gw.business.complete_merchant(merchant_id,
+                                                            gateway=gateway)}
 
     @app.post("/api/v1/admin/business/merchants/{merchant_id}/update")
     async def business_admin_merchant_update(request: Request,
@@ -8337,6 +8363,12 @@ def self_test() -> List[str]:
     check("normalize_base_url_trims", normalize_base_url("https://a.test//") == "https://a.test")
     raises("normalize_base_url_rejects_ftp", ValueError, lambda: normalize_base_url("ftp://a.test"))
     raises("normalize_base_url_rejects_empty", ValueError, lambda: normalize_base_url("   "))
+    check("request_origin_keeps_scheme_host_and_port",
+          request_origin("https://suite.popopx.chat/api/v1/x?q=1") == "https://suite.popopx.chat"
+          and request_origin("http://127.0.0.1:8080/") == "http://127.0.0.1:8080")
+    check("request_origin_refuses_what_is_not_an_http_origin",
+          request_origin("suite.popopx.chat/x") == ""
+          and request_origin("ws://127.0.0.1:1/") == "" and request_origin("") == "")
 
     # A monotonic `ut` is the difference between an update and a dropped update.
     same = 1_700_000_000_000

@@ -656,6 +656,10 @@ class Config:
     gateway_host: str
     gateway_port: int
     public_base_url: str
+    #: Origin published as ``&gateway=`` on merchant connect URIs. Missing
+    #: follows ``public_base_url``; ``off``/``none`` switches the parameter
+    #: off; an http(s) URL overrides it (trailing slashes trimmed).
+    business_gateway_url: Optional[str]
     admin_token: str
     h5_server_secret: str
     #: V2 anti-replay rollout lever: when true, `/h5` refuses a signature with
@@ -872,6 +876,19 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             "POPOPX_PUBLIC_BASE_URL is required: PopopxH5Launcher signs the URL it is about to open, "
             "so an unset origin means every signed H5 link points at a host that does not exist."
         )
+    # The base baked into merchant connect URIs as ``&gateway=`` so a scanning
+    # client knows which gateway to redeem against. Unset or empty follows the
+    # public origin; ``off``/``none`` publishes URIs without the parameter; any
+    # other value must be an http(s) URL.
+    business_gateway_raw = _as_str(source, _ENV_PREFIX + "BUSINESS_GATEWAY_URL", "")
+    if not business_gateway_raw:
+        business_gateway_url: Optional[str] = public_base_url.rstrip("/")
+    elif business_gateway_raw.lower() in ("off", "none"):
+        business_gateway_url = ""
+    else:
+        business_gateway_url = _as_url(
+            source, _ENV_PREFIX + "BUSINESS_GATEWAY_URL", "", ["http", "https"]
+        ).rstrip("/")
 
     # There is deliberately no keyring *file* setting. Channel identity keys and
     # epoch keys are rows in the same SQLite database as the ledger and the
@@ -999,6 +1016,7 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         gateway_host=_as_str(source, _ENV_PREFIX + "GATEWAY_HOST", "0.0.0.0"),
         gateway_port=_as_port(source, _ENV_PREFIX + "GATEWAY_PORT", 8080),
         public_base_url=public_base_url,
+        business_gateway_url=business_gateway_url,
         admin_token=admin_token,
         h5_server_secret=_as_str(source, _ENV_PREFIX + "H5_SERVER_SECRET"),
         h5_require_nonce=_as_bool(source, _ENV_PREFIX + "H5_REQUIRE_NONCE", False),
@@ -1393,6 +1411,17 @@ def self_test() -> List[str]:
     check("an_origin_with_a_space_inside_is_refused", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test /x"})))
     check("an_http_origin_is_allowed_for_loopback_pairing", load({"POPOPX_PUBLIC_BASE_URL": "http://127.0.0.1:8080"}).public_base_url == "http://127.0.0.1:8080")
     check("the_h5_origin_never_keeps_a_trailing_slash", load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test/"}).h5_origin == "https://eco.example.test")
+    check("the_connect_gateway_defaults_to_the_trimmed_public_origin",
+          load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test/"}).business_gateway_url == "https://eco.example.test")
+    check("an_explicit_connect_gateway_overrides_the_public_origin",
+          load({"POPOPX_BUSINESS_GATEWAY_URL": "https://gw.example.test/"}).business_gateway_url == "https://gw.example.test")
+    check("the_connect_gateway_can_be_switched_off",
+          load({"POPOPX_BUSINESS_GATEWAY_URL": "off"}).business_gateway_url == ""
+          and load({"POPOPX_BUSINESS_GATEWAY_URL": "NONE"}).business_gateway_url == "")
+    check("an_empty_connect_gateway_follows_the_public_origin",
+          load({"POPOPX_BUSINESS_GATEWAY_URL": ""}).business_gateway_url == "https://eco.example.test")
+    check("a_non_url_connect_gateway_is_refused",
+          "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_BUSINESS_GATEWAY_URL": "ftp://gw.example.test"})))
     check("the_h5_server_secret_is_stripped_not_resized", load({"POPOPX_H5_SERVER_SECRET": "  s3cret  "}).h5_server_secret == "s3cret")
     check("h5_require_nonce_defaults_off", load({}).h5_require_nonce is False)
     check("h5_require_nonce_reads_the_flag", load({"POPOPX_H5_REQUIRE_NONCE": "1"}).h5_require_nonce is True)

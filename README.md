@@ -126,7 +126,7 @@ popopx-service-suite/
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
   run 72 of the 75 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4342 checks across 72 groups** figure below is, and it is
+  as `SKIPPED` — that is what the **4357 checks across 72 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1271,7 +1271,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (94 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (95 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -1305,6 +1305,10 @@ keeps the hash-chained JSONL next to the database). The business batch adds thre
 `POPOPX_DATA_DIR` (default `~/.popopx`; where the zero-config admin token, vault key,
 signing seed and database live, `0700`/`0600`) and `POPOPX_BUSINESS_SIGNING_KEY` (empty
 derives the Ed25519 seed from the admin token, so cards stay verifiable across restarts).
+The connect-gateway batch adds one: `POPOPX_BUSINESS_GATEWAY_URL` (empty follows
+`POPOPX_PUBLIC_BASE_URL`; `off`/`none` switches the `&gateway=` parameter off; an http(s)
+URL overrides it with trailing slashes trimmed, and a `complete` request may override per
+call with `{"gateway": "…"}` or switch it off with `""`).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
@@ -1341,14 +1345,14 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-12
+The authoritative count is the last line that command prints. On this machine on 2026-12-13
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4342 checks across 72 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4357 checks across 72 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4624 checks across 75 groups**, and the
+`gateway/requirements.txt` installed measures **4639 checks across 75 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1363,7 +1367,7 @@ with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
-`4342 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4624`. The Phase 2.5 batch adds the
+`4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1381,13 +1385,17 @@ checks; none need a wheel. The customer-disconnect batch adds the same 19 checks
 tiers: `business.consents` 19→34 (revoked-reason persistence on the consent row, hash-chained
 consent and disconnect events with a forged-link control, and an idempotent replay receipt)
 and `business.merchants` 31→35 (`resolve_session` reads a revoked row for the replay, refuses
-a forged token with 401 and a foreign pairwise with 403); none need a wheel. The protocol
+a forged token with 401 and a foreign pairwise with 403); none need a wheel. The
+connect-gateway batch adds the same 15 checks to both tiers: `app.config` 250→255,
+`business.merchants` 35→40 (the default/override/off suffix, an unconfigured base and the
+non-http refusal), `business.engine` 28→31 and the protocol layer 317→319 (`request_origin`
+keeps scheme/host/port and refuses non-http input); none need a wheel. The protocol
 layer is the same
-317 checks on both interpreters: without `cryptography`
+319 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-12 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4624 checks across 75 groups, exit 0** with the wheels installed
-and **4342 / 72** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+being skipped. Every figure above was re-measured on 2026-12-13 in the repository `.venv`'s
+3.9.6 (fastapi 0.128.8): **4639 checks across 75 groups, exit 0** with the wheels installed
+and **4357 / 72** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
 `updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
@@ -1564,8 +1572,8 @@ apply 202) are exercised at the API level.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, no SKIPPED (4624 here)
-../.venv/bin/python -m pytest                                # 344 passed across 26 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 6, health probes 7
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, no SKIPPED (4639 here)
+../.venv/bin/python -m pytest                                # 345 passed across 26 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1575,11 +1583,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4624 checks passed across 75 groups` with no
-  `group(s) skipped`, and pytest `344 passed`.
+  requires the self-test line `4639 checks passed across 75 groups` with no
+  `group(s) skipped`, and pytest `345 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4342 checks passed across 72 groups` with exactly 3 named SKIPPED groups
+  `4357 checks passed across 72 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).
