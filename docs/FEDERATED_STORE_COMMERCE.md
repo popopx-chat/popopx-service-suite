@@ -163,8 +163,10 @@ BTCPay provisioning (`POST /api/v1/store/admin/payment/btcpay/auto-provision`)
 accepts only read-only extended public keys (`xpub` / `ypub` / `zpub` / `tpub` /
 `vpub`); private keys, WIF and mnemonics are refused before any network call.
 With `POPOPX_BTCPAY_PROVISION_ADMIN_KEY` configured, five Greenfield calls create
-an isolated user, a store, the BTC-CHAIN watch-only wallet, a least-privilege API
-key (`cancreateinvoice` + `canviewinvoices`) and an `InvoiceSettled` webhook;
+an isolated user, a store, the BTC-CHAIN watch-only wallet, a store-scoped
+least-privilege API key (`cancreateinvoice` + `canviewinvoices` +
+`canviewstoresettings` + `canmodifystoresettings`) and an `InvoiceSettled`
+webhook (`specificEvents`);
 the API key is vault-sealed and neither it nor the webhook secret is echoed.
 `GET`/`PUT /api/v1/store/admin/payment/btcpay/wallet` and `GET
 /api/v1/store/admin/payment/btcpay/invoices` proxy the saved store key to show

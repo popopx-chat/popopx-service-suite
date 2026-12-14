@@ -10,11 +10,13 @@ Three boundaries live here:
    refused before a single network request can be built, and the submitted
    value is never echoed back.
 2. **Least privilege.** Auto-provision creates an isolated BTCPay user, a
-   store, binds ``BTC-CHAIN`` to the public key, issues an API key limited to
-   ``btcpay.store.cancreateinvoice`` + ``btcpay.store.canviewinvoices`` and
-   registers one ``InvoiceSettled`` webhook. Only public identifiers leave in
-   responses; the issued API key and webhook secret are vault-sealed by the
-   storefront and never returned.
+   store, binds ``BTC-CHAIN`` to the public key, issues one API key scoped to
+   that store with only the ``btcpay.store.*`` policies the wallet/invoice
+   proxies need (``cancreateinvoice``, ``canviewinvoices``,
+   ``canviewstoresettings``, ``canmodifystoresettings``) and registers one
+   ``InvoiceSettled`` webhook. Only public identifiers leave in responses; the
+   issued API key and webhook secret are vault-sealed by the storefront and
+   never returned.
 3. **Injectable transport.** Production dials through ``request_pinned`` (the
    SSRF-pinned connector transport); tests and self-tests inject a fake so the
    full five-step pipeline is proven without touching the network.
@@ -47,10 +49,17 @@ CALLBACK_PATH = "/api/v1/store/payment/callback"
 MINIMAL_PERMISSIONS: Tuple[str, ...] = (
     "btcpay.store.cancreateinvoice",
     "btcpay.store.canviewinvoices",
+    "btcpay.store.canviewstoresettings",
+    "btcpay.store.canmodifystoresettings",
 )
 PROVISION_DISABLED_MESSAGE = (
     "当前节点未配置公共 BTCPay 自动开通密钥，请使用手动填写或个人直连地址模式"
 )
+
+
+def _store_scoped_permissions(store_id: str) -> List[str]:
+    return ["%s:%s" % (policy, store_id) for policy in MINIMAL_PERMISSIONS]
+
 
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _B58_INDEX = {char: index for index, char in enumerate(_B58_ALPHABET)}
@@ -461,7 +470,7 @@ class BtcPayService:
                 token=admin_key,
                 body={
                     "label": "popopx-store-%s" % suffix,
-                    "permissions": list(MINIMAL_PERMISSIONS),
+                    "permissions": _store_scoped_permissions(store_id),
                 },
                 step="create_api_key",
             ),
@@ -487,8 +496,7 @@ class BtcPayService:
                     "automaticRedelivery": True,
                     "authorizedEvents": {
                         "everything": False,
-                        "includedEvents": ["InvoiceSettled"],
-                        "excludedEvents": [],
+                        "specificEvents": ["InvoiceSettled"],
                     },
                 },
                 step="create_webhook",
@@ -775,11 +783,14 @@ def self_test() -> List[str]:
                 calls[1]["body"].get("name") == "Lantern Books"
                 and calls[1]["body"].get("defaultCurrency") == "USD"
                 and calls[2]["body"].get("config", {}).get("derivationScheme") == keys["zpub"]
-                and calls[3]["body"].get("permissions") == list(MINIMAL_PERMISSIONS)
+                and calls[3]["body"].get("permissions")
+                == _store_scoped_permissions("store-btc-1")
                 and calls[4]["body"].get("url")
                 == "https://books.example.com" + CALLBACK_PATH
-                and calls[4]["body"].get("authorizedEvents", {}).get("includedEvents")
-                == ["InvoiceSettled"],
+                and calls[4]["body"].get("authorizedEvents") == {
+                    "everything": False,
+                    "specificEvents": ["InvoiceSettled"],
+                },
             )
             payment = front.payment_config()
             dump = json.dumps({"provisioned": provisioned, "payment": payment})
