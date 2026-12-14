@@ -71,7 +71,11 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: v13 adds ``biz_customer_consents.revoked_reason``: a customer self-service
 #: disconnect records on the consent row itself why it was revoked. Additive;
 #: rows revoked before v13 read as ''.
-SCHEMA_VERSION = 14
+#: v15 widens ``store_payment_config.provider`` to admit the zero-server
+#: ``direct_address`` provider and adds the three plaintext fields it needs
+#: (receiving address, network label, static instructions). The singleton row
+#: is copied verbatim; a sealed webhook secret on any provider survives.
+SCHEMA_VERSION = 15
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1436,9 +1440,17 @@ CREATE TABLE IF NOT EXISTS store_refunds (
 CREATE TABLE IF NOT EXISTS store_payment_config (
     id                  INTEGER PRIMARY KEY CHECK (id = 1),
     provider            TEXT NOT NULL DEFAULT 'sandbox'
-                        CHECK (provider IN ('sandbox','btcpay','webhook')),
+                        CHECK (provider IN ('sandbox','btcpay','webhook','direct_address')),
     endpoint_url        TEXT NOT NULL DEFAULT '',
     webhook_secret_sealed TEXT NOT NULL DEFAULT '',
+    direct_address      TEXT NOT NULL DEFAULT '',
+    direct_network      TEXT NOT NULL DEFAULT '',
+    direct_instructions TEXT NOT NULL DEFAULT '',
+    btcpay_store_id     TEXT NOT NULL DEFAULT '',
+    btcpay_api_key_sealed TEXT NOT NULL DEFAULT '',
+    btcpay_xpub         TEXT NOT NULL DEFAULT '',
+    btcpay_webhook_id   TEXT NOT NULL DEFAULT '',
+    btcpay_public_url   TEXT NOT NULL DEFAULT '',
     updated_at_ms       INTEGER NOT NULL
 );
 
@@ -3255,6 +3267,85 @@ class Database:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+        if from_version < 15:
+            # v15 widens `store_payment_config.provider` to admit
+            # `direct_address`, adds its three plaintext fields and the public
+            # BTCPay store binding (store id, sealed API key, watch-only xpub,
+            # webhook id and base URL). The CHECK cannot be altered in place, so
+            # the singleton row is copied into a rebuilt table; the column list
+            # is read first so a partially-migrated dev file keeps its values.
+            # A fresh file matches `_DDL` and skips the rebuild.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                        " AND name = 'store_payment_config'"
+                    ).fetchone()
+                    table_sql = (row[0] or "") if row is not None else ""
+                    v15_columns = (
+                        "id", "provider", "endpoint_url", "webhook_secret_sealed",
+                        "direct_address", "direct_network", "direct_instructions",
+                        "btcpay_store_id", "btcpay_api_key_sealed", "btcpay_xpub",
+                        "btcpay_webhook_id", "btcpay_public_url", "updated_at_ms",
+                    )
+                    present = set()
+                    if row is not None:
+                        present = {
+                            str(info[1])
+                            for info in conn.execute(
+                                "PRAGMA table_info(store_payment_config)"
+                            ).fetchall()
+                        }
+                    if (
+                        "'direct_address'" not in table_sql
+                        or "btcpay_store_id" not in present
+                        or "btcpay_api_key_sealed" not in present
+                    ):
+                        conn.execute(
+                            "CREATE TABLE store_payment_config_v15 ("
+                            " id INTEGER PRIMARY KEY CHECK (id = 1),"
+                            " provider TEXT NOT NULL DEFAULT 'sandbox'"
+                            "  CHECK (provider IN ('sandbox','btcpay','webhook','direct_address')),"
+                            " endpoint_url TEXT NOT NULL DEFAULT '',"
+                            " webhook_secret_sealed TEXT NOT NULL DEFAULT '',"
+                            " direct_address TEXT NOT NULL DEFAULT '',"
+                            " direct_network TEXT NOT NULL DEFAULT '',"
+                            " direct_instructions TEXT NOT NULL DEFAULT '',"
+                            " btcpay_store_id TEXT NOT NULL DEFAULT '',"
+                            " btcpay_api_key_sealed TEXT NOT NULL DEFAULT '',"
+                            " btcpay_xpub TEXT NOT NULL DEFAULT '',"
+                            " btcpay_webhook_id TEXT NOT NULL DEFAULT '',"
+                            " btcpay_public_url TEXT NOT NULL DEFAULT '',"
+                            " updated_at_ms INTEGER NOT NULL)"
+                        )
+                        if present:
+                            copy_cols = [name for name in v15_columns if name in present]
+                            conn.execute(
+                                "INSERT INTO store_payment_config_v15 (%s)"
+                                " SELECT %s FROM store_payment_config"
+                                % (", ".join(copy_cols), ", ".join(copy_cols))
+                            )
+                        conn.execute("DROP TABLE store_payment_config")
+                        conn.execute(
+                            "ALTER TABLE store_payment_config_v15 RENAME TO store_payment_config"
+                        )
+
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v15 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=15")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
 
     # ── queries ─────────────────────────────────────────────────────────────
 

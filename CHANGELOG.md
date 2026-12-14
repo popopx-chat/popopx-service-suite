@@ -5,6 +5,43 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Store payments: `direct_address`, one-click BTCPay auto-provision and the embedded
+  Store & Watch-Only Wallet manager.** The store gains a fourth provider,
+  `direct_address`: the merchant saves a wallet/Lightning address, an optional
+  network/coin label (`BTC-CHAIN` / `LIGHTNING` / `CUSTOM`) and optional static
+  instructions (≤ 500 characters, control characters stripped), with no `endpoint_url` or
+  `webhook_secret`; the config echoes read-only fields without secrets. Quotes, orders,
+  buyer notifications and bound chat pushes carry the address, network and instructions,
+  and the merchant's existing pay action accepts a transfer reference or the quick-confirm
+  `direct:<order_id>`, settling to `paid` and pushing `order_paid` through the notify hub.
+  `POST /api/v1/store/admin/payment/btcpay/auto-provision` validates a read-only
+  `xpub`/`ypub`/`zpub`/`tpub`/`vpub` locally — `xprv`/`zprv`/WIF/hex/mnemonic material is
+  refused as `private_key_refused` before any network call — requires a reachable
+  `public_base_url`, then runs five Greenfield calls against `POPOPX_BTCPAY_PUBLIC_URL`:
+  create the user, create the store, bind and enable the BTC-CHAIN watch-only wallet, mint
+  a least-privilege API key (`btcpay.store.cancreateinvoice` + `canviewinvoices`) and
+  register an `InvoiceSettled` webhook back to this gateway; the API key is vault-sealed,
+  the webhook secret is never echoed, `btcpay` is added to `payment_methods`, and an unset
+  `POPOPX_BTCPAY_PROVISION_ADMIN_KEY` answers `503 btcpay_provision_not_configured` with a
+  clear message while manual and direct-address modes keep working. Three admin proxies
+  use the saved store key: `GET`/`PUT /api/v1/store/admin/payment/btcpay/wallet` returns
+  masked pubkey state, the first three derived addresses and hot-swaps the wallet, and
+  `GET /api/v1/store/admin/payment/btcpay/invoices` returns the latest 20 invoices with
+  sanitized fields and relative checkout links; neither API key nor webhook secret is ever
+  returned. The payment callback also accepts BTCPay's native `BTCPay-Sig: sha256=<hex>`
+  alongside the legacy `X-Popopx-Signature`. The `#store` console gains Chinese payment
+  method toggles (zero-server `direct_address` recommended), a dynamic provider form, the
+  BTCPay one-click card with an advanced manual fold, the 「我的 Store 与收款钱包（非托管
+  只读）」 card with three-address verification, wallet replacement dialog, refreshable
+  invoice table, and direct-address order instructions with quick-confirm. Schema v14 → v15
+  rebuilds the `store_payment_config` singleton to widen the provider CHECK and add the
+  direct/btcpay-binding columns, copying existing rows dynamically with
+  `foreign_key_check` before COMMIT. Routes 370 → 374 (declared 300 → 304; public
+  unchanged at 67). New keys: `POPOPX_BTCPAY_PUBLIC_URL`,
+  `POPOPX_BTCPAY_PROVISION_ADMIN_KEY` (`.env.example` 101 → 103 keys). Counts: self-test
+  **4777 / 81** wheeled and **4495 / 78** wheel-less (3 named SKIPPED groups: storefront
+  +6, trading +6, new `commerce.btcpay` 15), pytest **399 passed** (new
+  `test_store_payments.py` 13 cases).
 - **Merchant workbench for `#store`: first-screen status, safe money input, row-level order
   actions and buyer progress notices.** The console's store panel is rebuilt around merchant
   practice: profile/products/orders load in parallel behind a top strip that answers

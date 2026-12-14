@@ -48,7 +48,7 @@ POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/a
 [浏览器初始化向导](#浏览器初始化向导setup)。
 
 1.x 版的零配置引导原样保留、只差一个显式开关：设置 `POPOPX_ZERO_CONFIG=on` 即生成管理员
-令牌、保险库主密钥、商户签名种子与 v14 SQLite 数据库，落在 `POPOPX_DATA_DIR`（默认
+令牌、保险库主密钥、商户签名种子与 v15 SQLite 数据库，落在 `POPOPX_DATA_DIR`（默认
 `~/.popopx`；目录 `0700`、文件 `0600`），并且只把管理员令牌打印一次——钉死的 `v1.2.0`
 quickstart 脚本走的正是这条路，因为那个 Release 早于本向导。无论哪条路径完成配置，都打开
 控制台（默认 `http://127.0.0.1:8080/#business`）：三步免费开店向导会从 8 个行业模板里
@@ -110,7 +110,7 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 远程节点必须是 `wss://` 并记录远程放行。以上全部可跳过：不填就写安全默认值，启动时没有任何
 降级。
 
-**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 101 键 `.env`
+**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 103 键 `.env`
 （保留操作者已有值与注释，绝不把非 POPOPX 杂项带进来），先让组合文本在临时文件上过一遍
 真实的 `load_config`（loader 会拒的文件永远落不成 `.env`），然后原子写入：原 `.env` →
 `.env.bak-<UTC>`（`0600`），新文件走 mkstemp + fchmod `0600` + fsync + `os.replace`。
@@ -242,8 +242,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3916`）。这种机器能做的是跑 80 组自检里的 77 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4468 条 / 77 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3916`）。这种机器能做的是跑 81 组自检里的 78 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4495 条 / 78 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -974,12 +974,25 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   调用方核对拿到的内容）。实物订单可 `POST …/address` 提交地址，封印后永不回显；商户通过
   `POST /api/v1/store/admin/orders/{order_id}/address/reveal` 恰好揭示一次；公开订单视图只会
   说 `address_received` / `address_revealed`。
-- **支付**：支付配置（`sandbox` / `btcpay` / `webhook`）只经管理路由写入，webhook 密钥经
-  vault 封印、永不回显。`POST /api/v1/store/payment/callback` 用厂商
-  `X-Popopx-Signature: t=<ms>,v1=<hex>` 对原始字节做 HMAC（300 秒窗口）；`sandbox` 提供方是
-  明确不带签名的本地模拟。入账走 `POST …/pay` 带厂商参考号；同一参考号重放幂等，换参考号是
-  `already_paid`。**这里的 sandbox 事件或内部账本都不是真实法币银行结算**——诚实的账本注记
-  见下文与 [`docs/BILLING_AND_LEDGER.md`](docs/BILLING_AND_LEDGER.md)。
+- **支付**：支付配置（`sandbox` / `btcpay` / `webhook` / `direct_address`）只经管理路由
+  写入，秘密经 vault 封印、永不回显。`direct_address` 是零服务器选项：商户保存钱包或闪电
+  地址、可选网络/币种标签（`BTC-CHAIN` / `LIGHTNING` / `CUSTOM`）与可选静态收款说明
+  （≤ 500 字，控制字符剥除），无需 `endpoint_url` 或 `webhook_secret`。买家报价/订单及其
+  通知/聊天推送会带上地址、网络与说明；商户填转账流水号或点快捷确认（`payment_ref` 为
+  `direct:<order_id>`）即把订单推进至 `paid` 并经通知中枢推送买家已收款。`btcpay` 可针对
+  `BTCPAY_PUBLIC_URL` 一键自动开通：先在本地校验只读 `xpub`/`ypub`/`zpub`/`tpub`/`vpub`
+  （私钥、WIF 与助记词在任何网络调用前拒绝），再经五步 Greenfield 调用创建隔离用户、
+  Store、BTC-CHAIN 只读钱包、最小权限 API Key（`cancreateinvoice` + `canviewinvoices`）与
+  `InvoiceSettled` webhook；回调地址写入本店支付配置，API Key 封印且两枚凭据均不回显。
+  同一把最小权限 Key 驱动内嵌代理路由 `GET`/`PUT
+  /api/v1/store/admin/payment/btcpay/wallet`（掩码公钥、前 3 个派生地址、热更换钱包）与
+  `GET /api/v1/store/admin/payment/btcpay/invoices`（最近 20 笔发票，脱敏且仅相对结账链接）。
+  `POST /api/v1/store/payment/callback` 既认旧的
+  `X-Popopx-Signature: t=<ms>,v1=<hex>` 对原始字节 HMAC（300 秒窗口），也认 BTCPay 原生
+  `BTCPay-Sig: sha256=<hex>`；`sandbox` 提供方是明确不带签名的本地模拟。入账走
+  `POST …/pay` 带厂商参考号；同一参考号重放幂等，换参考号是 `already_paid`。**这里的
+  sandbox 事件或内部账本都不是真实法币银行结算**——诚实的账本注记见下文与
+  [`docs/BILLING_AND_LEDGER.md`](docs/BILLING_AND_LEDGER.md)。
 - **账本（模块 4，可选）**：`POPOPX_COMMERCIAL_BILLING=1` 时订单还会把调用方的配额钱包
   推过复式 `PlatformLedger`（`reserve → capture`，取消 `release`，退款 `refund`），整数最小
   单位记账，交易链只增不改（UPDATE/DELETE 由触发器封死），每单留一条价格快照。默认 `0`
@@ -1023,15 +1036,26 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   `directory_stores`，以及五张 `ledger_*`（钱包、交易、分录、价格快照、退款记录）。v10
   再加六张预约/礼品卡表（排期、hold、卡、卡流水、通知、签到令牌），并重建四张 CHECK 词表
   扩宽的表（商品 kind、报价/订单 fulfillment、账本 kind）——按 SQLite 官方重建流程执行，
-  COMMIT 前过 `foreign_key_check`，账本哈希链原样保留。既有行零改动。
-- **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 48 条路由，是商户的实战工作台：顶部
-  状态条回答营业与否与聊天引流（一键「设为营业中」、可复制触发口令、跳转「发送连接卡
+  COMMIT 前过 `foreign_key_check`，账本哈希链原样保留。后续步骤补上 `suite_*`（v11）、
+  `biz_*`（v12）、同意吊销原因（v13）与内嵌节点（v14）对象；**v15** 重建
+  `store_payment_config` 单例表，把 provider CHECK 扩宽为含 `direct_address`，并新增
+  `direct_address`、`direct_network`、`direct_instructions`、`btcpay_store_id`、
+  `btcpay_api_key_sealed`、`btcpay_xpub`、`btcpay_webhook_id` 与 `btcpay_public_url`；
+  旧行按 `PRAGMA table_info` 动态复制迁移，恢复 `foreign_keys` 且 COMMIT 前
+  `foreign_key_check` 必须干净。既有行零改动。
+- **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 52 条店铺/账本路由，是商户的实战工作台：
+  顶部状态条回答营业与否与聊天引流（一键「设为营业中」、可复制触发口令、跳转「发送连接卡
   片」——顾客必须先兑换连接卡，关键词回复与聊天进度才能送达）；商品价格按「元」输入、
   逐位换算成整数分（绝不做截断式解析），行级 `status`（active/archived）上下架且保存时
-  回传完整表单；订单只筛五个可达状态并按行操作（`pay`、表单或礼品卡 `fulfil` 并高亮一次
-  性 `claim_secret`、`refund`/`cancel`/揭示地址都需二次确认）；买家演练、联邦目录与账本
-  收进默认折叠的开发者工具区。每个调用都登记在控制台 API 表中，和其他路由一样被漂移闸
-  覆盖。
+  回传完整表单；订单只筛五个可达状态并按行操作（`pay`——含个人直连收款快捷确认、表单或
+  礼品卡 `fulfil` 并高亮一次性 `claim_secret`、`refund`/`cancel`/揭示地址都需二次确认）；
+  店铺资料收款方式用清晰中文勾选（默认推荐零门槛 `direct_address`），支付配置表单按
+  provider 切换：`direct_address` 只显示收款地址、网络标签与静态说明（隐藏
+  `endpoint_url`/`webhook_secret`），`btcpay` 顶部给出「一键自动开通」卡片并保留高级手动
+  折叠区；BTCPay 配置后直接渲染「我的 Store 与收款钱包（非托管只读）」卡片——Store ID、
+  掩码公钥、前 3 个派生地址与核对提示、更换钱包弹窗及最近 20 笔发票表格。买家演练、联邦
+  目录与账本收进默认折叠的开发者工具区。每个调用都登记在控制台 API 表中，和其他路由一样
+  被漂移闸覆盖。
 - **测试**：`gateway/tests/test_federated_store.py`（15 个用例）在同一进程里用**两个独立
   Gateway、两个独立 SQLite 文件**（节点 A 激活码模式，节点 B 开账本）跑真实 HTTP 的
   E2E A/B/C：双向清单签名/验签、篡改/自收录/换钥三种拒绝、物理数据库隔离；匿名买家比较
@@ -1042,8 +1066,12 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   部分核销 → 恢复且卡与账本同步、篡改卡与跨商户卡被拒、一次性匿名签到凭证、管理面鉴权
   边界。E2E D 补上进度队列链路：收款 → 交付 → 退款按序落成 `store_notifications` 行且
   不携带交付密钥，幂等重放不重复推送，同一进度只有买家 `pairwise_uid` 已绑定联系人时才
-  进入聊天会话。commerce 自检组（ed25519 15/12、storefront 24、trading 35、booking 27、
-  giftcards 18、directory 6、mcp 12）两档解释器都跑。
+  进入聊天会话。`gateway/tests/test_store_payments.py`（13 个用例）用 `TestClient` 与假
+  BTCPay 传输把支付面端到端钉住：direct_address 校验/回显与下单通知、聊天推送、快捷确认，
+  私钥在发请求前拒绝（`xprv`/`zprv`/WIF/hex/助记词），未配编排钥的 503、五步自动开通、
+  钱包预览/更换、脱敏发票、管理端 401 边界、原生 `BTCPay-Sig` 回调幂等，以及保留旧支付行
+  的 v14→v15 定点迁移。commerce 自检组（ed25519 15/12、storefront 30、btcpay 15、
+  trading 41、booking 27、giftcards 18、directory 6、mcp 12）两档解释器都跑。
 
 ## 签名发布更新
 
@@ -1077,7 +1105,7 @@ Release——缺少 `POPOPX_RELEASE_SIGNING_KEY` Secret 时它上传**未签名*
 
 ## 接口一览
 
-370 条路由。本文件声明的 300 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+374 条路由。本文件声明的 304 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -1132,7 +1160,10 @@ Service Suite 的 8 个公开门（三个市场读：身份卡、目录、套餐
 带逐活动送达计数的 `GET …/{campaign_id}`，以及
 `POST …/{campaign_id}/cancel|pause|resume`）与推送记录
 `GET /api/v1/admin/notify/events`（最近的粉丝推送及 `sent`/`queued`/`failed`/`skipped`，
-pairwise id 不进表格）。另有 25 条业务顾客路由不用管理
+pairwise id 不进表格）。店铺支付批次再加四条管理路由：一键 BTCPay 编排
+`POST /api/v1/store/admin/payment/btcpay/auto-provision`、钱包管理对 `GET`/`PUT
+/api/v1/store/admin/payment/btcpay/wallet` 与发票代理 `GET
+/api/v1/store/admin/payment/btcpay/invoices`；公开路由仍为 67 条。另有 25 条业务顾客路由不用管理
 令牌，改用 `/api/v1/business/connect/redeem` 铸出的 pairwise/session 头对（ERP 入站改用
 商户 HMAC 密钥）；29 条业务管理路由照常走管理令牌。
 
@@ -1175,7 +1206,7 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（101 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（103 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
@@ -1211,6 +1242,11 @@ web 初始化批次再加五个：`POPOPX_CLOUDFLARED_TOKEN` 与 `POPOPX_CLOUDFL
 命名隧道凭据，供你自己的 cloudflared 服务使用——网关自己绝不外拨）、
 `POPOPX_BTCPAY_STORE_URL`、`POPOPX_BTCPAY_STORE_ID` 与 `POPOPX_BTCPAY_API_KEY`（第三步记录的
 可选门店连接；三键要么齐全要么全空，全空时店铺支付面维持原来的数据库配置方式）。
+店铺支付批次再加两个：`POPOPX_BTCPAY_PUBLIC_URL`（默认 `https://bpay.popopx.im`，自动
+开通流水线与钱包管理调用的公共 BTCPay 实例）与 `POPOPX_BTCPAY_PROVISION_ADMIN_KEY`
+（默认空——未配置时一键开通回 503 `btcpay_provision_not_configured` 与提示「当前节点未配置
+公共 BTCPay 自动开通密钥，请使用手动填写或个人直连地址模式」，手动模式与 `direct_address`
+照常工作；永不回显）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
 `/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
@@ -1230,7 +1266,7 @@ macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `Environ
 
 ## 自检
 
-每个模块都自带 `self_test()`，共 80 组，用下面这条命令一次性跑完：
+每个模块都自带 `self_test()`，共 81 组，用下面这条命令一次性跑完：
 
 ```bash
 # 两个代码块都从仓库根目录起跑
@@ -1242,11 +1278,11 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-12-14 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4468 条 / 77 组**：
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4495 条 / 78 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4750 条 / 80 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4777 条 / 81 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -1260,7 +1296,7 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
 所以 4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639；本批次重测后同一算式为
-4468 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4750。Phase 2.5 批次给两档
+4495 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4777。Phase 2.5 批次给两档
 再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
 签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
 Service Suite 2.0 批次给两档加同样的 319 条：八个 `suite.*` 组——identity 40、registry 55、
@@ -1297,20 +1333,25 @@ stdlib 组——`app.notify_hub` 17（六种订单状态各有中文句子、未
 按受众标签过滤；冻结时钟下持久化锚点按公式放行额度；pause/resume/cancel 只走合法状态、
 送达计数能对上）与 `app.auto_reply` 12（无规则时不匹配、首启只播种四条业务菜单规则、
 精确优先于包含、替换校验拒绝畸形表）——外加 `app.setup_mode` 50→52（本机节点探针：
-有活监听读 true、端口关闭读 false）；都不需要 wheel。协议层在两种解释器下
+有活监听读 true、端口关闭读 false）；都不需要 wheel。店铺支付批次给两档加同样的 27 条：
+`commerce.storefront` 24→30（direct_address 配置校验与回显、拒绝用例及 BTCPay 绑定/保存
+助手）、`commerce.trading` 35→41（报价/订单携带直连说明、买家通知与聊天推送、快捷确认
+入账）与全新 `commerce.btcpay` 15（xpub 校验、发请求前拒绝私钥、掩码、五步开通流水线、
+钱包预览/更换与脱敏发票）；都不需要 wheel。协议层在两种解释器下
 都是同样的 319 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-14 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4750 条 / 80 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4468 条 / 77 组**。CI 每次推送都会
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4777 条 / 81 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4495 条 / 78 组**。CI 每次推送都会
 同时重测 3.9 与 3.11。更新器那三组是 `updater.manifest`（37）、`updater.audit`（9）与
 `updater.manager`（20）：先验签后解析（未签名字节不进 JSON 解析器）、product/format/version/
 schema 四道门槛、按签名 size+SHA-256 的流式下载、哈希链审计（创世、篡改检测、链断拒绝追加）、
 SQLite 热备份（`integrity_check`、0600、`O_EXCL`）、两种布局切换、argv 式重启命令解析、
 `/healthz` 版本门、回滚顺序与 `rollback_failed` 上报、单机锁，在两档解释器上都是可执行断言。
-自托管店铺那七组是 `commerce.ed25519`（15/12）、`commerce.storefront`
-（24）、`commerce.trading`（35）、`commerce.booking`（27）、`commerce.giftcards`（18）、
-`commerce.directory`（6）与 `commerce.mcp`（12）；清单签名与
-验签、原子库存预留、报价→批准→订单状态机、单事务内的时段容量、礼品卡领取/核销/恢复
+自托管店铺那八组是 `commerce.ed25519`（15/12）、`commerce.storefront`（30）、
+`commerce.btcpay`（15）、`commerce.trading`（41）、`commerce.booking`（27）、
+`commerce.giftcards`（18）、`commerce.directory`（6）与 `commerce.mcp`（12）；清单签名与
+验签、原子库存预留、报价→批准→订单状态机、直连收款说明与快捷确认、BTCPay xpub 校验/
+私钥拒绝与五步开通流水线、单事务内的时段容量、礼品卡领取/核销/恢复
 生命周期、一次性交付/地址封印与 JSON-RPC 工具面
 在两档解释器上都是可执行断言。连接器那五组是 `app.connectors`（34）、`workflow_webhook_plugin`
 （57）、`carddav_connector`（43）、`caldav_connector`（48）与 `slack_discord_plugin`（27）；它们把
@@ -1432,8 +1473,8 @@ Setup Mode、错误的初始化码被拒且不写任何东西、apply 落出真�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 80 组全绿、无 SKIPPED（本机实测 4750 条）
-../.venv/bin/python -m pytest                                # 385 passed，分布在 29 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 80、联邦店铺 E2E 15、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13、隐私零 IP 15、节点托管 5
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 81 组全绿、无 SKIPPED（本机实测 4777 条）
+../.venv/bin/python -m pytest                                # 399 passed，分布在 30 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 81、联邦店铺 E2E 15、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13、隐私零 IP 15、节点托管 5、店铺支付 13
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1442,9 +1483,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 80 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4750 checks passed across 80 groups` 且没有任何 `group(s) skipped`，pytest 要求 `385 passed`。
+  `4777 checks passed across 81 groups` 且没有任何 `group(s) skipped`，pytest 要求 `399 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `4468 checks passed across 77 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `4495 checks passed across 78 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

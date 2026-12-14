@@ -51,7 +51,7 @@ answers `503 setup_required`. The full lifecycle — the one-time code, the perm
 Path 4 (and path 3 with the explicit flag) is the release-1.x zero-config bootstrap
 (`gateway/app/bootstrap.py`): it mints a 32-byte admin token, the vault master key, the
 merchant signing seed and the SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by
-default, directory `0700`, files `0600`), migrates the schema to v14 and prints the admin
+default, directory `0700`, files `0600`), migrates the schema to v15 and prints the admin
 token **once** in the terminal. Re-running reuses the same files and stays quiet. A
 configured deployment (strong token + public base URL in `.env`) always boots exactly as
 before, wizard feature or not.
@@ -85,7 +85,7 @@ Cloudflare 隧道 / 局域网）→ 可选 BTCPay 与节点集成——向导原
 
 也可以继续用 1.x 的零配置引导：`docker compose up -d`、`POPOPX_ZERO_CONFIG=on
 ./scripts/quickstart.sh` 或按不可变钉运行 `curl … | bash`。首次启动自动生成管理员令牌、
-保险库主密钥、商户签名种子与 v14 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
+保险库主密钥、商户签名种子与 v15 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
 0700、文件 0600），并且只在这一条日志里打印一次管理员令牌。打开
 `http://127.0.0.1:8080/#business`，三步免费开店：选行业模板 → 自动播种商品/预约时段/
 欢迎语 → 完成并签发企业身份卡片与

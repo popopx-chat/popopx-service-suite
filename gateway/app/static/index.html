@@ -33184,10 +33184,20 @@ var PROFILE_STATUS = [
 	["closed", "closed（打烊）"]
 ];
 var PROVIDERS = [
-	["sandbox", "sandbox（模拟，无签名）"],
-	["btcpay", "btcpay（HMAC 回调）"],
+	["direct_address", "direct_address（个人直连收款地址，零服务器）"],
+	["sandbox", "sandbox（模拟通道，无签名）"],
+	["btcpay", "btcpay（BTCPay 非托管 · 可一键自动开通）"],
 	["webhook", "webhook（HMAC 回调）"]
 ];
+var PAYMENT_METHODS = [
+	["direct_address", "个人直连收款地址（direct_address）"],
+	["btcpay", "BTCPay 非托管收款（btcpay）"],
+	["webhook", "Webhook 回调（webhook）"],
+	["sandbox", "Sandbox 模拟测试（sandbox）"]
+];
+function paymentMethodSet(raw) {
+	return new Set(String(raw || "").split(/[\s,]+/).map((item) => item.trim()).filter(Boolean));
+}
 var ORDER_FILTER = [
 	["", "全部状态"],
 	["authorized", "authorized · 待收款"],
@@ -33286,7 +33296,14 @@ function StorePanel() {
 	const [baseUrl, setBaseUrl] = (0, import_react.useState)("");
 	const [profileStatus, setProfileStatus] = (0, import_react.useState)("draft");
 	const [fulfillment, setFulfillment] = (0, import_react.useState)("digital");
-	const [payments, setPayments] = (0, import_react.useState)("sandbox");
+	const [payments, setPayments] = (0, import_react.useState)("direct_address,sandbox");
+	const selectedPayments = paymentMethodSet(payments);
+	function togglePaymentMethod(method, on) {
+		const next = new Set(selectedPayments);
+		if (on) next.add(method);
+		else next.delete(method);
+		setPayments(PAYMENT_METHODS.map(([value]) => value).filter((value) => next.has(value)).join(","));
+	}
 	async function loadProfile() {
 		const p = (await act("读取店铺资料", () => call("storeProfile"), true))?.profile;
 		setProfile(p ?? null);
@@ -33542,11 +33559,12 @@ function StorePanel() {
 	function closeAction() {
 		setAction(null);
 	}
-	async function payNow(order) {
+	async function payNow(order, overrideRef) {
+		const ref = (overrideRef !== void 0 ? overrideRef : payRef).trim();
 		if (await act("确认收款 " + short(order.order_id, 12, 4), () => call("storePay", {
 			params: { order_id: order.order_id },
 			body: {
-				payment_ref: payRef.trim(),
+				payment_ref: ref,
 				provider: "admin"
 			}
 		}))) {
@@ -33601,27 +33619,113 @@ function StorePanel() {
 			await reloadOrders();
 		}
 	}
-	const [provider, setProvider] = (0, import_react.useState)("sandbox");
+	const [provider, setProvider] = (0, import_react.useState)("direct_address");
 	const [endpoint, setEndpoint] = (0, import_react.useState)("");
 	const [webhookSecret, setWebhookSecret] = (0, import_react.useState)("");
 	const [secretSet, setSecretSet] = (0, import_react.useState)(false);
+	const [directAddress, setDirectAddress] = (0, import_react.useState)("");
+	const [directNetwork, setDirectNetwork] = (0, import_react.useState)("");
+	const [directInstructions, setDirectInstructions] = (0, import_react.useState)("");
+	const [btcpayStoreId, setBtcpayStoreId] = (0, import_react.useState)("");
+	const [btcpayXpubMasked, setBtcpayXpubMasked] = (0, import_react.useState)("");
+	const [btcpayWebhookReady, setBtcpayWebhookReady] = (0, import_react.useState)(false);
+	const [btcpayXpubInput, setBtcpayXpubInput] = (0, import_react.useState)("");
+	const [wallet, setWallet] = (0, import_react.useState)(null);
+	const [invoices, setInvoices] = (0, import_react.useState)([]);
+	const [walletDialogOpen, setWalletDialogOpen] = (0, import_react.useState)(false);
+	const [newXpub, setNewXpub] = (0, import_react.useState)("");
+	async function loadWallet(quiet = false) {
+		const r = await act("读取钱包状态", () => call("storeBtcpayWallet"), quiet);
+		if (r?.wallet) {
+			setWallet(r.wallet);
+			setBtcpayStoreId(r.wallet.store_id || "");
+			setBtcpayXpubMasked(r.wallet.xpub_masked || "");
+			setBtcpayWebhookReady(Boolean(r.wallet.webhook_ready));
+		}
+	}
+	async function loadInvoices(quiet = false) {
+		const r = await act("刷新发票流水", () => call("storeBtcpayInvoices"), quiet);
+		if (r) setInvoices(r.invoices || []);
+	}
 	async function loadPaymentConfig() {
 		const p = (await act("读取支付配置", () => call("storePaymentConfig"), true))?.payment;
 		if (p) {
 			setProvider(p.provider || "sandbox");
 			setEndpoint(p.endpoint_url || "");
 			setSecretSet(Boolean(p.webhook_secret_set));
+			setDirectAddress(p.direct_address || "");
+			setDirectNetwork(p.direct_network || "");
+			setDirectInstructions(p.direct_instructions || "");
+			setBtcpayStoreId(p.btcpay_store_id || "");
+			setBtcpayXpubMasked(p.btcpay_xpub_masked || "");
+			setBtcpayWebhookReady(Boolean(p.btcpay_webhook_ready));
+			if (p.btcpay_store_id && p.btcpay_api_key_set) (async () => {
+				await loadWallet(true);
+				await loadInvoices(true);
+			})();
+			else {
+				setWallet(null);
+				setInvoices([]);
+			}
 		}
 	}
 	async function savePaymentConfig() {
-		const body = {
-			provider,
-			endpoint_url: endpoint
-		};
-		if (webhookSecret) body.webhook_secret = webhookSecret;
+		let body;
+		if (provider === "direct_address") {
+			if (!directAddress.trim()) {
+				toast("请填写收款钱包地址或闪电地址", "bad");
+				return;
+			}
+			body = {
+				provider,
+				direct_address: directAddress,
+				direct_network: directNetwork,
+				direct_instructions: directInstructions
+			};
+		} else {
+			body = {
+				provider,
+				endpoint_url: endpoint
+			};
+			if (webhookSecret) body.webhook_secret = webhookSecret;
+		}
 		if (await act("保存支付配置", () => call("storePaymentConfigSet", { body }))) {
 			setWebhookSecret("");
 			await loadPaymentConfig();
+		}
+	}
+	async function provisionBtcpay() {
+		const xpub = btcpayXpubInput.trim();
+		if (!xpub) {
+			toast("请粘贴钱包只读 zpub / xpub", "bad");
+			return;
+		}
+		const r = await act("一键开通 BTCPay", () => call("storeBtcpayProvision", { body: { xpub } }));
+		if (r) {
+			setBtcpayXpubInput("");
+			toast("BTCPay 已自动开通，Webhook 已就绪", "good");
+			if (r.payment) {
+				setBtcpayStoreId(r.payment.btcpay_store_id || r.store_id || "");
+				setBtcpayXpubMasked(r.payment.btcpay_xpub_masked || r.xpub_masked || "");
+				setBtcpayWebhookReady(Boolean(r.payment.btcpay_webhook_ready ?? r.webhook_ready));
+			}
+			await loadPaymentConfig();
+		}
+	}
+	async function updateWallet() {
+		const xpub = newXpub.trim();
+		if (!xpub) {
+			toast("请填写新的只读 zpub / xpub", "bad");
+			return;
+		}
+		const r = await act("更换收款钱包", () => call("storeBtcpayWalletSet", { body: { xpub } }));
+		if (r?.wallet) {
+			setWallet(r.wallet);
+			setBtcpayXpubMasked(r.wallet.xpub_masked || "");
+			setBtcpayWebhookReady(Boolean(r.wallet.webhook_ready));
+			setNewXpub("");
+			setWalletDialogOpen(false);
+			toast("收款钱包已更新并刷新预览地址", "good");
 		}
 	}
 	const [pairwise, setPairwise] = (0, import_react.useState)("pw_agent_demo_01");
@@ -33820,7 +33924,8 @@ function StorePanel() {
 			loadProfile(),
 			reloadProducts(),
 			loadOrders(),
-			loadSummary()
+			loadSummary(),
+			loadPaymentConfig()
 		]);
 	}, []);
 	const statusTone = !profile ? "i" : profileStatus === "open" ? "g" : profileStatus === "closed" ? "w" : "b";
@@ -33899,6 +34004,24 @@ function StorePanel() {
 							children: o.payment_ref || "—"
 						})
 					}),
+					o.payment_method === "direct_address" && o.payment_instructions ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "直连收款地址",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								style: { userSelect: "all" },
+								children: o.payment_instructions.address
+							})
+						}),
+						o.payment_instructions.network ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "网络/币种",
+							children: o.payment_instructions.network
+						}) : null,
+						o.payment_instructions.instructions ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "收款说明",
+							children: o.payment_instructions.instructions
+						}) : null
+					] }) : null,
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 						label: "收货地址",
 						children: o.address_revealed ? "已揭示" : o.address_received ? "已收到（未揭示）" : "未收到"
@@ -33953,15 +34076,43 @@ function StorePanel() {
 				]
 			});
 		} else if (action.kind === "pay") {
+			const directOrder = o.payment_method === "direct_address";
 			dialogTitle = "确认收款 " + short(o.order_id, 12, 4);
 			dialogBody = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+				directOrder && o.payment_instructions ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: { marginBottom: 10 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "hint",
+							children: "买家应已按以下收款信息完成点对点转账；请核对到账后填写转账流水号/哈希，或点击「快捷确认」。"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "grid2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+								label: "收款地址",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									style: { userSelect: "all" },
+									children: o.payment_instructions.address
+								})
+							}), o.payment_instructions.network ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+								label: "网络/币种",
+								children: o.payment_instructions.network
+							}) : null]
+						}),
+						o.payment_instructions.instructions ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "hint",
+							children: ["收款说明：", o.payment_instructions.instructions]
+						}) : null
+					]
+				}) : null,
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 					className: "hint",
 					children: "确认收款 = 记录支付渠道的结算流水（payment_ref 必填），订单进入「待交付」。 sandbox 是模拟通道，不会真实扣款；请在渠道核实到账后再确认。"
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 					label: "支付流水号 payment_ref",
-					hint: "例如 sandbox:order-1001 或渠道交易号",
+					hint: directOrder ? "填写链上转账哈希，或点击下方「快捷确认」生成直连收款流水" : "例如 sandbox:order-1001 或渠道交易号",
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
 						mono: true,
 						value: payRef,
@@ -33971,18 +34122,26 @@ function StorePanel() {
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 					className: "hint",
-					children: "买家绑定过连接卡时，本次进度会自动推送到其会话。"
+					children: "买家绑定过连接卡时，本次进度会自动推送到其会话，确认收款后也会通过 notify_hub 通知顾客。"
 				})
 			] });
-			dialogActions = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
-				onClick: closeAction,
-				children: "取消"
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
-				variant: "filled",
-				disabled: !payRef.trim() || !!busy,
-				onClick: () => payNow(o),
-				children: "确认收款"
-			})] });
+			dialogActions = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					onClick: closeAction,
+					children: "取消"
+				}),
+				directOrder ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					disabled: !!busy,
+					onClick: () => payNow(o, "direct:" + o.order_id),
+					children: "快捷确认"
+				}) : null,
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					variant: "filled",
+					disabled: !payRef.trim() || !!busy,
+					onClick: () => payNow(o),
+					children: "确认收款"
+				})
+			] });
 		} else if (action.kind === "fulfill") {
 			const gift = String(o.fulfillment) === "gift_card";
 			const physicalBlocked = String(o.fulfillment) === "physical" && !o.address_received;
@@ -34309,14 +34468,31 @@ function StorePanel() {
 									onChange: (e) => setFulfillment(e.target.value)
 								})
 							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
-								label: "payment_methods",
-								hint: "空格分隔：sandbox btcpay webhook",
-								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
-									mono: true,
-									value: payments,
-									onChange: (e) => setPayments(e.target.value)
-								})
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								style: { gridColumn: "1 / -1" },
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "field-label",
+										children: "收款方式 payment_methods"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+										className: "hint",
+										style: { margin: "4px 0 8px" },
+										children: "零服务器门槛推荐勾选 direct_address（个人直连收款地址），无需自建 BTCPay 或 Webhook 服务器即可收款。"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "row",
+										style: {
+											gap: 14,
+											flexWrap: "wrap"
+										},
+										children: PAYMENT_METHODS.map(([value, label]) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, {
+											label,
+											checked: selectedPayments.has(value),
+											onChange: (on) => togglePaymentMethod(value, on)
+										}, value))
+									})
+								]
 							})
 						]
 					}),
@@ -34804,16 +34980,16 @@ function StorePanel() {
 		}),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
 			title: "支付配置",
-			note: "webhook_secret 只写不读；sandbox 是模拟通道，页面不承诺真实结算",
+			note: "direct_address 零服务器门槛直连收款；btcpay 支持只读 xpub/zpub 一键自动开通；webhook_secret 只写不读",
 			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
 				size: "sm",
 				onClick: loadPaymentConfig,
 				children: "读取"
 			}),
 			children: [
-				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 					className: "grid2",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 						label: "provider",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
 							label: "provider",
@@ -34821,7 +34997,179 @@ function StorePanel() {
 							onChange: setProvider,
 							options: PROVIDERS
 						})
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					})
+				}),
+				provider === "direct_address" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "收款钱包地址 / 闪电地址（必填）",
+						hint: "BTC bc1q... / Lightning alice@getalby.com / USDT 等链上地址；保存后买家下单会看到。只填收款地址，绝不填写私钥或助记词",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							mono: true,
+							value: directAddress,
+							placeholder: "bc1q... 或 alice@getalby.com",
+							onChange: (e) => setDirectAddress(e.target.value)
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "grid2",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "网络 / 币种标识（可选）",
+							hint: "例如 BTC-CHAIN / LIGHTNING / CUSTOM",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: directNetwork,
+								placeholder: "BTC-CHAIN",
+								onChange: (e) => setDirectNetwork(e.target.value)
+							})
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "给顾客的静态收款说明（≤ 500 字，可选）",
+						hint: "例如：转账时请备注订单号后 6 位，店主核对后秒发卡密",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+							rows: 3,
+							maxLength: 500,
+							value: directInstructions,
+							onChange: (e) => setDirectInstructions(e.target.value)
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "hint",
+						children: "买家创建订单后，订单详情与聊天推送会附带以上收款信息；你核对到账后在订单行点击「确认收款」即可推进订单并通知顾客。"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "row",
+						style: { marginTop: 10 },
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							disabled: !directAddress.trim() || !!busy,
+							onClick: savePaymentConfig,
+							children: "保存配置"
+						})
+					})
+				] }) : null,
+				provider === "btcpay" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						padding: 12,
+						borderRadius: 12,
+						border: "1px solid rgba(255,255,255,0.12)",
+						marginBottom: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								justifyContent: "space-between",
+								alignItems: "center",
+								gap: 8,
+								flexWrap: "wrap"
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "一键自动开通（推荐，只需贴入钱包只读 zpub/xpub）" }),
+								btcpayStoreId ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: "g",
+									children: "已绑定 Store"
+								}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: "i",
+									children: "未开通"
+								}),
+								btcpayWebhookReady ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: "g",
+									children: "Webhook 已就绪"
+								}) : null
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "hint",
+							style: { margin: "6px 0" },
+							children: "如何从 BlueWallet / Sparrow / 硬件钱包导出只读公钥：打开钱包账户设置 → 导出扩展公钥（选 zpub 或 xpub）→ 粘贴到下方。 只粘贴只读公钥，绝不输入私钥或助记词。"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "只读扩展公钥（xpub / ypub / zpub / tpub / vpub）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								value: btcpayXpubInput,
+								placeholder: "zpub6... 或 xpub6...",
+								onChange: (e) => setBtcpayXpubInput(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								marginTop: 8,
+								gap: 8,
+								flexWrap: "wrap"
+							},
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								variant: "filled",
+								disabled: !btcpayXpubInput.trim() || !!busy,
+								onClick: provisionBtcpay,
+								children: "一键开通"
+							}), btcpayStoreId ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								disabled: !!busy,
+								onClick: () => loadWallet(),
+								children: "刷新钱包状态"
+							}) : null]
+						}),
+						btcpayStoreId ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "hint",
+							style: { marginTop: 8 },
+							children: [
+								"已绑定 Store ID：",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									style: { userSelect: "all" },
+									children: btcpayStoreId
+								}),
+								" · Webhook 已就绪"
+							]
+						}) : null
+					]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("details", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("summary", {
+					className: "hint",
+					style: { cursor: "pointer" },
+					children: "高级：手动填写自有 BTCPay 端点与密钥"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: { marginTop: 8 },
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "grid2",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+								label: "endpoint_url",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									mono: true,
+									value: endpoint,
+									placeholder: "https://pay.example.com/callback",
+									onChange: (e) => setEndpoint(e.target.value)
+								})
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "webhook_secret",
+							hint: secretSet ? "已设置（留空则不修改，至少 16 字节）" : "未设置；设置后回调须带签名",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "password",
+								value: webhookSecret,
+								onChange: (e) => setWebhookSecret(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "row",
+							style: { marginTop: 10 },
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								variant: "filled",
+								disabled: !!busy,
+								onClick: savePaymentConfig,
+								children: "保存手动配置"
+							})
+						})
+					]
+				})] })] }) : null,
+				provider === "webhook" || provider === "sandbox" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [provider === "webhook" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "grid2",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 						label: "endpoint_url",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
 							mono: true,
@@ -34829,9 +35177,8 @@ function StorePanel() {
 							placeholder: "https://pay.example.com/callback",
 							onChange: (e) => setEndpoint(e.target.value)
 						})
-					})]
-				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					})
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 					label: "webhook_secret",
 					hint: secretSet ? "已设置（留空则不修改，至少 16 字节）" : "未设置；设置后回调须带 X-Popopx-Signature",
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
@@ -34840,18 +35187,186 @@ function StorePanel() {
 						value: webhookSecret,
 						onChange: (e) => setWebhookSecret(e.target.value)
 					})
-				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "sandbox 是模拟通道，不会真实扣款；仅用于演练下单、交付与退款流程。"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 					className: "row",
 					style: { marginTop: 10 },
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
 						variant: "filled",
+						disabled: !!busy,
 						onClick: savePaymentConfig,
 						children: "保存配置"
 					})
-				})
+				})] }) : null
 			]
 		}),
+		provider === "btcpay" || btcpayStoreId ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "我的 Store 与收款钱包（非托管只读）",
+			note: "直接在店铺后台管理 BTCPay Store 与只读收款钱包；API Key 与 webhook_secret 只在服务端使用，绝不回显",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				disabled: !!busy,
+				onClick: () => loadWallet(),
+				children: "刷新钱包状态"
+			}),
+			children: [btcpayStoreId ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "Store ID",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								style: { userSelect: "all" },
+								children: btcpayStoreId
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "只读公钥摘要",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: wallet?.xpub_masked || btcpayXpubMasked || "—"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "状态",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								style: {
+									gap: 6,
+									flexWrap: "wrap"
+								},
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: wallet?.enabled === false ? "w" : "g",
+									children: wallet?.enabled === false ? "未启用" : "已启用"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: btcpayWebhookReady || wallet?.webhook_ready ? "g" : "w",
+									children: "Webhook 已就绪"
+								})]
+							})
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "请核对第 1 个派生地址是否与您手机/硬件钱包一致，确认无误即可安心收款。"
+				}),
+				wallet?.addresses?.length ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "grid2",
+					children: wallet.addresses.slice(0, 3).map((addr, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "派生收款地址 #" + (i + 1),
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "mono",
+							style: { userSelect: "all" },
+							children: addr
+						})
+					}, addr + "-" + i))
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "还没有读取到预览地址；点击「刷新钱包状态」从 BTCPay 拉取前 3 个派生地址。"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						marginTop: 10,
+						gap: 8,
+						flexWrap: "wrap"
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						disabled: !!busy,
+						onClick: () => {
+							setNewXpub("");
+							setWalletDialogOpen(true);
+						},
+						children: "更换收款钱包（更新 zpub/xpub）"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						disabled: !!busy,
+						onClick: () => loadInvoices(),
+						children: "刷新发票流水"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					style: { marginTop: 10 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+						rows: invoices,
+						empty: "（还没有发票流水，点击「刷新发票流水」）",
+						cols: [
+							{
+								label: "invoiceId",
+								render: (inv) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									children: short(inv.invoiceId, 14, 4)
+								})
+							},
+							{
+								label: "关联订单",
+								render: (inv) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									children: inv.orderId || "—"
+								})
+							},
+							{
+								label: "金额",
+								num: true,
+								render: (inv) => `${inv.amount || "—"} ${inv.currency || ""}`
+							},
+							{
+								label: "状态",
+								render: (inv) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: inv.status === "Settled" ? "g" : inv.status === "Expired" ? "w" : "i",
+									children: inv.status || "—"
+								})
+							},
+							{
+								label: "创建时间",
+								render: (inv) => inv.createdAtMs ? ago(inv.createdAtMs) : String(inv.createdTime || "—")
+							},
+							{
+								label: "结账链接",
+								render: (inv) => inv.checkoutLink ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", {
+									href: inv.checkoutLink,
+									target: "_blank",
+									rel: "noreferrer",
+									children: "打开"
+								}) : "—"
+							}
+						]
+					})
+				})
+			] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "hint",
+				children: "先在支付配置里点击「一键开通」绑定只读 zpub/xpub；开通后这里会显示 Store ID、前 3 个派生收款地址和最近 20 笔发票流水。"
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Dialog, {
+				open: walletDialogOpen,
+				onOpenChange: setWalletDialogOpen,
+				title: "更换收款钱包（更新 zpub/xpub）",
+				actions: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					onClick: () => setWalletDialogOpen(false),
+					children: "取消"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					variant: "filled",
+					disabled: !newXpub.trim() || !!busy,
+					onClick: updateWallet,
+					children: "确认更换"
+				})] }),
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "只接受只读扩展公钥（xpub / ypub / zpub / tpub / vpub）；私钥、WIF 与助记词会被拒绝。 更换后 BTCPay 会热更新 BTC-CHAIN 收款钱包并刷新预览地址。"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "新的只读扩展公钥",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+						mono: true,
+						value: newXpub,
+						placeholder: "zpub6... 或 xpub6...",
+						onChange: (e) => setNewXpub(e.target.value)
+					})
+				})]
+			})]
+		}) : null,
 		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Section, {
 			title: "高级与开发者工具（Developer & Ledger Tools）",
 			note: "买家链路演练（MCP / payload_b64）、联邦目录、平台账本属于调试与内部记账工具，日常经营不需要，默认折叠。",
@@ -41491,6 +42006,10 @@ var API = {
   storeGiftCards: ["GET", "/api/v1/store/admin/gift-cards"],
   storePaymentConfig:["GET", "/api/v1/store/admin/payment-config"],
   storePaymentConfigSet:["PUT", "/api/v1/store/admin/payment-config"],
+  storeBtcpayProvision:["POST", "/api/v1/store/admin/payment/btcpay/auto-provision"],
+  storeBtcpayWallet:["GET", "/api/v1/store/admin/payment/btcpay/wallet"],
+  storeBtcpayWalletSet:["PUT", "/api/v1/store/admin/payment/btcpay/wallet"],
+  storeBtcpayInvoices:["GET", "/api/v1/store/admin/payment/btcpay/invoices"],
   storeSummary:   ["GET", "/api/v1/store/admin/summary"],
 
   /* —— 平台账本（内部整数分记账） —— */

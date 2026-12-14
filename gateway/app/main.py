@@ -200,6 +200,7 @@ from connectors import AdapterError as ConnectorAdapterError
 from connectors import commerce_adapter as commerce_connector
 from connectors import docs_adapter as docs_connector
 from connectors import payment_adapter as payment_connector
+from commerce import btcpay as store_btcpay
 from commerce import directory as store_directory
 from commerce import mcp as store_mcp
 from commerce import storefront as storefront_engine
@@ -3460,6 +3461,7 @@ class Gateway:
         self.trading = store_trading.TradingEngine(
             self.db, config, self.storefront, ledger=self.platform_ledger
         )
+        self.btcpay = store_btcpay.BtcPayService(self.storefront, config)
         self.directory = store_directory.DirectoryService(self.db)
         # Service Suite 2.0: independent service identity, catalogue, subscriptions,
         # entitlements, metering and secure channels, all on this gateway's own
@@ -4246,6 +4248,26 @@ def store_progress_text(kind: str, order: Dict[str, Any], *, gift_card: bool = F
                 if formatted else "店铺订单 %s 已退款。" % order_id)
     if kind == "cancelled":
         return "店铺订单 %s 已取消。" % order_id
+    if kind == "direct_payment":
+        instructions = order.get("payment_instructions")
+        if not isinstance(instructions, dict):
+            return ""
+        address = str(instructions.get("address") or "")
+        if not address:
+            return ""
+        parts = [
+            ("店铺订单 %s 等待付款（%s）。" % (order_id, formatted))
+            if formatted else ("店铺订单 %s 等待付款。" % order_id),
+            "收款地址：%s。" % address,
+        ]
+        network = str(instructions.get("network") or "")
+        if network:
+            parts.append("网络：%s。" % network)
+        note = str(instructions.get("instructions") or "")
+        if note:
+            parts.append("收款说明：%s。" % note)
+        parts.append("请完成转账后等待商家核对到账；商家确认收款后会在本会话通知你。")
+        return "".join(parts)
     return ""
 
 
@@ -6541,7 +6563,10 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     @app.post("/api/v1/store/orders")
     async def store_order_create(request: Request) -> Dict[str, Any]:
         body = await json_body(request)
-        return {"ok": True, **gw.trading.submit_order(body)}
+        result = gw.trading.submit_order(body)
+        if result.get("created") and result["order"].get("payment_instructions"):
+            await gw.push_store_progress("direct_payment", result["order"])
+        return {"ok": True, **result}
 
     @app.get("/api/v1/store/orders/{order_id}")
     async def store_order_get(order_id: str, request: Request) -> Dict[str, Any]:
@@ -6616,7 +6641,10 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         """A provider's settlement event: HMAC over the exact bytes, no admin token."""
         raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
         return {"ok": True, **gw.trading.handle_payment_callback(
-            raw, request.headers.get("X-Popopx-Signature", ""))}
+            raw,
+            request.headers.get("X-Popopx-Signature", ""),
+            btcpay_signature=request.headers.get("BTCPay-Sig", ""),
+        )}
 
     @app.post("/api/v1/store/mcp")
     async def store_mcp_endpoint(request: Request) -> Dict[str, Any]:
@@ -6788,6 +6816,28 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         admin_required(request)
         body = await json_body(request)
         return {"ok": True, "payment": gw.storefront.set_payment_config(body)}
+
+    @app.post("/api/v1/store/admin/payment/btcpay/auto-provision")
+    async def store_admin_btcpay_auto_provision(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.btcpay.auto_provision(body)}
+
+    @app.get("/api/v1/store/admin/payment/btcpay/wallet")
+    async def store_admin_btcpay_wallet(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "wallet": gw.btcpay.wallet()}
+
+    @app.put("/api/v1/store/admin/payment/btcpay/wallet")
+    async def store_admin_btcpay_wallet_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "wallet": gw.btcpay.update_wallet(body)}
+
+    @app.get("/api/v1/store/admin/payment/btcpay/invoices")
+    async def store_admin_btcpay_invoices(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "invoices": gw.btcpay.invoices()}
 
     @app.get("/api/v1/store/admin/summary")
     async def store_admin_summary(request: Request) -> Dict[str, Any]:
@@ -11049,6 +11099,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "connectors.docs_adapter",
     "commerce.ed25519",
     "commerce.storefront",
+    "commerce.btcpay",
     "commerce.trading",
     "commerce.booking",
     "commerce.giftcards",

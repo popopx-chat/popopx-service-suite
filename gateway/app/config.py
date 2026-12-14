@@ -808,6 +808,13 @@ class Config:
     btcpay_store_url: str = ""
     btcpay_store_id: str = ""
     btcpay_api_key: str = ""
+    #: Public BTCPay instance the one-click auto-provision pipeline and the
+    #: embedded Store & Watch-Only Wallet manager talk to. Operator-owned, so
+    #: a self-hosted instance can be named without touching per-merchant state.
+    btcpay_public_url: str = "https://bpay.popopx.im"
+    #: Orchestration admin key for `btcpay_public_url`. Empty disables
+    #: auto-provision with an explicit message; never echoed in responses.
+    btcpay_provision_admin_key: str = ""
 
     @property
     def h5_origin(self) -> str:
@@ -867,6 +874,17 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     for key in _NODE_POOL_ENV_KEYS:
         if key in os.environ:
             source[key] = os.environ[key]
+    # The public BTCPay settings are also accepted under their short names so
+    # an orchestrator can pass BTCPAY_PUBLIC_URL / BTCPAY_PROVISION_ADMIN_KEY
+    # directly; the POPOPX_ spelling in the template always wins.
+    for bare, prefixed in (
+        ("BTCPAY_PUBLIC_URL", _ENV_PREFIX + "BTCPAY_PUBLIC_URL"),
+        ("BTCPAY_PROVISION_ADMIN_KEY", _ENV_PREFIX + "BTCPAY_PROVISION_ADMIN_KEY"),
+    ):
+        if bare in os.environ:
+            source[bare] = os.environ[bare]
+        if prefixed not in source and source.get(bare):
+            source[prefixed] = source[bare]
 
     try:
         zero_config = resolve_zero_config(source, root=root)
@@ -1126,6 +1144,13 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         btcpay_store_url=_as_str(source, _ENV_PREFIX + "BTCPAY_STORE_URL"),
         btcpay_store_id=_as_str(source, _ENV_PREFIX + "BTCPAY_STORE_ID"),
         btcpay_api_key=_as_str(source, _ENV_PREFIX + "BTCPAY_API_KEY"),
+        btcpay_public_url=_as_url(
+            source, _ENV_PREFIX + "BTCPAY_PUBLIC_URL",
+            "https://bpay.popopx.im", ["http", "https"],
+        ).rstrip("/"),
+        btcpay_provision_admin_key=_as_str(
+            source, _ENV_PREFIX + "BTCPAY_PROVISION_ADMIN_KEY"
+        ),
     )
 
     _validate_rpc_endpoint(config.web3_evm_rpc_url, "POPOPX_WEB3_EVM_RPC_URL", production)

@@ -282,6 +282,8 @@ def test_the_example_template_documents_the_wizard_keys():
         "POPOPX_BTCPAY_STORE_URL=",
         "POPOPX_BTCPAY_STORE_ID=",
         "POPOPX_BTCPAY_API_KEY=",
+        "POPOPX_BTCPAY_PUBLIC_URL=",
+        "POPOPX_BTCPAY_PROVISION_ADMIN_KEY=",
         "POPOPX_PRIVACY_NO_IP_LOG=",
     ):
         assert key in text, key
@@ -290,4 +292,4 @@ def test_the_example_template_documents_the_wizard_keys():
         for line in text.splitlines()
         if line and not line.startswith("#") and "=" in line and line.startswith("POPOPX_")
     }
-    assert len(keys) == 101
+    assert len(keys) == 103
