@@ -379,6 +379,14 @@ class TradingEngine:
             if bool(getattr(self.config, "commercial_billing", False)) and self.ledger is not None:
                 self._ledger_capture(order_id, order)
             self._after_paid(conn, order_id, dict(order))
+            # Buyer-side progress row: the merchant's console tells the buyer
+            # what moved, and the payload names no delivery secret — the
+            # sealed delivery still opens only through pull_delivery.
+            self.booking.notify(
+                str(order["pairwise_uid"]), "order_paid", order_id=order_id,
+                payload={"order_id": order_id, "status": "paid", "sku": str(order["sku"]),
+                         "total_minor": int(order["total_minor"]),
+                         "currency": str(order["currency"])})
             paid = conn.execute("SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
             return {"idempotent": False, "order": self._order_view(dict(paid))}
 
@@ -419,11 +427,13 @@ class TradingEngine:
                                  "a physical order needs the buyer's delivery address first")
             quantity = int(order["quantity"])
             later = self.clock()
+            gift_card_id = ""
             if fulfillment == "gift_card":
                 issued = self.giftcards.issue(
                     conn, store_id=order["store_id"], order_id=order_id,
                     amount_minor=int(order["total_minor"]), currency=order["currency"],
                 )
+                gift_card_id = str(issued["card"].get("card_id") or "")
                 delivery = {"gift_card": issued["card"],
                             "claim_secret": issued["claim_secret"]}
                 raw = ed25519.canonical_json(delivery)
@@ -464,9 +474,20 @@ class TradingEngine:
                 (hashlib.sha256(raw).hexdigest(), sealed, now, now, order_id),
             )
             self._event(conn, order_id, status, "fulfilled", "delivery sealed")
+            progress = {"order_id": order_id, "status": "fulfilled",
+                        "sku": str(order["sku"]), "fulfillment": fulfillment}
+            if gift_card_id:
+                progress["gift_card_id"] = gift_card_id
+            self.booking.notify(str(order["pairwise_uid"]), "order_fulfilled",
+                                order_id=order_id, payload=progress)
             fulfilled = conn.execute(
                 "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
-            return {"idempotent": False, "order": self._order_view(dict(fulfilled))}
+            # The delivery echoes back to the admin caller only: for a gift
+            # card this is the one moment the claim secret is readable, and
+            # the merchant has to hand it to the buyer. Pulls stay one-shot
+            # and sealed for everyone else.
+            return {"idempotent": False, "order": self._order_view(dict(fulfilled)),
+                    "delivery": delivery}
 
     def cancel(self, order_id: str) -> Dict[str, Any]:
         with self.db.transaction() as conn:
@@ -500,6 +521,10 @@ class TradingEngine:
             conn.execute("UPDATE store_orders SET status = 'cancelled', cancelled_at_ms = ?,"
                          " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
             self._event(conn, order_id, "authorized", "cancelled", detail)
+            self.booking.notify(
+                str(order["pairwise_uid"]), "order_cancelled", order_id=order_id,
+                payload={"order_id": order_id, "status": "cancelled",
+                         "sku": str(order["sku"])})
             if inventory is not None:
                 conn.execute(
                     "INSERT INTO store_inventory_movements (product_id, delta, reason, order_id,"
@@ -584,6 +609,11 @@ class TradingEngine:
             "UPDATE store_orders SET status = 'refunded', refunded_at_ms = ?,"
             " updated_at_ms = ? WHERE order_id = ?", (now, now, order_id))
         self._event(conn, order_id, status, "refunded", reason or "refund")
+        self.booking.notify(
+            str(order["pairwise_uid"]), "order_refunded", order_id=order_id,
+            payload={"order_id": order_id, "status": "refunded",
+                     "amount_minor": int(order["total_minor"]),
+                     "currency": str(order["currency"]), "reason": reason})
         if movement:
             inventory = conn.execute(
                 "SELECT * FROM store_inventory WHERE product_id = ?", (order["product_id"],)
@@ -784,6 +814,11 @@ class TradingEngine:
                 # The submitted order reserved quota; the card pays instead.
                 self._ledger_release(order_id, dict(order))
             self._after_paid(conn, order_id, dict(order))
+            self.booking.notify(
+                str(order["pairwise_uid"]), "order_paid", order_id=order_id,
+                payload={"order_id": order_id, "status": "paid", "sku": str(order["sku"]),
+                         "total_minor": int(order["total_minor"]),
+                         "currency": str(order["currency"]), "method": "gift_card"})
             paid = conn.execute(
                 "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)).fetchone()
             return {"idempotent": False, "order": self._order_view(dict(paid)),

@@ -1013,16 +1013,26 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   账本钱包 `giftcard:<card_id>` 同步（`gift_card_issue` / `gift_card_redeem` /
   `gift_card_refund`），取消即恢复余额，且卡片只在发卡商户有效——不是货币、不可提现、
   不可跨商户流通。
+- **订单进度通知**：商家的每次状态推进（`pay`、`fulfil`、`refund`、`cancel`）都在同一条
+  事务里向买家队列（`store_notifications`，种类 `order_paid` / `order_fulfilled` /
+  `order_refunded` / `order_cancelled`）追加结构化一行；当订单的 `pairwise_uid` 已绑定到
+  聊天联系人（顾客兑换过连接卡）时，同一句进度还会经通知中枢推送到该会话。队列行与推送
+  文案都不携带交付物料——封印内容仍只能经 `pull_delivery` 打开——幂等重放不会重复推送。
 - **存储**：`PRAGMA user_version` 从 8 升到 10。v9 加了十七张表：十一张 `store_*`（身份、资料、
   商品、库存、库存流水、报价、订单、订单事件、退款、支付配置、MCP 审计）、
   `directory_stores`，以及五张 `ledger_*`（钱包、交易、分录、价格快照、退款记录）。v10
   再加六张预约/礼品卡表（排期、hold、卡、卡流水、通知、签到令牌），并重建四张 CHECK 词表
   扩宽的表（商品 kind、报价/订单 fulfillment、账本 kind）——按 SQLite 官方重建流程执行，
   COMMIT 前过 `foreign_key_check`，账本哈希链原样保留。既有行零改动。
-- **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 48 条路由——资料与商品、买家演练
-  （报价 → 签名下单 → 支付 → 履约 → 一次性交付）、预约排期/余量/签到与礼品卡分区、支付
-  配置、联邦目录与账本视图。每个调用都登记在控制台 API 表中，和其他路由一样被漂移闸覆盖。
-- **测试**：`gateway/tests/test_federated_store.py`（13 个用例）在同一进程里用**两个独立
+- **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 48 条路由，是商户的实战工作台：顶部
+  状态条回答营业与否与聊天引流（一键「设为营业中」、可复制触发口令、跳转「发送连接卡
+  片」——顾客必须先兑换连接卡，关键词回复与聊天进度才能送达）；商品价格按「元」输入、
+  逐位换算成整数分（绝不做截断式解析），行级 `status`（active/archived）上下架且保存时
+  回传完整表单；订单只筛五个可达状态并按行操作（`pay`、表单或礼品卡 `fulfil` 并高亮一次
+  性 `claim_secret`、`refund`/`cancel`/揭示地址都需二次确认）；买家演练、联邦目录与账本
+  收进默认折叠的开发者工具区。每个调用都登记在控制台 API 表中，和其他路由一样被漂移闸
+  覆盖。
+- **测试**：`gateway/tests/test_federated_store.py`（15 个用例）在同一进程里用**两个独立
   Gateway、两个独立 SQLite 文件**（节点 A 激活码模式，节点 B 开账本）跑真实 HTTP 的
   E2E A/B/C：双向清单签名/验签、篡改/自收录/换钥三种拒绝、物理数据库隔离；匿名买家比较
   两个节点的签名报价、跨节点签名拒绝、原子预留、账本 reserve→capture 与一次性交付；篡改
@@ -1030,7 +1040,9 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   `gateway/tests/test_booking_gift_cards.py`（7 个用例）补上 Phase 2.5 E2E：容量 1 的双
   买家一胜一负与 hold 惰性回收、原子改期加策略取消（席位恢复、账本 `refund`）、领取 →
   部分核销 → 恢复且卡与账本同步、篡改卡与跨商户卡被拒、一次性匿名签到凭证、管理面鉴权
-  边界。commerce 自检组（ed25519 15/12、storefront 24、trading 35、booking 27、
+  边界。E2E D 补上进度队列链路：收款 → 交付 → 退款按序落成 `store_notifications` 行且
+  不携带交付密钥，幂等重放不重复推送，同一进度只有买家 `pairwise_uid` 已绑定联系人时才
+  进入聊天会话。commerce 自检组（ed25519 15/12、storefront 24、trading 35、booking 27、
   giftcards 18、directory 6、mcp 12）两档解释器都跑。
 
 ## 签名发布更新
@@ -1421,7 +1433,7 @@ Setup Mode、错误的初始化码被拒且不写任何东西、apply 落出真�
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
 cd gateway && ../.venv/bin/python -m app.main --self-test   # 80 组全绿、无 SKIPPED（本机实测 4750 条）
-../.venv/bin/python -m pytest                                # 383 passed，分布在 29 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 80、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13、隐私零 IP 15、节点托管 5
+../.venv/bin/python -m pytest                                # 385 passed，分布在 29 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 80、联邦店铺 E2E 15、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13、隐私零 IP 15、节点托管 5
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1430,7 +1442,7 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 80 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4750 checks passed across 80 groups` 且没有任何 `group(s) skipped`，pytest 要求 `383 passed`。
+  `4750 checks passed across 80 groups` 且没有任何 `group(s) skipped`，pytest 要求 `385 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
   `fastapi` / `cryptography` 都导入失败，再要求自检 `4468 checks passed across 77 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。

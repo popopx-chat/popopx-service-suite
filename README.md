@@ -1223,6 +1223,13 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   card balance mirrors the `giftcard:<card_id>` ledger wallet (`gift_card_issue` /
   `gift_card_redeem` / `gift_card_refund`), cancelling restores it, and the card is valid only
   at the issuing store — not currency, no cash-out, no cross-store redemption.
+- **Order progress notices**: every merchant transition (`pay`, `fulfil`, `refund`, `cancel`)
+  appends a structured row to the buyer queue (`store_notifications`, kinds `order_paid` /
+  `order_fulfilled` / `order_refunded` / `order_cancelled`) inside the same transaction, and
+  when the order's `pairwise_uid` is bound to a chat contact (a redeemed connect card) the
+  same progress line is also pushed into that conversation via the notify hub. Neither the
+  queue row nor the pushed text ever carries delivery material — the sealed payload still
+  opens only through `pull_delivery` — and an idempotent replay pushes nothing twice.
 - **Payment**: provider configuration (`sandbox` / `btcpay` / `webhook`) is written once
   through the admin route and the webhook secret is vault-sealed, never echoed.
   `POST /api/v1/store/payment/callback` authenticates with the provider's
@@ -1259,12 +1266,18 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   and rebuilds the four tables whose CHECK vocabularies widen (product kind, quote/order
   fulfilment, ledger kinds) — the documented SQLite table-rebuild procedure, with
   `foreign_key_check` before COMMIT and the ledger hash chain untouched. Existing rows kept.
-- **Console**: 开放生态 → 「线上店铺与账本」 covers all 48 routes — profile and products,
-  the buyer drill (quote → signed order → pay → fulfil → one-shot delivery), the booking
-  schedule/slots/check-in and gift-card section, payment config, the directory, and the
-  ledger views. Every call is declared in the console API table, so the drift gate covers
+- **Console**: 开放生态 → 「线上店铺与账本」 is the merchant workbench over all 48 routes: a
+  top strip answers open/closed plus chat funnelling (a one-click 「设为营业中」, copyable
+  trigger phrases, and a jump to the connect-card sender — a customer must redeem that card
+  before keyword replies or chat progress can reach them); product prices are typed in yuan
+  and converted to integer minor units by digit-shift, never a truncated parse, with
+  `status` (active/archived) row toggles that always save the full body; orders filter to
+  the five reachable states and act per row (`pay`, `fulfil` via form or gift card with the
+  one-time `claim_secret` highlighted, `refund`/`cancel`/address reveal behind second
+  confirmations); the buyer drill, directory and ledger live under a folded developer-tools
+  section. Every call is declared in the console API table, so the drift gate covers
   them like every other route.
-- **Tests**: `gateway/tests/test_federated_store.py` (13 cases) builds **two independent
+- **Tests**: `gateway/tests/test_federated_store.py` (15 cases) builds **two independent
   Gateways over separate SQLite files** in one process (node A voucher-mode, node B
   billing-on) and walks E2E A/B/C over real HTTP: manifest signing/verification both ways,
   tamper/self-ingest/key-pinning refusals, physical database isolation; an anonymous buyer
@@ -1275,8 +1288,11 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   capacity-1 race and lazy hold recycling, atomic reschedule with policy cancel (seat
   restored, ledger `refund`), claim → partial redemption → restore across card and ledger,
   tampered and cross-store card refusals, the one-shot anonymous check-in credential and the
-  admin auth boundary. The seven commerce groups (ed25519 15/12, storefront 24, trading 35,
-  booking 27, giftcards 18, directory 6, mcp 12) run on both tiers.
+  admin auth boundary. E2E D adds the progress-queue walk: settle → fulfil → refund lands
+  as ordered `store_notifications` rows carrying no delivery secret, idempotent replays
+  push nothing, and the same progress reaches a chat conversation only when the buyer's
+  `pairwise_uid` is bound to a contact. The seven commerce groups (ed25519 15/12,
+  storefront 24, trading 35, booking 27, giftcards 18, directory 6, mcp 12) run on both tiers.
 
 ## Signed release updates
 
@@ -1783,7 +1799,7 @@ remnants answer without widening the normal gate.
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
 cd gateway && ../.venv/bin/python -m app.main --self-test   # 80 groups green, no SKIPPED (4750 here)
-../.venv/bin/python -m pytest                                # 383 passed across 29 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 80, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 5
+../.venv/bin/python -m pytest                                # 385 passed across 29 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 80, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 5
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1794,7 +1810,7 @@ jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
   requires the self-test line `4750 checks passed across 80 groups` with no
-  `group(s) skipped`, and pytest `383 passed`.
+  `group(s) skipped`, and pytest `385 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
   `4468 checks passed across 77 groups` with exactly 3 named SKIPPED groups

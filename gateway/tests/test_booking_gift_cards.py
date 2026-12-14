@@ -221,11 +221,14 @@ def _issue_card(node, giver, ref):
     order = _ok(_submit(node, quote))["order"]
     assert order["fulfillment"] == "gift_card"
     _pay(node, order["order_id"], ref)
-    _ok(_call(node, "POST", "/api/v1/store/admin/orders/%s/fulfill" % order["order_id"],
-              headers=node["root"], body={}))
+    fulfilled = _ok(_call(node, "POST",
+                          "/api/v1/store/admin/orders/%s/fulfill" % order["order_id"],
+                          headers=node["root"], body={}))
     delivery = _ok(_call(node, "GET",
                          "/api/v1/store/orders/%s/delivery" % order["order_id"],
                          params={"pairwise_uid": giver}))["delivery"]
+    # The admin response is the one moment the merchant can copy the secret.
+    assert fulfilled["delivery"]["claim_secret"] == delivery["claim_secret"]
     return delivery["gift_card"], delivery["claim_secret"]
 
 
@@ -500,8 +503,11 @@ def test_the_checkin_credential_is_one_shot_and_anonymous(nodes):
 
     notes = _ok(_call(b, "GET", "/api/v1/store/notifications",
                       params={"pairwise_uid": "pw_checkin_1"}))["notifications"]
-    assert [note["kind"] for note in notes] == ["booking_checkin"]
-    token = notes[0]["payload"]["checkin_token"]
+    # Settlement speaks twice: the check-in credential for the venue, and the
+    # structured order-progress row the merchant console now produces.
+    assert sorted(note["kind"] for note in notes) == ["booking_checkin", "order_paid"]
+    by_kind = {note["kind"]: note["payload"] for note in notes}
+    token = by_kind["booking_checkin"]["checkin_token"]
     assert token.startswith("chk1.")
     assert _ok(_call(b, "GET", "/api/v1/store/notifications",
                      params={"pairwise_uid": "pw_checkin_1"}))["notifications"] == []

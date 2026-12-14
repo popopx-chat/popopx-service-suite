@@ -5,6 +5,28 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Merchant workbench for `#store`: first-screen status, safe money input, row-level order
+  actions and buyer progress notices.** The console's store panel is rebuilt around merchant
+  practice: profile/products/orders load in parallel behind a top strip that answers
+  open/closed and chat funnelling (one-click 「设为营业中」, copyable trigger phrases, jump to
+  the connect-card sender; the guidance states a customer must redeem the connect card
+  before keyword replies or chat progress can reach them). Product prices are typed in yuan
+  and converted to integer minor units by digit-shift — `5.00` becomes 500, never a
+  truncated 5 — with illegal input refused; products gain `status` (active/archived) row
+  toggles and `description`, digital products default to sufficient stock, and every save
+  echoes the full body so a toggle cannot wipe `metadata`. Orders filter to the five
+  reachable states and act per row: detail, pay, fulfil through a form (license/tracking/
+  note assembled to JSON, gift cards issue with the one-time `claim_secret` highlighted in
+  a copyable dialog), refund, cancel and the one-shot address reveal all behind second
+  confirmations. Trading now writes buyer progress rows (`order_paid` / `order_fulfilled` /
+  `order_refunded` / `order_cancelled`) to `store_notifications` in the same transaction
+  and, when the order's `pairwise_uid` is bound to a chat contact, pushes the same progress
+  line through the notify hub; neither carries delivery material and idempotent replays
+  push nothing. The buyer drill, directory and ledger fold into a default-collapsed
+  developer-tools section. Routes unchanged (370 / 300 / 67). Counts: self-test
+  **4750 / 80** wheeled and **4468 / 77** wheel-less (3 named SKIPPED groups), pytest
+  **385 passed** (new E2E D walks queue ordering, replay silence, and chat push only for a
+  bound contact).
 - **Embedded chat node auto-hosting: server-initiated pushes, broadcast and CLI auto-replies.**
   `install.sh` (and `install_ubuntu22.sh --with-node`) now fetch the official open-source
   `popopx-chat` release binary for the host's OS/CPU, verify its SHA-256 against the release
