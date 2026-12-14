@@ -36,6 +36,10 @@ var API = {
   /* —— 探针 —— */
   healthz:      ["GET", "/healthz"],
 
+  /* —— 初始化向导（首启 /setup；配置完成后 apply 恒 403） —— */
+  setupStatus:  ["GET", "/api/v1/setup/status"],
+  setupApply:   ["POST", "/api/v1/setup/apply"],
+
   /* —— 总览与节点 —— */
   status:       ["GET", "/api/v1/status"],
   nodeAddress:  ["POST", "/api/v1/node/address"],
@@ -458,6 +462,7 @@ var API = {
 
 var LINKS = {
   home:    ["GET", "/"],
+  setup:   ["GET", "/setup"],
   h5:      ["GET", "/h5/{article_id}"]
 };
 
