@@ -102,12 +102,13 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping,
 # file honest about it on a machine with no FastAPI installed.
 try:
     from fastapi import Request
-    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 except ImportError:  # pragma: no cover — the wheels-less self-test path
     Request = Any  # type: ignore[assignment,misc]
-    FileResponse = HTMLResponse = JSONResponse = Any  # type: ignore[assignment]
+    FileResponse = HTMLResponse = JSONResponse = RedirectResponse = Any  # type: ignore[assignment]
 
 from app import admin_auth
+from app import setup_mode
 from app.agent_bridge import (
     AgentBridge,
     InboundCallback,
@@ -133,6 +134,11 @@ from app.body_limits import (
     read_bounded,
 )
 from app.config import Config, ConfigError, load_config
+
+#: One version literal: the FastAPI metadata, the setup wizard's status
+#: endpoints and the boot banners all read this. A release bump touches the
+#: README/CHANGELOG pins anyway; this keeps the runtime from disagreeing.
+SUITE_VERSION = "1.2.0"
 from app.runtime_config import RuntimeConfigError, RuntimeConfigService, RuntimeConfigUnavailable
 from app.crypto_service import (
     ECO_MARKER,
@@ -3957,7 +3963,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             await gw.stop()
 
     app = FastAPI(
-        title="POPOPX service gateway", version="1.2.0",
+        title="POPOPX service gateway", version=SUITE_VERSION,
         docs_url=None, redoc_url=None, lifespan=_lifespan,
     )
     app.state.gateway = gw
@@ -7591,6 +7597,33 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             slot_id=str(body.get("slot_id") or ""),
             message=str(body.get("message") or ""))}
 
+    # ── setup-mode remnants ─────────────────────────────────────────────────
+    # The wizard itself lives in `app.setup_app`, served only while the
+    # deployment is unconfigured. A configured gateway keeps the three shapes
+    # answering so an old tab or bookmark gets an honest result instead of a
+    # credential error: the page redirects to the console, status says
+    # initialized, and apply is the permanent lock.
+    @app.get("/setup")
+    async def setup_page() -> Any:
+        """A configured deployment has no wizard; send the browser to the console."""
+        return RedirectResponse("/", status_code=302)
+
+    @app.get("/api/v1/setup/status")
+    async def setup_status() -> Dict[str, Any]:
+        """One honest answer: this deployment finished setup already."""
+        return {"ok": True, "setup_mode": False, "initialized": True,
+                "version": app.version}
+
+    @app.post("/api/v1/setup/apply")
+    async def setup_apply() -> Any:
+        """Permanently locked: rewriting .env under running state is not a repair."""
+        return JSONResponse(
+            {"ok": False, "error": "setup_already_completed",
+             "detail": "this deployment is already initialized; the setup wizard "
+                       "is a first-boot surface only"},
+            status_code=403,
+        )
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -7697,9 +7730,18 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("POST", "/api/v1/business/ai/support"),
         ("GET", "/api/v1/business/ai/task"),
         ("GET", "/api/v1/business/mine"),
-        # ERP callbacks authenticate with the per-merchant HMAC signature, not
+        # The ERP callbacks authenticate with the per-merchant HMAC signature, not
         # a bearer token; a forged signature is a 401 in the handler.
         ("POST", "/api/v1/business/erp/inbound/{merchant_id}"),
+        # The setup remnants: a configured deployment answers the wizard page
+        # with a redirect, status with a constant body and apply with 403 —
+        # none of them reads or writes anything, so an old /setup tab or
+        # bookmark keeps answering honestly without a credential it could
+        # never hold. The live wizard (unconfigured boot) is `app.setup_app`,
+        # which is not this route table at all.
+        ("GET", "/setup"),
+        ("GET", "/api/v1/setup/status"),
+        ("POST", "/api/v1/setup/apply"),
     }
 )
 
@@ -7927,7 +7969,7 @@ def plugin_route_paths() -> Dict[str, List[str]]:
 #: the follower's phone renders the signed page. They belong to the console's `LINKS`
 #: table rather than its `API` table, and the check below requires the two lists to
 #: agree — an exemption list that can only be widened is not a check.
-CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /h5/{article_id}")
+CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /setup", "GET /h5/{article_id}")
 
 #: Two decorators, one handler: the alert list is registered at both
 #: `/api/v1/plugins/alerts` and `/api/v1/plugins/alerts/` (see
@@ -10519,6 +10561,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "updater.audit",
     "updater.manager",
     "app.bootstrap",
+    "app.setup_mode",
     "business.signing",
     "business.cards",
     "business.consents",
@@ -10675,6 +10718,125 @@ def _self_test_extra(protocol_checks: List[str]) -> int:
     return 0
 
 
+def _serve_setup_mode(
+    args: Any,
+    root: Path,
+    env_target: Path,
+    decision: Mapping[str, Any],
+) -> int:
+    """Serve the browser wizard until it writes a bootable ``.env``.
+
+    The switch back to the full gateway is in-process on purpose: after
+    ``apply`` the wizard stops its own uvicorn server, this function re-runs
+    ``load_config`` on the file it just wrote and serves ``create_app`` on the
+    same PID. No supervisor, no external restart, and a failed reload exits
+    with the loader's own message instead of leaving a half-configured
+    listener behind.
+    """
+    try:
+        import uvicorn
+    except ImportError as exc:  # pragma: no cover — deployment step, not a code fault
+        sys.stderr.write(
+            "uvicorn is not installed; run ./install.sh or install gateway/requirements.txt "
+            "into the venv first (%s)\n" % exc
+        )
+        return 2
+    from app.setup_app import create_setup_app
+
+    state = setup_mode.SetupState.load_or_create(env_target.parent)
+    if state.completed:
+        # The state file says a wizard ran, but no usable .env was found —
+        # deleted, truncated or on an unmounted volume. Re-arming silently
+        # would mint a second token over a deployment that thinks it is done.
+        sys.stderr.write(
+            "POPOPX gateway cannot start: setup was completed earlier (%s) but no usable "
+            "environment file was found at %s. Restore it from a .env.bak-* copy, or "
+            "delete %s to run the wizard again.\n"
+            % (state.path, env_target, state.path)
+        )
+        return 3
+    listen_host = args.host or os.environ.get(setup_mode.ENV_PREFIX + "GATEWAY_HOST") or "127.0.0.1"
+    listen_port = int(args.port or os.environ.get(setup_mode.ENV_PREFIX + "GATEWAY_PORT") or 8787)
+    address = setup_mode.lan_ip()
+    probes = setup_mode.detect_environment()
+    banner_host = "127.0.0.1" if listen_host in ("0.0.0.0", "::") else listen_host
+
+    sys.stdout.write(
+        "POPOPX gateway is starting in SETUP MODE: %s\n"
+        % ", ".join("missing %s" % gap for gap in decision.get("gaps") or []) or "unconfigured"
+    )
+    sys.stdout.write("POPOPX setup wizard: http://%s:%d/setup\n" % (banner_host, listen_port))
+    if address:
+        sys.stdout.write("POPOPX setup wizard (LAN): http://%s:%d/setup\n" % (address, listen_port))
+    if state.token is not None:
+        # The one time this secret is ever written to a log; the 0600 state
+        # file carries it for the operator who missed the line.
+        sys.stdout.write(
+            "POPOPX setup code (shown once, also in %s, 0600): %s\n" % (state.path, state.token)
+        )
+    sys.stdout.write("POPOPX setup will write: %s\n" % env_target)
+    sys.stdout.flush()
+
+    holder: Dict[str, Any] = {"server": None, "complete": False}
+
+    def on_complete() -> None:
+        holder["complete"] = True
+        server = holder["server"]
+        if server is not None:
+            server.should_exit = True
+
+    app = create_setup_app(
+        state=state,
+        root=root,
+        env_target=env_target,
+        host=listen_host,
+        port=listen_port,
+        lan_address=address,
+        version=SUITE_VERSION,
+        on_complete=on_complete,
+        probes=probes,
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=listen_host, port=listen_port, log_level="info", loop="asyncio", access_log=False)
+    )
+    holder["server"] = server
+    server.run()
+    if not holder["complete"]:
+        # SIGINT/SIGTERM before the wizard finished. The token persists in the
+        # state file, so the next boot continues instead of minting a new one.
+        return 0
+
+    try:
+        config = load_config(env_target)
+    except ConfigError as exc:
+        sys.stderr.write("POPOPX gateway cannot start: setup wrote %s but it does not boot: %s\n" % (env_target, exc))
+        return 3
+    if args.host:
+        config.gateway_host = args.host
+    if args.port:
+        config.gateway_port = int(args.port)
+    sys.stdout.write(
+        "POPOPX setup complete: starting the configured gateway "
+        "(env=%s base=%s)\n" % (config.environment, config.public_base_url)
+    )
+    sys.stdout.flush()
+    full_app = create_app(config=config)
+    proxy_configured = bool(config.trusted_proxies)
+    uvicorn.Server(
+        uvicorn.Config(
+            full_app,
+            host=config.gateway_host,
+            port=int(config.gateway_port),
+            log_level=config.log_level.lower(),
+            loop="asyncio",
+            access_log=False,
+            proxy_headers=proxy_configured,
+            forwarded_allow_ips=",".join(config.trusted_proxies) if proxy_configured else None,
+        )
+    ).run()
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Serve the gateway, or answer the two questions an installer asks first.
 
@@ -10768,6 +10930,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     str(row["verb"]).upper(), row["path"], "token" if row["admin"] else "PUBLIC"))
         sys.stdout.write("routes: %d, all guarded or explicitly public\n" % count)
         return 0
+
+    # ── first boot: the browser wizard replaces the silent bootstrap ───────
+    # Decided before `load_config` runs so an unconfigured deployment never
+    # reaches it. The decision is the stdlib overlay in `app.setup_mode`:
+    # only `POPOPX_ZERO_CONFIG=auto` (the default) with a missing/weak admin
+    # token or public base URL enters Setup Mode. An explicit `on` keeps the
+    # old zero-config minting and `off` keeps the old loud refusal, so every
+    # deployment that *was* configured boots exactly as before.
+    root = Path(__file__).resolve().parents[2]
+    env_path = Path(args.env) if args.env else None
+    _source, _env_file = setup_mode.load_env_source(env_path, root)
+    _decision = setup_mode.decide(_source)
+    if _decision["setup"]:
+        return _serve_setup_mode(args, root, _env_file or (root / ".env"), _decision)
 
     try:
         config = load_config(Path(args.env)) if args.env else load_config()

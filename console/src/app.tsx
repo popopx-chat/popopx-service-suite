@@ -183,6 +183,10 @@ function Gate({
         </form>
         {ping && <div className="gate-ping">{ping}</div>}
         {error && <div className="gate-err">{error}</div>}
+        <p className="gate-desc" style={{ marginTop: 14, marginBottom: 0 }}>
+          首次部署、还没有管理令牌？
+          <a href={pageUrl("setup")}>打开初始化向导</a>
+        </p>
       </div>
     </div>
   );

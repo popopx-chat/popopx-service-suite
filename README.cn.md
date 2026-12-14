@@ -17,10 +17,12 @@ Node-RED / Activepieces，并把入站动作强制转成人工确认卡片；`ca
 
 ## 30 秒开箱即用
 
-不需要 `.env`，也不需要配置文件。三选一：
+不需要 `.env`，也不需要配置文件。四选一：
 
 ```bash
-docker compose up -d && docker compose logs gateway | grep 'admin token'   # 容器方式；令牌只打印一次
+./install.sh                     # 在检出里：浏览器向导 http://127.0.0.1:8787/setup
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash   # 同上，无需检出
+docker compose up -d && docker compose logs gateway | grep 'setup code'    # 容器方式；一次性初始化码只打印一次
 ./scripts/quickstart.sh                                                    # 在 git 检出里直接跑（开发者）
 
 # 其他任何位置：按不可变钉死源执行，不要跑移动的 main
@@ -38,18 +40,90 @@ POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/a
 `docker-compose.yml`。R10 staging 准入仍为 `BLOCKED_STAGING_PREREQUISITES`：本次 Release
 发布的是不可变安装字节，不是 staging 验收。
 
-首次启动就是零配置引导：自动生成管理员令牌、保险库主密钥、商户签名种子与 v13 SQLite
-数据库，落在 `POPOPX_DATA_DIR`（默认 `~/.popopx`；目录 `0700`、文件 `0600`），并且只把
-管理员令牌打印一次。打开 `http://127.0.0.1:8080/#business`——三步免费开店向导会从 8 个
-行业模板里播种示例商品/预约时段与欢迎语，签发企业身份卡片和
+未配置的启动不再静默铸钥。在默认 `POPOPX_ZERO_CONFIG=auto` 下，只要管理员令牌缺失/过弱或
+公网基址缺失，网关就进入 **Setup Mode**，只提供浏览器向导：其余所有路径一律
+`503 setup_required`，直到向导三步写入可启动的 `.env`（原子、`0600`、模板全部键）并由同一
+进程热切换到完整网关。一次性初始化码只在启动时打印一次，并以 `0600` 存在
+`.setup-state.json`；直连 loopback 的浏览器可免码，经代理的请求绝不免。完整流程见
+[浏览器初始化向导](#浏览器初始化向导setup)。
+
+1.x 版的零配置引导原样保留、只差一个显式开关：设置 `POPOPX_ZERO_CONFIG=on` 即生成管理员
+令牌、保险库主密钥、商户签名种子与 v13 SQLite 数据库，落在 `POPOPX_DATA_DIR`（默认
+`~/.popopx`；目录 `0700`、文件 `0600`），并且只把管理员令牌打印一次——钉死的 `v1.2.0`
+quickstart 脚本走的正是这条路，因为那个 Release 早于本向导。无论哪条路径完成配置，都打开
+控制台（默认 `http://127.0.0.1:8080/#business`）：三步免费开店向导会从 8 个行业模板里
+播种示例商品/预约时段与欢迎语，签发企业身份卡片和
 `popopx://service/<id>?fp=<指纹>&channel=<令牌>` 连接 URI 及内联二维码；控制台里的沙盒不用
 第二台设备就能走完下单、预约、报价、售后与 AI 客服。
 
 **零配置是引导路径，不是生产模式。** 它只用于本地评估和铸造引导密钥的那一次首启。上线前
 必须设置 `POPOPX_ENV=production` **且** `POPOPX_ZERO_CONFIG=off`，并自行提供
 `POPOPX_ADMIN_TOKEN` 与 `POPOPX_VAULT_KEY`：生产下 `ZERO_CONFIG=on` 直接拒启
-（`ZeroConfigError`），`auto` 是 no-op——「让生产自己铸钥」不是兜底，是 fail-closed。
+（`ZeroConfigError`），`auto` 转入 Setup 向导而不铸任何钥，`off` 保持加载器的响亮拒启——
+「让生产自己铸钥」依旧不是兜底，是 fail-closed。
 细节见 [`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md)。
+
+## 浏览器初始化向导（`/setup`）
+
+零终端路径：一条命令，之后全部在浏览器里完成。
+
+```bash
+./install.sh                     # 检出 → venv → 依赖 → Setup Mode，向导在 http://127.0.0.1:8787/setup
+./install.sh --port 18088        # 换端口
+./install.sh --host 0.0.0.0      # 让局域网里的手机也能打开向导
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash
+```
+
+**Setup Mode 怎么判定。** 在加载任何配置之前，网关读取与 `load_config` 相同的来源（`--env`
+指定的文件、`POPOPX_ENV_FILE`、检出根目录的 `.env`，再叠加进程环境），只问一个问题：
+管理员令牌是否 ≥ 24 字符且不是已知占位值、公网基址是否能解析为 http(s)？默认
+`POPOPX_ZERO_CONFIG=auto` 下任何缺口都进入 Setup Mode；`POPOPX_ZERO_CONFIG=on` 保留旧的
+静默引导、`off` 保留旧的响亮拒启——显式开关代表操作者自己知道在做什么。已配置的部署
+（强令牌 + 生产基址）与本功能出现之前逐字节同行为：`/setup` 302 到 `/`、
+`/api/v1/setup/status` 回答 `initialized: true`、向导写入口保持锁定。
+
+**Setup Mode 提供什么。** 向导页、三个健康探针（readiness 回答 `200` 且 `ready: false`——
+监管进程不该重启未配置的进程，负载均衡也不该分流它）和两个 API 端点。其余所有路径——
+控制台、业务 API、旧书签——一律
+`503 {"error": "setup_required", "setup_url": "/setup"}`，`/` 重定向到 `/setup`。一次性
+初始化码在首启时生成、只打印一次、以 `0600` 存在目标 `.env` 旁的 `.setup-state.json`；
+请求可以用 `x-setup-token` 头或请求体提交它。直连 loopback 的浏览器（对端套接字是
+`127.0.0.1`/`::1`，且没有任何 `X-Forwarded-*` 头）可以免码——经代理的请求即使套接字在
+本机也绝不免。请求体上限约 32 KiB，超过即 `413 body_too_large`。
+
+**向导三步**（`/setup`，中英双语）：安全（输入初始化码，或从 loopback 直接继续）、接入
+方式、可选集成。接入方式三选一，全部服务端校验：
+
+- `public_domain` —— 一个 `https://` 源，不允许路径、凭据、查询串或片段；向导写入
+  `POPOPX_ENV=production`、`POPOPX_PUBLIC_BASE_URL` 与 `POPOPX_BUSINESS_GATEWAY_URL` 为该
+  源、`POPOPX_ALLOWED_HOSTS` 为其主机名、`POPOPX_TRUSTED_PROXIES=127.0.0.1`，网关绑定
+  loopback 藏在你的 nginx 后面。
+- `tunnel` —— 命名 Cloudflare 隧道（令牌记录为 `POPOPX_CLOUDFLARED_TOKEN` +
+  `POPOPX_CLOUDFLARED_MODE=token`，给了公网 URL 则组合出的 env 是生产档）或免凭据的
+  quick tunnel（`CLOUDFLARED_MODE=quick`，开发档、loopback 源）。
+- `lan` —— `http://<探测到的局域网 IP>:<端口>`，绑定 `0.0.0.0`；页面同时显示 loopback 与
+  局域网两个 URL，并实时预览当前方式下的顾客扫码入口
+  （`popopx://service/<id>?fp=…&channel=…&gateway=<基址>`）。
+
+第三步记录可选的 BTCPay 门店（URL、store id、API key）与 SimpleX 节点地址。BTCPay 三键
+必须同时给出（只给 `btcpay_store_url` 会被拒绝）；节点地址必须是 `ws(s)://` URL——生产档的
+远程节点必须是 `wss://` 并记录远程放行。以上全部可跳过：不填就写安全默认值，启动时没有任何
+降级。
+
+**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 100 键 `.env`
+（保留操作者已有值与注释，绝不把非 POPOPX 杂项带进来），先让组合文本在临时文件上过一遍
+真实的 `load_config`（loader 会拒的文件永远落不成 `.env`），然后原子写入：原 `.env` →
+`.env.bak-<UTC>`（`0600`），新文件走 mkstemp + fchmod `0600` + fsync + `os.replace`。
+响应把生成的 64 位十六进制管理员令牌**只返回一次**（浏览器存下它并跳到控制台）；旧
+`.env` 里已有的强令牌会保留、不轮换。约一秒后向导自己的 HTTP 服务在同一 PID 上停下，
+进程对刚写的文件重跑 `load_config()` 并服务完整网关——没有监管进程、不需要第二条命令、
+不重启。完成位此后永久：之后任何 apply 都回 `403 setup_already_completed` 且不碰文件。
+删掉 `.setup-state.json` 会重新武装向导；把那当作一次完整的重新初始化。
+
+**容器注意。** 没有 `.env` 时 `docker compose up -d` 同样进入 Setup Mode（初始化码出现在
+`docker compose logs gateway | grep 'setup code'`，host 网络下向导就在发布端口上）。向导写
+出的 `.env` 在容器**内部**，容器重建后向导会再次启动；需要重建的部署请保留宿主侧 `.env`
+（compose `env_file`），或设置 `POPOPX_ZERO_CONFIG=on` 走卷持久化的 1.x 引导路径。
 
 ## 协议与商标
 
@@ -72,6 +146,7 @@ popopx-service-suite/
 ├── README.cn.md             本文档（中文）
 ├── install_ubuntu22.sh      生产安装（Ubuntu 22.04，默认 docker；--mode native 走 systemd）
 ├── install_macos.sh         生产安装（macOS，launchd 原生，没有 docker 模式）
+├── install.sh               一键启动 → 浏览器初始化向导 /setup（检出或 curl | bash）
 ├── start_macos.sh           开发一键启动（macOS，venv + 本机节点）
 ├── docker-compose.yml       网关 + 节点两服务
 ├── .env.example             全部配置项与注释；复制为 .env
@@ -93,8 +168,8 @@ popopx-service-suite/
     ├── suite/               Service Suite 2.0：身份、注册表、订阅、权益、计量、通道、适配器与签名凭证
     ├── business/            商业层：商户、签名卡片、交易、工作流、AI 客服、售后与 ERP 桥
     ├── updater/             签名发布更新：manifest / audit / manager（python -m updater）
-    ├── tests/               pytest：self_test 适配器 + 生命周期/算力/预设/目录/预约/支付/电商/文档/PAP/更新器 单元测试
-    └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
+    ├── tests/               pytest：self_test 适配器 + 生命周期/算力/预设/目录/预约/支付/电商/文档/PAP/更新器/setup 单元测试
+    └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge setup_mode setup_app main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
         ├── pap/             envelope（规范化 JSON + Ed25519）与 scheduler（注册表、路由、重放台账、回调）
@@ -110,8 +185,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3916`）。这种机器能做的是跑 75 组自检里的 72 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4357 条 / 72 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3916`）。这种机器能做的是跑 76 组自检里的 73 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4404 条 / 73 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -933,7 +1008,7 @@ Release——缺少 `POPOPX_RELEASE_SIGNING_KEY` Secret 时它上传**未签名*
 
 ## 接口一览
 
-357 条路由。本文件声明的 287 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+360 条路由。本文件声明的 290 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -971,13 +1046,17 @@ root-only 的 `GET /api/v1/admin/runtime-config` 状态视图（只列字段名�
 审计事件。健康探针批次再加两条公开路由：`GET /health/live`（只证明进程/事件循环在应答，
 数据库坏了也不判失败）与 `GET /health/ready`（执行 SQLite `SELECT 1` 并核对代码期望的
 `user_version`，否则回 `503`）；Compose healthcheck 只拿前者当重启判据，后者给负载均衡摘流。
-公开路由共 64 条：
+web 初始化批次再加三条，全部因“必须在令牌存在之前应答”而公开：`GET /setup`（向导页；已配置
+部署里它只重定向到 `/`）、`GET /api/v1/setup/status`（模式、局域网地址、隧道/代探测，
+绝不含密钥）与 `POST /api/v1/setup/apply`（原子 `.env` 写入口，部署初始化完成后永久
+自锁）。公开路由共 67 条：
 两条目录
 `GET`，二十条店铺/联邦入口（匿名 pairwise 交易、一次性交付、厂商 HMAC 与自签名清单），
 本批两条 webhook 用厂商 HMAC 签名鉴权（不认管理令牌），
 Service Suite 的 8 个公开门（三个市场读：身份卡、目录、套餐；公开订阅；支付 webhook；
 以及签名校验的权益验签、凭证验签与凭证公钥），
-其余七条是页面、三个健康探针、设备签名与工作流令牌入口。另有 25 条业务顾客路由不用管理
+其余八条是三个页面（`/`、`/setup`、`/h5/{article_id}`）、三个健康探针、设备签名与工作流
+令牌入口。另有 25 条业务顾客路由不用管理
 令牌，改用 `/api/v1/business/connect/redeem` 铸出的 pairwise/session 头对（ERP 入站改用
 商户 HMAC 密钥）；28 条业务管理路由照常走管理令牌。
 
@@ -994,7 +1073,7 @@ Service Suite 的 8 个公开门（三个市场读：身份卡、目录、套餐
 路由仍只认 `Authorization`（`privacy_sso_plugin.py:1522` `bearer_secret`），`alert_ops` 的
 控制台路由也兼容 `X-Popopx-Admin-Token`（`alert_ops_plugin.py:1216`）。管理后台三个头
 一起发（`gateway/app/static/index.html:18618`–`:18620`），一个令牌不用按路由切换。六类例外：
-`/`、`/healthz`、`/health/live`、`/health/ready`、`/h5/{article_id}` 公开；
+`/`、`/setup`、`/healthz`、`/health/live`、`/health/ready`、`/h5/{article_id}` 公开；
 `POST /api/v1/verifyH5Auth` 靠手机侧的 HMAC 签名证明调用者；`POST /api/v1/workflows/trigger`
 只认 `X-PPX-Workflow-Token`（带过期、可撤销、按 scope 拒绝），管理令牌对它是无意义的；插件路径以 `/webhook`、`/verify`、
 `/callback` 结尾的不问 token（它们各自有 per-source token 或背靠背调用方）；
@@ -1020,7 +1099,7 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（95 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（100 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
@@ -1045,12 +1124,17 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 `POPOPX_UPDATE_HEALTH_URL`（留空用 `http://127.0.0.1:<端口>/healthz`）、
 `POPOPX_UPDATE_HEALTH_TIMEOUT_SECONDS`（默认 30）与 `POPOPX_UPDATE_AUDIT_LOG`
 （留空把哈希链 JSONL 放在数据库旁边）。Business 批次再加三个键：`POPOPX_ZERO_CONFIG`
-（默认 `auto`，只给未配置的部署自举；`POPOPX_ENV=production` 下 `on` 会被拒绝；`off` 关闭）、
+（默认 `auto`，未配置的启动进入浏览器初始化向导；`on` 强制旧的静默自举，
+`POPOPX_ENV=production` 下会被拒绝；`off` 两者都关、保持加载器的响亮拒启）、
 `POPOPX_DATA_DIR`（默认 `~/.popopx`；零配置生成的令牌、保险库钥、签名种子与数据库都在这，
 目录 `0700`、文件 `0600`）与 `POPOPX_BUSINESS_SIGNING_KEY`（留空从管理令牌派生 Ed25519
 种子，卡片跨重启仍可验）。接网关批次再加一个：`POPOPX_BUSINESS_GATEWAY_URL`（留空跟随
 `POPOPX_PUBLIC_BASE_URL`；`off`/`none` 关闭 `&gateway=` 参数；填 http(s) URL 则以它为准并
 去掉末尾斜杠，`complete` 请求还可以按次覆写 `{"gateway": "…"}` 或用 `""` 临时关掉）。
+web 初始化批次再加五个：`POPOPX_CLOUDFLARED_TOKEN` 与 `POPOPX_CLOUDFLARED_MODE`（向导记录的
+命名隧道凭据，供你自己的 cloudflared 服务使用——网关自己绝不外拨）、
+`POPOPX_BTCPAY_STORE_URL`、`POPOPX_BTCPAY_STORE_ID` 与 `POPOPX_BTCPAY_API_KEY`（第三步记录的
+可选门店连接；三键要么齐全要么全空，全空时店铺支付面维持原来的数据库配置方式）。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
 `/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
@@ -1070,7 +1154,7 @@ macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `Environ
 
 ## 自检
 
-每个模块都自带 `self_test()`，共 75 组，用下面这条命令一次性跑完：
+每个模块都自带 `self_test()`，共 76 组，用下面这条命令一次性跑完：
 
 ```bash
 # 两个代码块都从仓库根目录起跑
@@ -1081,12 +1165,12 @@ cd gateway && python3 -m app.main --self-test
 token 盖住的_admin 路由就不该开始监听），完整套件是开发/发布前的入口，三条命令分别由
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
-权威计数是这条命令自己打出来的最后一行。本机 2026-12-13 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4357 条 / 72 组**：
+权威计数是这条命令自己打出来的最后一行。本机 2026-12-14 用一个无 wheel 的 3.11.18 venv
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4404 条 / 73 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4639 条 / 75 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4686 条 / 76 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -1099,7 +1183,8 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 （公布向量、验签/篡改/异钥与 e2e 派发/回调/重放检查在无 wheel 时折成一条具名的
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
-所以 4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639。Phase 2.5 批次给两档
+所以 4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639；本批次重测后同一算式为
+4404 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4686。Phase 2.5 批次给两档
 再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
 签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
 Service Suite 2.0 批次给两档加同样的 319 条：八个 `suite.*` 组——identity 40、registry 55、
@@ -1119,11 +1204,15 @@ ai_services 19、service_management 19、erp_bridge 28、engine 28（235 条）�
 接网关批次给两档加同样的 15 条：`app.config` 250→255、`business.merchants` 35→40（默认/
 覆写/关闭三种后缀、未配置基址与非 http 拒绝）、`business.engine` 28→31，协议层 317→319
 （`request_origin` 保留 scheme/host/port 并拒绝非 http 输入）；都不需要 wheel。
-协议层在两种解释器下
+web 初始化批次给两档加同样的 47 条，组成全新一组 `app.setup_mode` 47：`POPOPX_ZERO_CONFIG`
+决策矩阵、`0600` 状态文件（一次性令牌、重启复用、恒时比较、世界可读拒启、永久完成锁）、
+三种接入方式的覆写矩阵（https 源修剪与拒绝、隧道 XOR 规则、局域网探测）、原子 `.env`
+组合器（模板顺序与注释保留、令牌只渲染一次、非 POPOPX 杂项不带入、重写先备份）以及用真实
+loader 拒掉不可启动组合文件的探针；都不需要 wheel。协议层在两种解释器下
 都是同样的 319 条；缺少 `cryptography` 时新增的 invite 断言改为验证
-`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-13 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4639 条 / 75 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4357 条 / 72 组**。CI 每次推送都会
+`invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-14 重测过：
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4686 条 / 76 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4404 条 / 73 组**。CI 每次推送都会
 同时重测 3.9 与 3.11。更新器那三组是 `updater.manifest`（37）、`updater.audit`（9）与
 `updater.manager`（20）：先验签后解析（未签名字节不进 JSON 解析器）、product/format/version/
 schema 四道门槛、按签名 size+SHA-256 的流式下载、哈希链审计（创世、篡改检测、链断拒绝追加）、
@@ -1244,13 +1333,18 @@ A 服务令牌碰 B 服务一律 `foreign_service`/`operator_only`、吊销后�
 尽管新版本的「迁移」已经写过库；checkout 布局（安装根即活树）原地切换；模式表（`manual`
 拒绝自动运行、`security_only` 拒绝非补丁、手动触发永远放行、补丁自动安装）与控制台端点
 （匿名 401、通道关闭 503、未确认 apply 400、派发 apply 202）都在 API 层逐一走通。
+web 初始化批次再加一个：`test_setup_wizard.py`（13 条）用 Starlette 的 `TestClient` 以
+非 loopback 对端（保证一次性码闸总被走过）驱动真实的薄壳 setup 应用：冷启动进入
+Setup Mode、错误的初始化码被拒且不写任何东西、apply 落出真实 `load_config` 能启动的原子
+`0600` `.env`、第二次 apply 永久锁定且文件逐字节不变、public_domain 模式组合出生产 env，
+以及已配置部署的 `/setup` / `/api/v1/setup/*` 遗留端点作答但不放宽正常门禁。
 
 ```bash
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无 SKIPPED（本机实测 4639 条）
-../.venv/bin/python -m pytest                                # 345 passed，分布在 26 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 75、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 76 组全绿、无 SKIPPED（本机实测 4686 条）
+../.venv/bin/python -m pytest                                # 359 passed，分布在 27 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 76、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1259,9 +1353,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4639 checks passed across 75 groups` 且没有任何 `group(s) skipped`，pytest 要求 `345 passed`。
+  `4686 checks passed across 76 groups` 且没有任何 `group(s) skipped`，pytest 要求 `359 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `4357 checks passed across 72 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `4404 checks passed across 73 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

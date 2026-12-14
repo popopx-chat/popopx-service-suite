@@ -24,7 +24,9 @@ signing secret and meters each delivery.
 No `.env` and no configuration file. Pick one:
 
 ```bash
-docker compose up -d && docker compose logs gateway | grep 'admin token'   # container; token shown once
+./install.sh                     # from a checkout: browser wizard at http://127.0.0.1:8787/setup
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash   # same, no checkout
+docker compose up -d && docker compose logs gateway | grep 'setup code'    # container; one-time setup code shown once
 ./scripts/quickstart.sh                                                    # from a git checkout (developers)
 
 # anywhere else: run an immutable pin, never the moving main branch
@@ -44,11 +46,23 @@ tree. `v1.1.0` (2026-12-05, tag object `2b38c10`, peeled `e5c5395`) predates
 remains `BLOCKED_STAGING_PREREQUISITES`: the Release publishes immutable install bytes, it
 is not a staging acceptance.
 
-The first boot is the zero-config bootstrap: it mints the admin token, the vault master
-key, the business signing seed and the v13 SQLite database under `POPOPX_DATA_DIR`
-(`~/.popopx` by default; files `0600`, directory `0700`) and prints the admin token exactly
-once. Open `http://127.0.0.1:8080/#business` — the three-step free onboarding wizard seeds
-one of eight industry templates, publishes a signed identity card and a
+An unconfigured boot no longer mints keys silently. With the default `POPOPX_ZERO_CONFIG=auto`
+and a missing or weak admin token / public base URL, the gateway enters **Setup Mode** and
+serves only the browser wizard: every other path answers `503 setup_required` until the
+wizard's three steps write a bootable `.env` (atomic, `0600`, every template key) and the
+same process hot-switches into the full gateway. The one-time setup code prints once at
+startup and lives `0600` in `.setup-state.json`; a direct-loopback browser may skip it, a
+proxied request never may. The whole flow is described in
+[Browser setup wizard](#browser-setup-wizard-setup).
+
+The release-1.x zero-config bootstrap is unchanged and still one flag away: setting
+`POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
+signing seed and the v13 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
+files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
+pinned `v1.2.0` quickstart script does, because that release predates the wizard.
+Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
+on the defaults): the three-step free onboarding wizard there seeds one of eight industry
+templates, publishes a signed identity card and a
 `popopx://service/<id>?fp=<fingerprint>&channel=<token>` connect URI with an inline QR,
 and the console's sandbox walks order, booking, quote, after-sales and AI support without a
 second device.
@@ -56,9 +70,85 @@ second device.
 **Zero-config is a bootstrap path, not a production mode.** It exists for local evaluation
 and the one boot that mints bootstrap keys. Before going live set `POPOPX_ENV=production`
 **and** `POPOPX_ZERO_CONFIG=off`, and supply `POPOPX_ADMIN_TOKEN` and `POPOPX_VAULT_KEY`
-yourself: production refuses `ZERO_CONFIG=on` (`ZeroConfigError`) and treats `auto` as a
-no-op, so a "let production mint its own keys" plan fails closed rather than becoming the
-deployment. Details: [`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md).
+yourself: production refuses `ZERO_CONFIG=on` (`ZeroConfigError`), `auto` in production
+serves the setup wizard instead of minting anything, and `off` keeps the loud `load_config`
+refusal — a "let production mint its own keys" plan still fails closed rather than becoming
+the deployment. Details: [`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md).
+
+## Browser setup wizard (`/setup`)
+
+The zero-terminal path: one command, then everything happens in the browser.
+
+```bash
+./install.sh                     # checkout → venv → deps → Setup Mode, wizard at http://127.0.0.1:8787/setup
+./install.sh --port 18088        # another port
+./install.sh --host 0.0.0.0      # let a phone on the LAN open the wizard
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash
+```
+
+**How Setup Mode is decided.** Before any configuration is loaded, the gateway reads the
+same source `load_config` would (the named `--env` file, `POPOPX_ENV_FILE`, or the checkout
+root's `.env`, plus process environment) and asks one question: is the admin token ≥ 24
+characters and not a known placeholder, and does the public base URL parse as http(s)? With
+the default `POPOPX_ZERO_CONFIG=auto`, any gap enters Setup Mode; `POPOPX_ZERO_CONFIG=on`
+keeps the legacy silent bootstrap and `off` keeps the legacy loud refusal — an explicit
+flag is the operator saying they know what they are doing. A configured deployment (strong
+token + production base URL) boots exactly as it did before this feature existed: `/setup`
+redirects to `/`, `/api/v1/setup/status` answers `initialized: true`, and the wizard's
+write endpoint stays locked.
+
+**What Setup Mode serves.** The wizard page, the three health probes (readiness answers
+`200` with `ready: false` — a supervisor should not restart an unconfigured process, a load
+balancer should not spread it) and two API endpoints. Every other path — console, business
+API, an old bookmark — answers `503 {"error": "setup_required", "setup_url": "/setup"}`, and
+`/` redirects to `/setup`. The one-time setup code is minted on first boot, printed exactly
+once, stored `0600` in `.setup-state.json` next to the target `.env`; a request may present
+it as `x-setup-token` or in the body. A direct-loopback browser (peer socket on
+`127.0.0.1`/`::1`, no `X-Forwarded-*` header of any kind) may skip it — a proxied request,
+even one whose socket is local, never may. About 32 KiB is the body cap; larger requests
+are `413 body_too_large`.
+
+**The three wizard steps** (`/setup`, bilingual zh/en): security (enter the setup code, or
+proceed from loopback without one), access mode, and optional integrations. The access mode
+is one of three, validated server-side:
+
+- `public_domain` — an `https://` origin with no path, credentials, query or fragment; the
+  wizard writes `POPOPX_ENV=production`, `POPOPX_PUBLIC_BASE_URL` and
+  `POPOPX_BUSINESS_GATEWAY_URL` set to that origin, `POPOPX_ALLOWED_HOSTS` to its host,
+  `POPOPX_TRUSTED_PROXIES=127.0.0.1` and binds the gateway to loopback behind your nginx.
+- `tunnel` — either a named Cloudflare tunnel (the token is recorded as
+  `POPOPX_CLOUDFLARED_TOKEN` + `POPOPX_CLOUDFLARED_MODE=token` and an optional public URL
+  makes the composed env production) or the credential-free quick tunnel
+  (`CLOUDFLARED_MODE=quick`, development, loopback origin).
+- `lan` — `http://<detected-LAN-IP>:<port>`, binds `0.0.0.0`; the page shows both the
+  loopback and the LAN URL and a live preview of the customer QR entry
+  (`popopx://service/<id>?fp=…&channel=…&gateway=<base>`) for the mode being configured.
+
+Step three records the optional BTCPay store (URL, store id, API key) and a SimpleX node
+address. All three BTCPay keys must come together (`btcpay_store_url` alone is refused),
+and the node address must be a `ws(s)://` URL — production demands `wss://` for a remote
+node and records the remote opt-in. Every one of these is optional: skipping them writes
+the safe defaults and nothing degrades at boot.
+
+**Apply is the only write.** `POST /api/v1/setup/apply` composes the *entire* 100-key
+`.env` from the template (operator values and comments preserved, unknown non-POPOPX extras
+never carried in), runs the text through the real `load_config` on a temporary file before
+committing (a composed file the loader would refuse can never land as `.env`), then writes
+atomically: previous `.env` → `.env.bak-<UTC>` (`0600`), new file via mkstemp + fchmod
+`0600` + fsync + `os.replace`. The response carries the generated 64-hex admin token **once**
+(the browser stores it and jumps to the console); an existing strong token in the previous
+`.env` is preserved, not rotated. About a second later the wizard's own HTTP server stops on
+the same PID, the process re-runs `load_config()` against the file it just wrote and serves
+the full gateway — no supervisor, no second command, no restart. The completion bit is then
+permanent: every later apply answers `403 setup_already_completed` without touching the
+file. Deleting `.setup-state.json` re-arms the wizard; treat that as a full re-initialization.
+
+**The container caveat.** `docker compose up -d` with no `.env` also lands in Setup Mode (the
+code appears in `docker compose logs gateway | grep 'setup code'`, and under host networking
+the wizard is at the published port). The `.env` the wizard writes lives *inside* the
+container, so recreated containers start the wizard again; keep a host-side `.env` (compose
+`env_file`) for anything you recreate, or set `POPOPX_ZERO_CONFIG=on` to keep the volume-backed
+release-1.x bootstrap.
 
 ## License and trademarks
 
@@ -85,6 +175,7 @@ popopx-service-suite/
 ├── README.cn.md             Chinese translation, section by section
 ├── install_ubuntu22.sh      production install (Ubuntu 22.04, docker by default; --mode native)
 ├── install_macos.sh         production install (macOS, launchd native, no docker mode)
+├── install.sh               one-command launch → browser setup wizard at /setup (checkout or curl | bash)
 ├── start_macos.sh           one-command dev start (macOS, venv + local node)
 ├── docker-compose.yml       gateway + node, two services
 ├── .env.example             every configuration key, commented; copy to .env
@@ -107,7 +198,7 @@ popopx-service-suite/
     ├── business/            commercial layer: merchants, signed cards, commerce, workflows, AI support, after-sales, ERP bridge
     ├── updater/             signed release updates: manifest / audit / manager (python -m updater)
     ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs/PAP/updater unit tests
-    └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
+    └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge setup_mode setup_app main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
         ├── pap/             envelope (canonical JSON + Ed25519) and scheduler (registry, routing, replay ledger, callbacks)
@@ -125,8 +216,8 @@ popopx-service-suite/
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
-  run 72 of the 75 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4357 checks across 72 groups** figure below is, and it is
+  run 73 of the 76 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **4404 checks across 73 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1159,7 +1250,7 @@ command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) li
 
 ## API overview
 
-357 routes. The 287 declared in this file's tree are printed by
+360 routes. The 290 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1212,14 +1303,18 @@ answers an idempotent `200` receipt, and exactly one hash-chained
 routes, `GET /health/live` (the process answers; a broken database does not fail it) and
 `GET /health/ready` (SQLite `SELECT 1` plus the `user_version` this code expects, `503`
 otherwise); the Compose healthcheck restarts on liveness only, and readiness is for load
-balancers. Sixty-four routes are public: the two catalog
+balancers. The web-setup batch adds three, all public by necessity: `GET /setup` (the
+wizard page; in a configured deployment it merely redirects to `/`), `GET
+/api/v1/setup/status` (mode, LAN address, tunnel/proxy probes — never a secret) and `POST
+/api/v1/setup/apply` (the atomic `.env` writer, which locks itself permanently once the
+deployment is initialized). Sixty-seven routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
 with the provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
 reads — identity card, directory, plans — public subscribe, the payment webhook, and the
 signature-verified entitlement verify, credential verify and credential public key), and the
-other seven are the two pages, the three health probes, and the device-signed and
-workflow-token entries. The
+other eight are the three pages (`/`, `/setup`, `/h5/{article_id}`), the three health probes,
+and the device-signed and workflow-token entries. The
 twenty-five business customer routes replace the admin token with the pairwise/session
 header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
 merchant's HMAC key); the twenty-eight business admin routes follow the usual token rule.
@@ -1240,7 +1335,7 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
 (`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it lands on.
-Six classes of exception: `/`, `/healthz`, `/health/live`, `/health/ready` and
+Six classes of exception: `/`, `/setup`, `/healthz`, `/health/live`, `/health/ready` and
 `/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
@@ -1271,7 +1366,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (95 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (100 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -1300,15 +1395,21 @@ applies only manifests marked `security_patch`; `auto` applies any newer release
 `POPOPX_UPDATE_HEALTH_URL` (empty uses `http://127.0.0.1:<port>/healthz`),
 `POPOPX_UPDATE_HEALTH_TIMEOUT_SECONDS` (default 30) and `POPOPX_UPDATE_AUDIT_LOG` (empty
 keeps the hash-chained JSONL next to the database). The business batch adds three:
-`POPOPX_ZERO_CONFIG` (`auto` by default — bootstrap only an unconfigured deployment;
-`on` refuses to run under `POPOPX_ENV=production`; `off` disables it),
+`POPOPX_ZERO_CONFIG` (`auto` by default — an unconfigured boot enters the browser setup
+wizard; `on` forces the silent zero-config bootstrap and refuses to run under
+`POPOPX_ENV=production`; `off` disables both and keeps the loud loader refusal),
 `POPOPX_DATA_DIR` (default `~/.popopx`; where the zero-config admin token, vault key,
 signing seed and database live, `0700`/`0600`) and `POPOPX_BUSINESS_SIGNING_KEY` (empty
 derives the Ed25519 seed from the admin token, so cards stay verifiable across restarts).
 The connect-gateway batch adds one: `POPOPX_BUSINESS_GATEWAY_URL` (empty follows
 `POPOPX_PUBLIC_BASE_URL`; `off`/`none` switches the `&gateway=` parameter off; an http(s)
 URL overrides it with trailing slashes trimmed, and a `complete` request may override per
-call with `{"gateway": "…"}` or switch it off with `""`).
+call with `{"gateway": "…"}` or switch it off with `""`). The web-setup batch adds five:
+`POPOPX_CLOUDFLARED_TOKEN` and `POPOPX_CLOUDFLARED_MODE` (the named-tunnel credentials the
+wizard records for your own cloudflared service — the gateway itself never dials out),
+`POPOPX_BTCPAY_STORE_URL`, `POPOPX_BTCPAY_STORE_ID` and `POPOPX_BTCPAY_API_KEY` (the optional
+store connection step three records; the trio is all-or-nothing and an empty set keeps the
+store payment surface DB-configured as before).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
@@ -1333,7 +1434,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 75 groups in total, run in one command:
+Every module ships a `self_test()`; 76 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1345,14 +1446,14 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-13
+The authoritative count is the last line that command prints. On this machine on 2026-12-14
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4357 checks across 72 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4404 checks across 73 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4639 checks across 75 groups**, and the
+`gateway/requirements.txt` installed measures **4686 checks across 76 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1367,7 +1468,8 @@ with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store
 e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
-`4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639`. The Phase 2.5 batch adds the
+`4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
+`4404 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4686`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1389,13 +1491,20 @@ a forged token with 401 and a foreign pairwise with 403); none need a wheel. The
 connect-gateway batch adds the same 15 checks to both tiers: `app.config` 250→255,
 `business.merchants` 35→40 (the default/override/off suffix, an unconfigured base and the
 non-http refusal), `business.engine` 28→31 and the protocol layer 317→319 (`request_origin`
-keeps scheme/host/port and refuses non-http input); none need a wheel. The protocol
+keeps scheme/host/port and refuses non-http input); none need a wheel. The web-setup batch
+adds the same 47 checks to both tiers in one new group, `app.setup_mode` 47: the decision
+matrix over `POPOPX_ZERO_CONFIG`, the `0600` state file (one-time token, restart reuse,
+constant-time compare, world-readable refusal, permanent completion lock), the three access
+modes' override matrices (https-origin trimming and refusals, the tunnel XOR rules, the LAN
+detection), the atomic `.env` composer (template order and comments preserved, token rendered
+once, non-POPOPX extras never carried in, backup on rewrite) and the real-loader probe that
+refuses a composed file the gateway could not boot; none need a wheel. The protocol
 layer is the same
 319 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-13 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4639 checks across 75 groups, exit 0** with the wheels installed
-and **4357 / 72** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+being skipped. Every figure above was re-measured on 2026-12-14 in the repository `.venv`'s
+3.9.6 (fastapi 0.128.8): **4686 checks across 76 groups, exit 0** with the wheels installed
+and **4404 / 73** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
 `updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
@@ -1567,13 +1676,20 @@ tree) switches in place; the mode table (`manual` refuses automatic runs, `secur
 refuses a non-patch, a manual trigger is always allowed, a patch applies automatically) and
 the console doors (anonymous 401, disabled-channel 503, unconfirmed apply 400, dispatched
 apply 202) are exercised at the API level.
+The web-setup batch adds one more: `test_setup_wizard.py` (13 cases) drives the real thin
+setup app through Starlette's `TestClient` from a non-loopback peer (so the one-time code
+gate is always exercised): cold start enters Setup Mode, a wrong setup code is refused
+without writing anything, apply lands an atomic `0600` `.env` that the real `load_config`
+boots, a second apply is permanently locked with the file byte-identical, the public-domain
+mode composes a production env, and a configured deployment's `/setup` / `/api/v1/setup/*`
+remnants answer without widening the normal gate.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, no SKIPPED (4639 here)
-../.venv/bin/python -m pytest                                # 345 passed across 26 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 75, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 76 groups green, no SKIPPED (4686 here)
+../.venv/bin/python -m pytest                                # 359 passed across 27 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 76, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1583,11 +1699,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 75 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4639 checks passed across 75 groups` with no
-  `group(s) skipped`, and pytest `345 passed`.
+  requires the self-test line `4686 checks passed across 76 groups` with no
+  `group(s) skipped`, and pytest `359 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4357 checks passed across 72 groups` with exactly 3 named SKIPPED groups
+  `4404 checks passed across 73 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).

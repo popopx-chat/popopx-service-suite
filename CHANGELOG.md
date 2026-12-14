@@ -5,6 +5,26 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Browser setup wizard (`/setup`): zero terminal configuration.** An unconfigured boot
+  (default `POPOPX_ZERO_CONFIG=auto` with a missing/weak admin token or public base URL)
+  now enters Setup Mode instead of erroring out or silently minting: the gateway serves the
+  wizard page, `/api/v1/setup/status`, `/api/v1/setup/apply` and the health probes, and
+  answers `503 setup_required` everywhere else until the wizard finishes. The one-time setup
+  code prints once and lives `0600` in `.setup-state.json`; a direct-loopback browser may
+  skip it, proxied requests never may. The three wizard steps (security → access mode →
+  optional BTCPay/node) validate and write the complete atomic `0600` `.env` (all 100
+  template keys), probe it through the real `load_config`, generate/hand over the admin
+  token once, and hot-switch the same process into the full gateway; a second apply is
+  permanently `403 setup_already_completed`. Access modes: `public_domain` (https origin →
+  production env behind nginx), `tunnel` (Cloudflare named token or quick tunnel) and
+  `lan` (detected LAN address, `0.0.0.0` bind). New keys:
+  `POPOPX_CLOUDFLARED_TOKEN`, `POPOPX_CLOUDFLARED_MODE`, `POPOPX_BTCPAY_STORE_URL`,
+  `POPOPX_BTCPAY_STORE_ID`, `POPOPX_BTCPAY_API_KEY` (`.env.example` 95 → 100 keys). New
+  root `install.sh` (checkout or `curl | bash`) goes from zero to the wizard in one
+  command. A configured deployment (strong token + production base URL) keeps its exact
+  old behavior; `POPOPX_ZERO_CONFIG=on` keeps the release-1.x silent bootstrap. Routes
+  357 → 360 (declared 287 → 290, public 64 → 67). Counts: self-test **4686 / 76** wheeled
+  and **4404 / 73** wheel-less, pytest **359 passed**.
 - **Connect URIs carry `&gateway=` by default.** `popopx://service/<service_id>` connect
   URIs now append `&gateway=<percent-encoded origin>`: `POPOPX_BUSINESS_GATEWAY_URL` when
   set (trailing slashes trimmed), otherwise the trimmed `POPOPX_PUBLIC_BASE_URL`;

@@ -792,6 +792,16 @@ class Config:
     #: empty ``NODE_*`` key must block the vault, not fall through to it.
     explicit_keys: FrozenSet[str] = field(default_factory=frozenset)
     warnings: List[str] = field(default_factory=list)
+    #: Recorded by the browser setup wizard (``/setup``). The gateway itself
+    #: does not dial cloudflared or BTCPay from these; they exist so one
+    #: wizard run leaves a complete, auditable ``.env`` and the access layer
+    #: (nginx / cloudflared / the payment panel) can read its own settings
+    #: from the deployment file like every other component.
+    cloudflared_token: str = ""
+    cloudflared_mode: str = ""
+    btcpay_store_url: str = ""
+    btcpay_store_id: str = ""
+    btcpay_api_key: str = ""
 
     @property
     def h5_origin(self) -> str:
@@ -1103,6 +1113,11 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
         explicit_keys=frozenset(source),
         warnings=warnings,
+        cloudflared_token=_as_str(source, _ENV_PREFIX + "CLOUDFLARED_TOKEN"),
+        cloudflared_mode=_as_str(source, _ENV_PREFIX + "CLOUDFLARED_MODE"),
+        btcpay_store_url=_as_str(source, _ENV_PREFIX + "BTCPAY_STORE_URL"),
+        btcpay_store_id=_as_str(source, _ENV_PREFIX + "BTCPAY_STORE_ID"),
+        btcpay_api_key=_as_str(source, _ENV_PREFIX + "BTCPAY_API_KEY"),
     )
 
     _validate_rpc_endpoint(config.web3_evm_rpc_url, "POPOPX_WEB3_EVM_RPC_URL", production)

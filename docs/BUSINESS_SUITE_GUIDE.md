@@ -14,17 +14,22 @@ different paths — the suite refuses to mix the digital ones with external chec
 
 ## Quickstart — 30 seconds (out of the box)
 
-No `.env`, no configuration file, no merchant account. Any one of these three:
+No `.env`, no configuration file, no merchant account. Any one of these:
 
 ```bash
-# 1. Docker (the image carries the whole suite; secrets land on the named volume)
+# 1. The browser wizard (nothing to type after this line)
+./install.sh                                          # checkout → wizard at http://127.0.0.1:8787/setup
+#    or, without a checkout:
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash
+
+# 2. Docker (the image carries the whole suite; secrets land on the named volume)
 docker compose up -d
-docker compose logs gateway | grep 'admin token'      # shown exactly once
+docker compose logs gateway | grep 'setup code'       # the wizard's one-time code, shown once
 
-# 2. From a checkout
-./scripts/quickstart.sh                               # http://127.0.0.1:8080/
+# 3. From a checkout, release-1.x zero-config bootstrap
+POPOPX_ZERO_CONFIG=on ./scripts/quickstart.sh         # http://127.0.0.1:8080/
 
-# 3. From anywhere, no checkout — production pins the script AND the tarball to
+# 4. From anywhere, no checkout — production pins the script AND the tarball to
 #    the same immutable commit/tag (README.md carries the current pin and its
 #    SHA-256; do not execute the moving main branch)
 PIN=<commit-or-tag>
@@ -32,13 +37,26 @@ curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
-The first boot is the zero-config bootstrap (`gateway/app/bootstrap.py`): it mints a
-32-byte admin token, the vault master key, the merchant signing seed and the SQLite
-database under `POPOPX_DATA_DIR` (`~/.popopx` by default, directory `0700`, files
-`0600`), migrates the schema to v13 and prints the admin token **once** in the
-terminal. Re-running reuses the same files and stays quiet.
+Path 1 is the zero-terminal path: `install.sh` builds the venv, installs the wheels and
+starts the gateway in **Setup Mode**. The wizard's three steps (setup code → access mode →
+optional integrations) write the complete `.env` atomically (`0600`) and the same process
+hot-switches into the full gateway — the admin token is generated and handed to the
+browser once, and the wizard drops you into the console already signed in. Setup Mode is
+also the default for any other unconfigured boot (`POPOPX_ZERO_CONFIG=auto`): until the
+wizard finishes, every path except `/setup`, `/api/v1/setup/*` and the health probes
+answers `503 setup_required`. The full lifecycle — the one-time code, the permanent
+`403 setup_already_completed` lock, the three access modes — is in the root README's
+"Browser setup wizard" section.
 
-Then open `http://127.0.0.1:8080/#business`:
+Path 4 (and path 3 with the explicit flag) is the release-1.x zero-config bootstrap
+(`gateway/app/bootstrap.py`): it mints a 32-byte admin token, the vault master key, the
+merchant signing seed and the SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by
+default, directory `0700`, files `0600`), migrates the schema to v13 and prints the admin
+token **once** in the terminal. Re-running reuses the same files and stays quiet. A
+configured deployment (strong token + public base URL in `.env`) always boots exactly as
+before, wizard feature or not.
+
+Then open `http://127.0.0.1:8080/#business` (the wizard opens the console for you):
 
 1. **Step 1** — name the store and pick one of eight industry templates.
 2. **Step 2** — the template seeds a first catalog, welcome message, FAQ and (for
@@ -52,17 +70,27 @@ Then open `http://127.0.0.1:8080/#business`:
 Useful switches: `--port`, `--host 0.0.0.0` (LAN/iPhone), `--data-dir`;
 `POPOPX_ZERO_CONFIG=off` requires explicit configuration, `POPOPX_ENV=production`
 disables zero-config entirely (a production deployment must supply its token and
-vault key itself). The engine never writes or edits `.env`.
+vault key itself). The business engine never writes or edits `.env`; the setup wizard's
+apply step is the one writer, and it writes atomically with `0600`.
 
 ### 30 秒开箱即用（中文摘要）
 
-不需要 `.env`，不需要手写任何配置。`docker compose up -d`、`./scripts/quickstart.sh`
-或 `curl … | bash` 三选一即可。首次启动自动生成管理员令牌、保险库主密钥、商户签名
-种子与 v13 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录 0700、文件 0600），
-并且只在这一条日志里打印一次管理员令牌。打开 `http://127.0.0.1:8080/#business`，
-三步免费开店：选行业模板 → 自动播种商品/预约时段/欢迎语 → 完成并签发企业身份卡片与
-`popopx://service/<id>?fp=<指纹>&channel=<令牌>&gateway=<URL 编码的网关基址>` 连接二维码；也可以直接点「一键沙盒」
-体验下单、预约、报价、售后与 AI 客服。
+不需要 `.env`，不需要手写任何配置。首选 `./install.sh`（或
+`curl -fsSL …/main/install.sh | bash`）：它建好 venv、装好依赖并启动 **Setup Mode**，
+浏览器打开 `http://127.0.0.1:8787/setup` 走三步——一次性初始化码 → 接入方式（公网域名 /
+Cloudflare 隧道 / 局域网）→ 可选 BTCPay 与节点集成——向导原子写入完整 `.env`（0600），
+同一进程热切换到完整网关，生成的管理员令牌只交到浏览器一次并直接进入控制台。任何未配置的
+启动（默认 `POPOPX_ZERO_CONFIG=auto`）都走这条路：向导完成之前，除 `/setup`、
+`/api/v1/setup/*` 与健康探针外一律 `503 setup_required`。
+
+也可以继续用 1.x 的零配置引导：`docker compose up -d`、`POPOPX_ZERO_CONFIG=on
+./scripts/quickstart.sh` 或按不可变钉运行 `curl … | bash`。首次启动自动生成管理员令牌、
+保险库主密钥、商户签名种子与 v13 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
+0700、文件 0600），并且只在这一条日志里打印一次管理员令牌。打开
+`http://127.0.0.1:8080/#business`，三步免费开店：选行业模板 → 自动播种商品/预约时段/
+欢迎语 → 完成并签发企业身份卡片与
+`popopx://service/<id>?fp=<指纹>&channel=<令牌>&gateway=<URL 编码的网关基址>` 连接二维码；
+也可以直接点「一键沙盒」体验下单、预约、报价、售后与 AI 客服。
 
 ## The eight industry templates
 
