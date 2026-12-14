@@ -1,14 +1,16 @@
-import { Button } from "glisse";
-import { useEffect, useState } from "react";
+import { Button, Dialog } from "glisse";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { call } from "../api";
 import { TInput, TSelect } from "../controls";
 import { ago, fmtInt, short } from "../format";
 import { useConsole } from "../store";
 import { Chip, ErrorNote, Field, PanelHead, ResultBox, Section, Table, TextArea } from "../ui";
 
-/* 自托管店铺控制台：店铺资料、商品与库存、订单处置、支付配置、买家链路
- * （报价 → 签名订单 → 一次性交付）、联邦目录与平台账本。账本是整数分的
- * 内部记账，不是法币结算；sandbox 支付是模拟，页面文案不做结算承诺。 */
+/* 线上店铺 · 商户实战工作台。首屏回答三件事：店铺营不营业、顾客从哪来、
+ * 今天有没有单。商品用「元」输入并精确换算到整数分（不做 parseInt 截断），
+ * 订单按行操作且危险动作二次确认；聊天进度走 store_notifications 队列，
+ * 买家绑定了连接卡时同一句进度也送达会话。账本是整数分内部记账，不是
+ * 法币结算；sandbox 支付是模拟通道，页面文案不做结算承诺。 */
 
 const PROFILE_STATUS: [string, string][] = [
   ["draft", "draft（未营业）"],
@@ -22,30 +24,102 @@ const PROVIDERS: [string, string][] = [
   ["webhook", "webhook（HMAC 回调）"],
 ];
 
+const ORDER_FILTER: [string, string][] = [
+  ["", "全部状态"],
+  ["authorized", "authorized · 待收款"],
+  ["paid", "paid · 待交付"],
+  ["fulfilled", "fulfilled · 已交付"],
+  ["refunded", "refunded · 已退款"],
+  ["cancelled", "cancelled · 已取消"],
+];
+
+const PRODUCT_STATUS: [string, string][] = [
+  ["active", "active（上架）"],
+  ["archived", "archived（下架）"],
+];
+
+const TRIGGER_PHRASES = ["商城", "商品", "店铺", "买东西"];
+
+/* 只读概览：买家视角看本店对外公开的三份数据。字面量键名同时是
+ * check-tables 的引述来源（构建产物里每个 API 键都必须以字符串出现）。 */
+const OVERVIEW_SOURCES = [
+  { key: "storeIdentity", label: "店铺身份", hint: "store_id 与 Ed25519 公钥" },
+  { key: "storeCatalog", label: "在售目录", hint: "公开商品与整数分价格" },
+  { key: "storeManifest", label: "签名清单", hint: "联邦可校验的 manifest 信封" },
+] as const;
+
 function parseJson(text: string, fallback: unknown = {}): unknown {
   const body = text.trim();
   if (!body) return fallback;
   return JSON.parse(body);
 }
 
+/** 元 → 整数分。字符串按位换算，`5.00` 永远是 500 分而不是 5。 */
+function minorFromYuan(text: string): number | null {
+  const m = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(text.trim());
+  if (!m) return null;
+  const cents = m[2] ? (m[2] + "0").slice(0, 2) : "00";
+  return parseInt(m[1], 10) * 100 + parseInt(cents, 10);
+}
+
+/** 整数分 → "129.90"（展示用，不做浮点除法）。 */
+function yuan(minor: unknown): string {
+  const n = Number(minor);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  return Math.floor(n / 100) + "." + String(Math.floor(n % 100)).padStart(2, "0");
+}
+
+function deliveryFromForm(license: string, tracking: string, note: string): Record<string, string> {
+  const delivery: Record<string, string> = {};
+  if (license.trim()) delivery.license_key = license.trim();
+  if (tracking.trim()) delivery.tracking_number = tracking.trim();
+  if (note.trim()) delivery.note = note.trim();
+  return delivery;
+}
+
+type OrderActionKind = "detail" | "events" | "pay" | "fulfill" | "refund" | "cancel" | "reveal";
+interface OrderAction {
+  kind: OrderActionKind;
+  order: any;
+}
+
 export function StorePanel() {
   const { toast } = useConsole();
   const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState("");
   const [out, setOut] = useState<{ title: string; payload: unknown }[]>([]);
 
-  async function act(name: string, fn: () => Promise<unknown>) {
+  async function act(name: string, fn: () => Promise<unknown>, quiet = false): Promise<any> {
+    setBusy(name);
     setError(null);
     try {
       const payload = await fn();
-      setOut((prev) => [{ title: name, payload }, ...prev].slice(0, 14));
+      if (!quiet) setOut((prev) => [{ title: name, payload }, ...prev].slice(0, 14));
       return payload;
     } catch (e) {
       setError(e);
       return null;
+    } finally {
+      setBusy("");
     }
   }
 
-  /* —— 资料 —— */
+  async function copyToClipboard(text: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label + "已复制", "good");
+    } catch {
+      toast("复制失败，请手动选中复制", "bad");
+    }
+  }
+
+  function go(view: string): void {
+    window.location.hash = "#" + view;
+  }
+
+  /* —— 资料与营业状态 —— */
+  const [profile, setProfile] = useState<any>(null);
+  const [summary, setSummary] = useState<any>(null);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
   const [currency, setCurrency] = useState("USD");
@@ -53,11 +127,11 @@ export function StorePanel() {
   const [profileStatus, setProfileStatus] = useState("draft");
   const [fulfillment, setFulfillment] = useState("digital");
   const [payments, setPayments] = useState("sandbox");
-  const [profileLoaded, setProfileLoaded] = useState(false);
 
   async function loadProfile() {
-    const r: any = await act("读取店铺资料", () => call("storeProfile"));
+    const r = await act("读取店铺资料", () => call("storeProfile"), true);
     const p = r?.profile;
+    setProfile(p ?? null);
     if (p) {
       setName(p.name || "");
       setDesc(p.description || "");
@@ -66,14 +140,13 @@ export function StorePanel() {
       setProfileStatus(p.status || "draft");
       setFulfillment(p.fulfillment_methods || "digital");
       setPayments(p.payment_methods || "sandbox");
-      setProfileLoaded(true);
     }
   }
 
-  useEffect(() => {
-    loadProfile();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  async function loadSummary() {
+    const r = await act("店铺摘要", () => call("storeSummary"), true);
+    if (r?.summary) setSummary(r.summary);
+  }
 
   async function saveProfile() {
     const r = await act("保存店铺资料", () =>
@@ -89,135 +162,343 @@ export function StorePanel() {
         },
       }),
     );
-    if (r) toast("店铺资料已保存", "good");
+    if (r) {
+      setProfile(r.profile ?? profile);
+      toast("店铺资料已保存", "good");
+    }
+  }
+
+  async function setStoreStatus(next: "open" | "closed") {
+    if (!profile) return;
+    const r = await act(next === "open" ? "设为营业中" : "暂停营业", () =>
+      call("storeProfileSet", {
+        body: {
+          name: profile.name,
+          description: profile.description || "",
+          logo_url: profile.logo_url || "",
+          public_base_url: profile.public_base_url || "",
+          currency: profile.currency,
+          status: next,
+          fulfillment_methods: profile.fulfillment_methods,
+          payment_methods: profile.payment_methods,
+        },
+      }),
+    );
+    if (r) {
+      await loadProfile();
+      toast(next === "open" ? "店铺已开始营业" : "店铺已暂停接单", "good");
+    }
+  }
+
+  function scrollToProfile(): void {
+    document.getElementById("store-profile")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   /* —— 商品与库存 —— */
   const [products, setProducts] = useState<any[]>([]);
   const [productId, setProductId] = useState("");
+  const [editMeta, setEditMeta] = useState<unknown>(null);
   const [sku, setSku] = useState("");
   const [pname, setPname] = useState("");
   const [price, setPrice] = useState("");
   const [kind, setKind] = useState("digital");
+  const [pstatus, setPstatus] = useState("active");
+  const [pdesc, setPdesc] = useState("");
   const [stock, setStock] = useState("");
+  const formRef = useRef<HTMLDivElement | null>(null);
 
-  async function loadProducts() {
-    const r: any = await act("商品列表", () => call("storeProducts"));
-    setProducts(r?.products || []);
+  const priceMinor = minorFromYuan(price);
+  const priceInvalid = price.trim() !== "" && priceMinor === null;
+
+  async function reloadProducts() {
+    const r = await act("商品列表", () => call("storeProducts"), true);
+    if (r) setProducts(r.products || []);
+  }
+
+  function clearProductForm() {
+    setProductId("");
+    setEditMeta(null);
+    setSku("");
+    setPname("");
+    setPrice("");
+    setKind("digital");
+    setPstatus("active");
+    setPdesc("");
+    setStock("");
   }
 
   async function createProduct() {
+    if (priceMinor === null) {
+      toast("单价格式无效：最多两位小数", "bad");
+      return;
+    }
+    const hasStock = stock.trim() !== "";
+    const stockVal = hasStock ? parseInt(stock, 10) : (kind === "digital" ? 1000 : 0);
+    if (!Number.isFinite(stockVal) || stockVal < 0) {
+      toast("库存必须是非负整数", "bad");
+      return;
+    }
     const r = await act("新建商品", () =>
       call("storeProductNew", {
         body: {
-          sku,
-          name: pname,
-          price_minor: price ? parseInt(price, 10) : 0,
+          sku: sku.trim(),
+          name: pname.trim(),
+          price_minor: priceMinor,
           kind,
-          stock: stock ? parseInt(stock, 10) : 0,
+          status: pstatus,
+          description: pdesc,
+          stock: stockVal,
         },
       }),
     );
-    const p = (r as any)?.product;
-    if (p?.product_id) setProductId(p.product_id);
-    if (r) await loadProducts();
-  }
-
-  async function updateProduct() {
-    const body: Record<string, unknown> = {};
-    if (sku) body.sku = sku;
-    if (pname) body.name = pname;
-    if (price) body.price_minor = parseInt(price, 10);
-    body.kind = kind;
-    const r = await act("更新商品", () =>
-      call("storeProductSet", { params: { product_id: productId.trim() }, body }),
-    );
-    if (r) await loadProducts();
+    if (r) {
+      toast("商品已创建" + (kind === "digital" && !hasStock ? "，数字商品默认库存 1000" : ""), "good");
+      clearProductForm();
+      await reloadProducts();
+      await loadSummary();
+    }
   }
 
   async function readProduct() {
-    const r: any = await act("读取商品", () =>
+    if (!productId.trim()) return;
+    const r = await act("读取商品", () =>
       call("storeProduct", { params: { product_id: productId.trim() } }),
     );
     const p = r?.product;
     if (p) {
       setSku(p.sku || "");
       setPname(p.name || "");
-      setPrice(String(p.price_minor ?? ""));
+      setPrice(yuan(p.price_minor));
       setKind(p.kind || "digital");
+      setPstatus(p.status || "active");
+      setPdesc(p.description || "");
+      setStock(String(p.on_hand ?? 0));
+      setEditMeta(p.metadata ?? {});
+    }
+  }
+
+  async function updateProduct() {
+    if (!productId.trim()) return;
+    if (editMeta === null) {
+      toast("请先点该商品行的「编辑」载入数据，避免覆盖商品元数据", "bad");
+      return;
+    }
+    if (priceMinor === null) {
+      toast("单价格式无效：最多两位小数", "bad");
+      return;
+    }
+    if (!sku.trim() || !pname.trim()) {
+      toast("sku 与名称必填", "bad");
+      return;
+    }
+    const r = await act("更新商品 " + short(productId.trim(), 10, 4), () =>
+      call("storeProductSet", {
+        params: { product_id: productId.trim() },
+        body: {
+          sku: sku.trim(),
+          name: pname.trim(),
+          price_minor: priceMinor,
+          kind,
+          status: pstatus,
+          description: pdesc,
+          metadata: editMeta,
+        },
+      }),
+    );
+    if (r) {
+      setEditMeta(r.product?.metadata ?? editMeta);
+      await reloadProducts();
+      toast("商品已保存", "good");
     }
   }
 
   async function setStockNow() {
+    if (!productId.trim()) {
+      toast("先选择或编辑一个商品", "bad");
+      return;
+    }
+    const val = stock.trim() === "" ? null : parseInt(stock, 10);
+    if (val === null || !Number.isFinite(val) || val < 0) {
+      toast("库存必须是非负整数", "bad");
+      return;
+    }
     const r = await act("调整库存", () =>
-      call("storeStock", {
-        params: { product_id: productId.trim() },
-        body: { on_hand: stock ? parseInt(stock, 10) : undefined },
+      call("storeStock", { params: { product_id: productId.trim() }, body: { on_hand: val } }),
+    );
+    if (r) {
+      await reloadProducts();
+      toast("库存已更新", "good");
+    }
+  }
+
+  function startEdit(p: any): void {
+    setProductId(String(p.product_id || ""));
+    setEditMeta(p.metadata ?? {});
+    setSku(p.sku || "");
+    setPname(p.name || "");
+    setPrice(yuan(p.price_minor));
+    setKind(p.kind || "digital");
+    setPstatus(p.status || "active");
+    setPdesc(p.description || "");
+    setStock(String(p.on_hand ?? 0));
+    requestAnimationFrame(() => {
+      formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  async function toggleProductStatus(p: any) {
+    const next = p.status === "active" ? "archived" : "active";
+    const r = await act((next === "active" ? "上架 " : "下架 ") + p.sku, () =>
+      call("storeProductSet", {
+        params: { product_id: p.product_id },
+        body: {
+          sku: p.sku,
+          name: p.name,
+          price_minor: p.price_minor,
+          kind: p.kind,
+          status: next,
+          description: p.description || "",
+          metadata: p.metadata || {},
+        },
       }),
     );
-    if (r) await loadProducts();
+    if (r) {
+      await reloadProducts();
+      toast(next === "active" ? "已上架，报价恢复接单" : "已下架，公开目录不再展示", "good");
+    }
   }
 
   /* —— 订单 —— */
   const [orders, setOrders] = useState<any[]>([]);
   const [orderStatus, setOrderStatus] = useState("");
-  const [orderId, setOrderId] = useState("");
-  const [paymentRef, setPaymentRef] = useState("");
-  const [deliveryJson, setDeliveryJson] = useState('{"license_key": "POPX-DEMO-0001"}');
+  const [action, setAction] = useState<OrderAction | null>(null);
+  const [actionEvents, setActionEvents] = useState<any[]>([]);
+  const [payRef, setPayRef] = useState("");
   const [refundReason, setRefundReason] = useState("buyer_request");
+  const [ffLicense, setFfLicense] = useState("");
+  const [ffTracking, setFfTracking] = useState("");
+  const [ffNote, setFfNote] = useState("");
+  const [revealResult, setRevealResult] = useState<any>(null);
+  const [claimShow, setClaimShow] = useState<{ orderId: string; secret: string } | null>(null);
 
   async function loadOrders() {
-    const r: any = await act("订单列表", () =>
+    const r = await act("订单列表", () =>
       call("storeOrders", { query: orderStatus ? { status: orderStatus } : undefined }),
+      true,
     );
-    setOrders(r?.orders || []);
+    if (r) setOrders(r.orders || []);
   }
 
-  async function readOrder() {
-    await act("订单详情", () => call("storeOrder", { params: { order_id: orderId.trim() } }));
+  async function reloadOrders() {
+    await loadOrders();
+    await loadSummary();
   }
 
-  async function orderEvents() {
-    await act("订单事件", () => call("storeOrderEvents", { params: { order_id: orderId.trim() } }));
+  useEffect(() => {
+    void loadOrders();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderStatus]);
+
+  function openOrderAction(kind: OrderActionKind, order: any): void {
+    setRevealResult(null);
+    setActionEvents([]);
+    setAction({ kind, order });
+    if (kind === "pay") setPayRef("");
+    if (kind === "fulfill") {
+      setFfLicense("");
+      setFfTracking("");
+      setFfNote("");
+    }
+    if (kind === "detail") {
+      // Pull a fresh row so a stale table cannot drive a settlement.
+      void act("订单详情 " + short(order.order_id, 12, 4), () =>
+        call("storeOrder", { params: { order_id: order.order_id } }), true,
+      ).then((r: any) => {
+        if (r?.order) {
+          setAction((current) =>
+            current && current.kind === "detail" ? { ...current, order: r.order } : current);
+        }
+      });
+    }
+    if (kind === "events") {
+      void act("订单事件 " + short(order.order_id, 12, 4), () =>
+        call("storeOrderEvents", { params: { order_id: order.order_id } }), true,
+      ).then((r: any) => {
+        if (r) setActionEvents(r.events || []);
+      });
+    }
   }
 
-  async function payOrder() {
-    const r = await act("确认收款", () =>
+  function closeAction(): void {
+    setAction(null);
+  }
+
+  async function payNow(order: any) {
+    const r = await act("确认收款 " + short(order.order_id, 12, 4), () =>
       call("storePay", {
-        params: { order_id: orderId.trim() },
-        body: { payment_ref: paymentRef.trim(), provider: "admin" },
+        params: { order_id: order.order_id },
+        body: { payment_ref: payRef.trim(), provider: "admin" },
       }),
     );
-    if (r) await loadOrders();
+    if (r) {
+      closeAction();
+      toast("收款已确认", "good");
+      await reloadOrders();
+    }
   }
 
-  async function fulfillOrder() {
-    const r = await act("交付订单", () =>
-      call("storeFulfill", {
-        params: { order_id: orderId.trim() },
-        body: { delivery: JSON.parse(deliveryJson) },
-      }),
+  async function fulfillNow(order: any) {
+    const gift = String(order.fulfillment) === "gift_card";
+    const delivery = gift ? {} : deliveryFromForm(ffLicense, ffTracking, ffNote);
+    if (!gift && Object.keys(delivery).length === 0) {
+      toast("至少填写一项交付内容", "bad");
+      return;
+    }
+    const r = await act("交付 " + short(order.order_id, 12, 4), () =>
+      call("storeFulfill", { params: { order_id: order.order_id }, body: { delivery } }),
     );
-    if (r) await loadOrders();
+    if (r) {
+      closeAction();
+      const secret = String(r.delivery?.claim_secret || "");
+      if (secret) setClaimShow({ orderId: String(order.order_id), secret });
+      toast("已交付", "good");
+      await reloadOrders();
+    }
   }
 
-  async function refundOrder() {
-    const r = await act("退款", () =>
+  async function refundNow(order: any) {
+    const r = await act("退款 " + short(order.order_id, 12, 4), () =>
       call("storeRefund", {
-        params: { order_id: orderId.trim() },
-        body: { reason: refundReason },
+        params: { order_id: order.order_id },
+        body: { reason: refundReason.trim() },
       }),
     );
-    if (r) await loadOrders();
+    if (r) {
+      closeAction();
+      toast("已退款", "good");
+      await reloadOrders();
+    }
   }
 
-  async function cancelOrder() {
-    const r = await act("取消订单", () => call("storeCancel", { params: { order_id: orderId.trim() } }));
-    if (r) await loadOrders();
+  async function cancelNow(order: any) {
+    const r = await act("取消订单 " + short(order.order_id, 12, 4), () =>
+      call("storeCancel", { params: { order_id: order.order_id } }),
+    );
+    if (r) {
+      closeAction();
+      toast("订单已取消", "good");
+      await reloadOrders();
+    }
   }
 
-  async function revealAddress() {
-    await act("揭示收货地址", () => call("storeReveal", { params: { order_id: orderId.trim() } }));
+  async function revealNow(order: any) {
+    const r = await act("揭示收货地址 " + short(order.order_id, 12, 4), () =>
+      call("storeReveal", { params: { order_id: order.order_id } }),
+    );
+    if (r) {
+      setRevealResult(r);
+      await reloadOrders();
+    }
   }
 
   /* —— 支付配置 —— */
@@ -227,7 +508,7 @@ export function StorePanel() {
   const [secretSet, setSecretSet] = useState(false);
 
   async function loadPaymentConfig() {
-    const r: any = await act("读取支付配置", () => call("storePaymentConfig"));
+    const r = await act("读取支付配置", () => call("storePaymentConfig"), true);
     const p = r?.payment;
     if (p) {
       setProvider(p.provider || "sandbox");
@@ -246,7 +527,7 @@ export function StorePanel() {
     }
   }
 
-  /* —— 买家链路演练（公开端点） —— */
+  /* —— 买家链路演练（公开端点，开发者工具） —— */
   const [pairwise, setPairwise] = useState("pw_agent_demo_01");
   const [quoteSku, setQuoteSku] = useState("");
   const [quantity, setQuantity] = useState("1");
@@ -258,7 +539,7 @@ export function StorePanel() {
   const [mcpCall, setMcpCall] = useState('{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}');
 
   async function makeQuote() {
-    const r: any = await act("创建签名报价", () =>
+    const r = await act("创建签名报价", () =>
       call("storeQuote", {
         body: { sku: quoteSku, quantity: parseInt(quantity, 10) || 1, pairwise_uid: pairwise },
       }),
@@ -272,7 +553,7 @@ export function StorePanel() {
   }
 
   async function submitOrder() {
-    const r: any = await act("提交签名订单", () =>
+    const r = await act("提交签名订单", () =>
       call("storeOrderNew", {
         body: { payload_b64: buyPayload.trim(), signature_b64: buySignature.trim(), approval_token: buyToken.trim() },
       }),
@@ -303,7 +584,7 @@ export function StorePanel() {
 
   async function simulateCallback() {
     await act("模拟支付回调", () =>
-      call("storeCallback", { body: { order_id: buyOrderId.trim(), payment_ref: paymentRef.trim() || undefined } }),
+      call("storeCallback", { body: { order_id: buyOrderId.trim(), payment_ref: payRef.trim() || undefined } }),
     );
   }
 
@@ -311,7 +592,7 @@ export function StorePanel() {
     await act("MCP 调用", () => call("storeMcp", { body: JSON.parse(mcpCall) }));
   }
 
-  /* —— 预约与礼品卡（Phase 2.5） —— */
+  /* —— 预约与礼品卡 —— */
   const [bkProduct, setBkProduct] = useState("");
   const [bkDays, setBkDays] = useState("14");
   const [scheduleJson, setScheduleJson] = useState(
@@ -358,7 +639,7 @@ export function StorePanel() {
   }
 
   async function loadCards() {
-    const r: any = await act("礼品卡列表", () =>
+    const r = await act("礼品卡列表", () =>
       call("storeGiftCards", { query: cardStatus ? { status: cardStatus } : undefined }),
     );
     setCardRows(r?.cards || []);
@@ -393,7 +674,7 @@ export function StorePanel() {
         body: { pairwise_uid: pairwise, start_at_ms: parseInt(reschedStart, 10) },
       }),
     );
-    if (r) await loadOrders();
+    if (r) await reloadOrders();
   }
 
   async function cancelBookingOrder() {
@@ -403,7 +684,7 @@ export function StorePanel() {
         body: { pairwise_uid: pairwise },
       }),
     );
-    if (r) await loadOrders();
+    if (r) await reloadOrders();
   }
 
   async function payGiftCard() {
@@ -413,7 +694,7 @@ export function StorePanel() {
         body: { pairwise_uid: pairwise, card_id: giftCardId.trim() || undefined },
       }),
     );
-    if (r) await loadOrders();
+    if (r) await reloadOrders();
   }
 
   /* —— 联邦目录 —— */
@@ -422,7 +703,7 @@ export function StorePanel() {
   const [manifestJson, setManifestJson] = useState("");
 
   async function loadDirectory() {
-    const r: any = await act("目录列表", () => call("directoryStores", { query: { limit: 50 } }));
+    const r = await act("目录列表", () => call("directoryStores", { query: { limit: 50 } }));
     setDirectoryRows(r?.stores || []);
   }
 
@@ -447,11 +728,11 @@ export function StorePanel() {
   const [grantKey, setGrantKey] = useState("");
 
   async function loadLedger() {
-    const s: any = await act("账本摘要", () => call("ledgerSummary"));
+    const s = await act("账本摘要", () => call("ledgerSummary"));
     if (s) setLedgerSummary(s);
-    const t: any = await act("账本流水", () => call("ledgerTxns", { query: { limit: 50 } }));
+    const t = await act("账本流水", () => call("ledgerTxns", { query: { limit: 50 } }));
     if (t) setTxns(t.transactions || []);
-    const w: any = await act("钱包列表", () => call("ledgerWallets", { query: { limit: 50 } }));
+    const w = await act("钱包列表", () => call("ledgerWallets", { query: { limit: 50 } }));
     if (w) setWallets(w.wallets || []);
   }
 
@@ -481,89 +762,305 @@ export function StorePanel() {
     if (r) await loadLedger();
   }
 
+  /* —— 首屏并行加载 —— */
+  const [devOpen, setDevOpen] = useState(false);
+  const [overview, setOverview] = useState<Record<string, string>>({});
+
+  async function loadOverview(key: string, label: string): Promise<void> {
+    const r = await act(label, () => call(key), true);
+    if (r !== null && r !== undefined) {
+      setOverview((o) => ({ ...o, [key]: typeof r === "string" ? r : JSON.stringify(r, null, 1) }));
+    }
+  }
+
+  useEffect(() => {
+    void Promise.all([loadProfile(), reloadProducts(), loadOrders(), loadSummary()]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const statusTone = !profile ? "i" : profileStatus === "open" ? "g" : profileStatus === "closed" ? "w" : "b";
+  const statusLabel = !profile
+    ? "未建档"
+    : profileStatus === "open" ? "营业中" : profileStatus === "closed" ? "已打烊" : "未营业";
+
+  let dialogActions = <Button onClick={closeAction}>关闭</Button>;
+  let dialogTitle = "";
+  let dialogBody: ReactNode = null;
+  if (action) {
+    const o = action.order;
+    if (action.kind === "detail") {
+      dialogTitle = "订单详情 " + o.order_id;
+      dialogBody = (
+        <>
+          <div className="grid2">
+            <Field label="order_id"><span className="mono" style={{ userSelect: "all" }}>{o.order_id}</span></Field>
+            <Field label="quote_id"><span className="mono" style={{ userSelect: "all" }}>{o.quote_id}</span></Field>
+            <Field label="状态"><Chip tone={o.status === "fulfilled" ? "g" : o.status === "cancelled" || o.status === "refunded" ? "w" : "i"}>{o.status}</Chip></Field>
+            <Field label="交付方式">{o.fulfillment}</Field>
+            <Field label="商品"><span className="mono">{o.sku}</span> × {o.quantity}</Field>
+            <Field label="总额">{yuan(o.total_minor)} {o.currency}</Field>
+            <Field label="买家"><span className="mono" style={{ userSelect: "all" }}>{o.pairwise_uid}</span></Field>
+            <Field label="支付流水"><span className="mono">{o.payment_ref || "—"}</span></Field>
+            <Field label="收货地址">{o.address_revealed ? "已揭示" : o.address_received ? "已收到（未揭示）" : "未收到"}</Field>
+            <Field label="交付状态">{o.delivery_state || "—"}</Field>
+            <Field label="创建">{ago(o.created_at_ms)}</Field>
+            <Field label="更新">{ago(o.updated_at_ms)}</Field>
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <Button size="sm" onClick={() => openOrderAction("events", o)}>查看事件</Button>
+          </div>
+        </>
+      );
+    } else if (action.kind === "events") {
+      dialogTitle = "订单事件 " + short(o.order_id, 12, 4);
+      dialogBody = (
+        <Table
+          rows={actionEvents}
+          empty="（没有事件）"
+          cols={[
+            { label: "从", render: (e: any) => e.from_status || "—" },
+            { label: "到", render: (e: any) => <Chip tone="i">{e.to_status}</Chip> },
+            { label: "说明", render: (e: any) => e.detail || "—" },
+            { label: "时间", render: (e: any) => ago(e.created_at_ms) },
+          ]}
+        />
+      );
+    } else if (action.kind === "pay") {
+      dialogTitle = "确认收款 " + short(o.order_id, 12, 4);
+      dialogBody = (
+        <>
+          <p className="hint">
+            确认收款 = 记录支付渠道的结算流水（payment_ref 必填），订单进入「待交付」。
+            sandbox 是模拟通道，不会真实扣款；请在渠道核实到账后再确认。
+          </p>
+          <Field label="支付流水号 payment_ref" hint="例如 sandbox:order-1001 或渠道交易号">
+            <TInput mono value={payRef} placeholder="provider:ref" onChange={(e) => setPayRef(e.target.value)} />
+          </Field>
+          <p className="hint">买家绑定过连接卡时，本次进度会自动推送到其会话。</p>
+        </>
+      );
+      dialogActions = (
+        <>
+          <Button onClick={closeAction}>取消</Button>
+          <Button variant="filled" disabled={!payRef.trim() || !!busy} onClick={() => payNow(o)}>
+            确认收款
+          </Button>
+        </>
+      );
+    } else if (action.kind === "fulfill") {
+      const gift = String(o.fulfillment) === "gift_card";
+      const physicalBlocked = String(o.fulfillment) === "physical" && !o.address_received;
+      const deliveryPreview = deliveryFromForm(ffLicense, ffTracking, ffNote);
+      dialogTitle = "一键交付 " + short(o.order_id, 12, 4);
+      dialogBody = gift ? (
+        <p className="hint">
+          礼品卡订单交付时自动发卡：系统生成一张面额 {yuan(o.total_minor)} {o.currency} 的店内预付卡，
+          兑换密钥只在成功弹窗中明文显示一次，请立即复制并发送给买家。
+        </p>
+      ) : (
+        <>
+          {physicalBlocked ? (
+            <p className="hint">买家尚未提交收货地址，实体商品暂不能交付：先让买家在订单里提交地址。</p>
+          ) : null}
+          <div className="grid2">
+            <Field label="卡密 / 兑换码（license_key）">
+              <TInput mono value={ffLicense} placeholder="POPX-XXXX-XXXX" onChange={(e) => setFfLicense(e.target.value)} />
+            </Field>
+            <Field label="物流单号（tracking_number）">
+              <TInput mono value={ffTracking} placeholder="SF1234567890" onChange={(e) => setFfTracking(e.target.value)} />
+            </Field>
+          </div>
+          <Field label="交付说明（note，可选）">
+            <TextArea rows={2} value={ffNote} onChange={(e) => setFfNote(e.target.value)} placeholder="使用说明、有效期等" />
+          </Field>
+          <p className="hint">将提交的交付 JSON：<span className="mono">{JSON.stringify(deliveryPreview)}</span></p>
+        </>
+      );
+      dialogActions = (
+        <>
+          <Button onClick={closeAction}>取消</Button>
+          <Button variant="filled" disabled={!!busy || (gift ? false : physicalBlocked || Object.keys(deliveryPreview).length === 0)}
+            onClick={() => fulfillNow(o)}>
+            {gift ? "交付并发放礼品卡" : "确认交付"}
+          </Button>
+        </>
+      );
+    } else if (action.kind === "refund") {
+      dialogTitle = "退款 " + short(o.order_id, 12, 4);
+      dialogBody = (
+        <>
+          <p className="hint">
+            退款不可撤销：已交付的数字/实体商品回补库存；预约释放时段并吊销签到凭证；
+            礼品卡支付的金额退回原卡；账本自动对冲（{yuan(o.total_minor)} {o.currency}）。
+          </p>
+          <Field label="退款原因">
+            <TInput value={refundReason} onChange={(e) => setRefundReason(e.target.value)} />
+          </Field>
+        </>
+      );
+      dialogActions = (
+        <>
+          <Button onClick={closeAction}>取消</Button>
+          <Button destructive disabled={!!busy} onClick={() => refundNow(o)}>确认退款</Button>
+        </>
+      );
+    } else if (action.kind === "cancel") {
+      dialogTitle = "取消订单 " + short(o.order_id, 12, 4);
+      dialogBody = (
+        <p className="hint">
+          取消只适用于未收款订单：立即终止订单并释放库存/时段预留，不可恢复。
+          已收款订单请改用「退款」。
+        </p>
+      );
+      dialogActions = (
+        <>
+          <Button onClick={closeAction}>返回</Button>
+          <Button destructive disabled={!!busy} onClick={() => cancelNow(o)}>确认取消</Button>
+        </>
+      );
+    } else if (action.kind === "reveal") {
+      dialogTitle = "查看一次性收货地址 " + short(o.order_id, 12, 4);
+      dialogBody = (
+        <>
+          <p className="hint">
+            一次性揭示：读取后封存地址立即销毁，任何人（包括你）都无法再次查看。
+            仅在需要发货时操作，请第一时间抄到物流面单。
+          </p>
+          {revealResult ? (
+            <>
+              <p className="hint">地址（sha256 {short(revealResult.sha256, 12, 8)}）：</p>
+              <TextArea rows={4} className="mono" readOnly value={JSON.stringify(revealResult.address, null, 2)} />
+              <div className="row" style={{ marginTop: 8 }}>
+                <Button size="sm" onClick={() => copyToClipboard(JSON.stringify(revealResult.address), "地址")}>
+                  复制地址
+                </Button>
+              </div>
+            </>
+          ) : null}
+        </>
+      );
+      dialogActions = revealResult ? (
+        <Button variant="filled" onClick={closeAction}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={closeAction}>取消</Button>
+          <Button destructive disabled={!!busy} onClick={() => revealNow(o)}>揭示并销毁封存</Button>
+        </>
+      );
+    }
+  }
+
   return (
     <>
       <PanelHead
-        title="线上店铺与平台账本"
+        title="线上店铺 · 商户工作台"
         note="一商户一实例 · 匿名 pairwise_uid 交易 · 整数分内部记账（非法币结算）"
       />
 
       {error ? <ErrorNote error={error} /> : null}
 
-      <Section title="店铺概览" note="公钥身份与签名清单可被任何节点独立验证">
-        <div className="row">
-          <Button size="sm" onClick={() => act("店铺摘要", () => call("storeSummary"))}>
-            店铺摘要
-          </Button>
-          <Button size="sm" onClick={() => act("公钥身份", () => call("storeIdentity"))}>
-            公钥身份
-          </Button>
-          <Button size="sm" onClick={() => act("公开目录", () => call("storeCatalog"))}>
-            公开目录
-          </Button>
-          <Button size="sm" onClick={() => act("签名清单", () => call("storeManifest"))}>
-            签名清单
-          </Button>
+      <Section
+        title="营业状态与聊天引流"
+        note="顾客在聊天里看到的是商业套件的卡片目录；要让订单进度出现在聊天窗口，顾客必须先兑换你的连接卡片。"
+      >
+        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+          <Chip tone={statusTone as "g" | "w" | "b" | "i"}>{statusLabel}</Chip>
+          {profile ? <Chip tone="i">{profile.currency || "USD"}</Chip> : null}
+          {summary ? (
+            <>
+              <Chip tone="i">商品 {fmtInt(summary.products)}</Chip>
+              <Chip tone="i">订单 {fmtInt(summary.orders?.total ?? 0)}</Chip>
+              <Chip tone="g">已交付 {fmtInt(summary.orders?.fulfilled ?? 0)}</Chip>
+              <Chip tone="w">已退款 {fmtInt(summary.orders?.refunded ?? 0)}</Chip>
+            </>
+          ) : null}
+          {profile?.public_base_url ? <Chip tone="i">店铺地址 {short(profile.public_base_url, 28, 0)}</Chip> : null}
+        </div>
+        <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap" }}>
+          {profile && profileStatus !== "open" ? (
+            <Button variant="filled" disabled={!!busy} onClick={() => setStoreStatus("open")}>
+              设为营业中（open）
+            </Button>
+          ) : null}
+          {profile && profileStatus === "open" ? (
+            <Button size="sm" disabled={!!busy} onClick={() => setStoreStatus("closed")}>
+              暂停营业（closed）
+            </Button>
+          ) : null}
+          {!profile ? (
+            <Button size="sm" onClick={scrollToProfile}>先完善店铺资料</Button>
+          ) : null}
+          <Button size="sm" onClick={() => go("chatAuto")}>去发送连接卡片</Button>
+          <Button size="sm" onClick={() => go("business")}>打开商业套件</Button>
+        </div>
+        <div style={{ marginTop: 12, display: "grid", gap: 6 }}>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <span className="hint" style={{ margin: 0 }}>顾客聊天触发口令（点按即复制）：</span>
+            {TRIGGER_PHRASES.map((phrase) => (
+              <Button key={phrase} size="sm" onClick={() => copyToClipboard(phrase, "口令「" + phrase + "」")}>
+                {phrase}
+              </Button>
+            ))}
+          </div>
+          <p className="hint" style={{ margin: 0 }}>
+            1）先在「通知与广播」给目标顾客发送连接卡片；2）顾客兑换后，收款 / 交付 / 退款 / 取消
+            会自动推送到该会话（未绑定则只写入买家通知队列，不猜测收件人）；
+            3）聊天里的商品卡片目录由商业套件维护，本页商品同样面向店铺 API / MCP 的直连买家。
+          </p>
         </div>
       </Section>
 
-      <Section
-        title="店铺资料"
-        note={profileLoaded ? "保存在本实例数据库；public_base_url 必须公网可达" : "尚未建档，先保存一次"}
-        actions={
-          <Button size="sm" onClick={loadProfile}>
-            读取
-          </Button>
-        }
-      >
-        <div className="grid2">
-          <Field label="名称">
-            <TInput value={name} placeholder="店铺名称（≤120）" onChange={(e) => setName(e.target.value)} />
+      <div id="store-profile">
+        <Section
+          title="店铺资料"
+          note={profile ? "营业状态也可在顶部状态条一键切换；public_base_url 必须公网可达" : "尚未建档：先填写名称与币种并保存一次"}
+          actions={
+            <Button size="sm" onClick={loadProfile}>读取</Button>
+          }
+        >
+          <div className="grid2">
+            <Field label="名称">
+              <TInput value={name} placeholder="店铺名称（≤120）" onChange={(e) => setName(e.target.value)} />
+            </Field>
+            <Field label="currency">
+              <TInput mono value={currency} placeholder="USD" onChange={(e) => setCurrency(e.target.value)} />
+            </Field>
+            <Field label="public_base_url">
+              <TInput mono value={baseUrl} placeholder="https://store.example.com" onChange={(e) => setBaseUrl(e.target.value)} />
+            </Field>
+            <Field label="状态">
+              <TSelect label="状态" value={profileStatus} onChange={setProfileStatus} options={PROFILE_STATUS} />
+            </Field>
+            <Field label="fulfillment_methods" hint="空格分隔：digital physical booking gift_card">
+              <TInput mono value={fulfillment} onChange={(e) => setFulfillment(e.target.value)} />
+            </Field>
+            <Field label="payment_methods" hint="空格分隔：sandbox btcpay webhook">
+              <TInput mono value={payments} onChange={(e) => setPayments(e.target.value)} />
+            </Field>
+          </div>
+          <Field label="描述">
+            <TextArea rows={2} value={desc} onChange={(e) => setDesc(e.target.value)} />
           </Field>
-          <Field label="currency">
-            <TInput mono value={currency} placeholder="USD" onChange={(e) => setCurrency(e.target.value)} />
-          </Field>
-          <Field label="public_base_url">
-            <TInput mono value={baseUrl} placeholder="https://store.example.com" onChange={(e) => setBaseUrl(e.target.value)} />
-          </Field>
-          <Field label="状态">
-            <TSelect label="状态" value={profileStatus} onChange={setProfileStatus} options={PROFILE_STATUS} />
-          </Field>
-          <Field label="fulfillment_methods" hint="空格分隔：digital physical booking gift_card">
-            <TInput mono value={fulfillment} onChange={(e) => setFulfillment(e.target.value)} />
-          </Field>
-          <Field label="payment_methods" hint="空格分隔：sandbox btcpay webhook">
-            <TInput mono value={payments} onChange={(e) => setPayments(e.target.value)} />
-          </Field>
-        </div>
-        <Field label="描述">
-          <TextArea rows={2} value={desc} onChange={(e) => setDesc(e.target.value)} />
-        </Field>
-        <div className="row" style={{ marginTop: 10 }}>
-          <Button variant="filled" onClick={saveProfile}>
-            保存资料
-          </Button>
-        </div>
-      </Section>
+          <div className="row" style={{ marginTop: 10 }}>
+            <Button variant="filled" disabled={!!busy} onClick={saveProfile}>保存资料</Button>
+          </div>
+        </Section>
+      </div>
 
       <Section
         title="商品与库存"
-        note="报价永远读这里的价格；reserved 是已下单未结清的数量"
-        actions={
-          <Button size="sm" onClick={loadProducts}>
-            刷新
-          </Button>
-        }
+        note="报价永远读这里的价格；「元」输入自动换算为整数分（5.00 → 500 分）。数字商品新建未填库存时默认入库 1000 件。"
+        actions={<Button size="sm" onClick={reloadProducts}>刷新</Button>}
       >
-        <div className="grid2">
+        <div ref={formRef} className="grid2">
           <Field label="sku">
             <TInput mono value={sku} placeholder="COPY-001" onChange={(e) => setSku(e.target.value)} />
           </Field>
           <Field label="名称">
             <TInput value={pname} onChange={(e) => setPname(e.target.value)} />
           </Field>
-          <Field label="price_minor" hint="整数分，例如 500 = 5.00">
-            <TInput mono type="number" value={price} onChange={(e) => setPrice(e.target.value)} />
+          <Field label="单价（元）" hint={priceInvalid ? "格式无效：最多两位小数，如 5.00" : priceMinor !== null ? "= " + fmtInt(priceMinor) + " 分" : "例如 5.00"}>
+            <TInput mono value={price} placeholder="5.00" onChange={(e) => setPrice(e.target.value)} />
           </Field>
           <Field label="kind">
             <TSelect
@@ -578,41 +1075,123 @@ export function StorePanel() {
               ]}
             />
           </Field>
-          <Field label="product_id / stock" hint="新建可留空 product_id；填 stock 作为初始库存">
-            <TInput mono value={productId} placeholder="prd_…（更新/查库存用）" onChange={(e) => setProductId(e.target.value)} />
+          <Field label="上架状态">
+            <TSelect label="上架状态" value={pstatus} onChange={setPstatus} options={PRODUCT_STATUS} />
           </Field>
-          <Field label="on_hand">
+          <Field label="库存 on_hand" hint={productId ? "对已选商品设定库存" : kind === "digital" ? "留空创建时默认入库 1000" : "留空创建为 0，需随后设定"}>
             <TInput mono type="number" value={stock} onChange={(e) => setStock(e.target.value)} />
           </Field>
         </div>
-        <div className="row" style={{ marginTop: 10 }}>
-          <Button variant="filled" onClick={createProduct}>
-            新建
+        <Field label="商品描述（可选）" hint="展示在公开目录，帮助顾客判断">
+          <TextArea rows={2} value={pdesc} onChange={(e) => setPdesc(e.target.value)} />
+        </Field>
+        <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap" }}>
+          <Button variant="filled" disabled={!!busy || !!productId || !sku.trim() || !pname.trim() || priceMinor === null} onClick={createProduct}>
+            新建商品
           </Button>
-          <Button size="sm" onClick={readProduct}>
-            读取
-          </Button>
-          <Button size="sm" onClick={updateProduct}>
-            更新
-          </Button>
-          <Button size="sm" onClick={setStockNow}>
-            设定库存
-          </Button>
+          <Button size="sm" disabled={!!busy || !productId.trim()} onClick={updateProduct}>保存修改</Button>
+          <Button size="sm" onClick={readProduct} disabled={!productId.trim()}>读取</Button>
+          <Button size="sm" onClick={setStockNow} disabled={!productId.trim()}>设定库存</Button>
+          {productId ? (
+            <>
+              <Chip tone="b">编辑中 {short(productId, 10, 4)}</Chip>
+              <Button size="sm" onClick={clearProductForm}>退出编辑</Button>
+            </>
+          ) : null}
         </div>
         <Table
           rows={products}
-          empty="（还没有商品）"
+          empty="（还没有商品；填写上方表单创建第一个）"
           cols={[
             { label: "sku", render: (p) => <span className="mono">{p.sku}</span> },
             { label: "名称", render: (p) => p.name },
-            { label: "单价(分)", num: true, render: (p) => fmtInt(p.price_minor) },
+            { label: "单价", num: true, render: (p) => yuan(p.price_minor) },
             { label: "kind", render: (p) => p.kind },
-            { label: "on_hand", num: true, render: (p) => fmtInt(p.on_hand) },
-            { label: "reserved", num: true, render: (p) => fmtInt(p.reserved) },
-            { label: "available", num: true, render: (p) => fmtInt(p.available) },
+            { label: "库存", num: true, render: (p) => fmtInt(p.on_hand) },
+            { label: "已占", num: true, render: (p) => fmtInt(p.reserved) },
+            { label: "可售", num: true, render: (p) => fmtInt(p.available) },
             {
               label: "状态",
               render: (p) => <Chip tone={p.status === "active" ? "g" : "w"}>{p.status}</Chip>,
+            },
+            {
+              label: "操作",
+              render: (p) => (
+                <span>
+                  <Button size="sm" onClick={() => startEdit(p)}>编辑</Button>
+                  <Button size="sm" disabled={!!busy} onClick={() => toggleProductStatus(p)}>
+                    {p.status === "active" ? "下架" : "上架"}
+                  </Button>
+                </span>
+              ),
+            },
+          ]}
+        />
+      </Section>
+
+      <Section
+        title="订单处置"
+        note="行内按钮直接携带订单号：收款 → 交付 →（必要时）退款。危险操作在弹窗里二次确认；每次动作都会写入买家通知队列。"
+        actions={
+          <TSelect
+            label="状态筛选"
+            value={orderStatus}
+            onChange={setOrderStatus}
+            options={ORDER_FILTER}
+          />
+        }
+      >
+        <div className="row">
+          <Button size="sm" onClick={reloadOrders}>刷新订单</Button>
+        </div>
+        <Table
+          rows={orders}
+          empty="（还没有订单）"
+          cols={[
+            {
+              label: "order_id",
+              render: (o) => (
+                <span className="mono" title={o.order_id}>{short(o.order_id, 12, 4)}</span>
+              ),
+            },
+            { label: "sku", render: (o) => o.sku || "—" },
+            { label: "数量", num: true, render: (o) => o.quantity },
+            { label: "总额", num: true, render: (o) => yuan(o.total_minor) },
+            {
+              label: "状态",
+              render: (o) => (
+                <Chip tone={o.status === "fulfilled" ? "g" : o.status === "cancelled" || o.status === "refunded" ? "w" : "i"}>
+                  {o.status}
+                </Chip>
+              ),
+            },
+            { label: "买家", render: (o) => <span className="mono">{short(o.pairwise_uid, 10, 4)}</span> },
+            { label: "创建", render: (o) => ago(o.created_at_ms) },
+            {
+              label: "操作",
+              render: (o) => (
+                <span>
+                  <Button size="sm" onClick={() => openOrderAction("detail", o)}>详情</Button>
+                  {o.status === "authorized" ? (
+                    <Button size="sm" onClick={() => openOrderAction("pay", o)}>确认收款</Button>
+                  ) : null}
+                  {o.status === "paid" && o.fulfillment !== "booking" ? (
+                    <Button size="sm" onClick={() => openOrderAction("fulfill", o)}>一键交付</Button>
+                  ) : null}
+                  {o.status === "paid" || o.status === "fulfilled" ? (
+                    <Button size="sm" onClick={() => openOrderAction("refund", o)}>退款</Button>
+                  ) : null}
+                  {o.status === "authorized" ? (
+                    <Button size="sm" onClick={() => openOrderAction("cancel", o)}>取消</Button>
+                  ) : null}
+                  {o.fulfillment === "physical" ? (
+                    <Button size="sm" disabled={!o.address_received || o.address_revealed}
+                      onClick={() => openOrderAction("reveal", o)}>
+                      {o.address_revealed ? "地址已揭示" : "查看收货地址"}
+                    </Button>
+                  ) : null}
+                </span>
+              ),
             },
           ]}
         />
@@ -620,7 +1199,7 @@ export function StorePanel() {
 
       <Section
         title="预约排期与礼品卡"
-        note="booking 按周窗口生成时段（UTC，weekday 0=周一）；礼品卡是单商户预付凭证，不跨店流通、不兑法币"
+        note="booking 按周窗口生成时段（UTC，weekday 0=周一）；到店核销用顾客出示的签到凭证；礼品卡是单商户预付凭证，不跨店流通、不兑法币"
       >
         <div className="grid2">
           <Field label="product_id（booking / gift_card）">
@@ -650,50 +1229,36 @@ export function StorePanel() {
           <TextArea rows={3} className="mono" value={scheduleJson} onChange={(e) => setScheduleJson(e.target.value)} />
         </Field>
         <div className="row" style={{ marginTop: 8 }}>
-          <Button size="sm" onClick={readSchedule}>
-            读取排期
-          </Button>
-          <Button size="sm" onClick={saveSchedule}>
-            保存排期
-          </Button>
-          <Button size="sm" onClick={readSlots}>
-            时段余量
-          </Button>
+          <Button size="sm" onClick={readSchedule}>读取排期</Button>
+          <Button size="sm" onClick={saveSchedule}>保存排期</Button>
+          <Button size="sm" onClick={readSlots}>时段余量</Button>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
-          <Field label="核销 token（chk1.…）">
+          <Field label="核销 token（chk1.…，顾客出示）">
             <TInput mono value={checkinToken} onChange={(e) => setCheckinToken(e.target.value)} />
           </Field>
-          <Button size="sm" onClick={checkinNow}>
-            核销签到
-          </Button>
+          <Button size="sm" onClick={checkinNow}>核销签到</Button>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
           <Field label="card_id">
             <TInput mono value={giftCardId} placeholder="gift_…" onChange={(e) => setGiftCardId(e.target.value)} />
           </Field>
-          <Button size="sm" onClick={loadCards}>
-            卡列表
-          </Button>
-          <Button size="sm" onClick={readCard}>
-            卡详情
-          </Button>
+          <Button size="sm" onClick={loadCards}>卡列表</Button>
+          <Button size="sm" onClick={readCard}>卡详情</Button>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
           <Field label="claim_secret" hint="领取后立即失效，明文只出现一次">
             <TInput mono value={claimSecret} placeholder="pxgc1.…" onChange={(e) => setClaimSecret(e.target.value)} />
           </Field>
-          <Button size="sm" onClick={claimCard}>
-            领取礼品卡
-          </Button>
+          <Button size="sm" onClick={claimCard}>领取礼品卡</Button>
         </div>
         <Table
           rows={cardRows}
           empty="（还没有礼品卡）"
           cols={[
             { label: "card_id", render: (c) => <span className="mono">{short(c.card_id, 14, 4)}</span> },
-            { label: "面额(分)", num: true, render: (c) => fmtInt(c.initial_minor) },
-            { label: "余额(分)", num: true, render: (c) => fmtInt(c.balance_minor) },
+            { label: "面额", num: true, render: (c) => yuan(c.initial_minor) },
+            { label: "余额", num: true, render: (c) => yuan(c.balance_minor) },
             {
               label: "状态",
               render: (c) => (
@@ -703,102 +1268,7 @@ export function StorePanel() {
               ),
             },
             { label: "持有", render: (c) => (c.claimed ? "已绑定" : "未领取") },
-            { label: "expires_at_ms", num: true, render: (c) => fmtInt(c.expires_at_ms) },
             { label: "签名", render: (c) => (c.signature_valid === false ? <Chip tone="w">invalid</Chip> : "ok") },
-          ]}
-        />
-      </Section>
-
-      <Section
-        title="订单处置"
-        note="authorized → paid → fulfilled；退款会回补库存并对冲账本"
-        actions={
-          <TSelect
-            label="状态筛选"
-            value={orderStatus}
-            onChange={setOrderStatus}
-            options={[
-              ["", "全部状态"],
-              ["pending_approval", "pending_approval"],
-              ["authorized", "authorized"],
-              ["paid", "paid"],
-              ["executing", "executing"],
-              ["fulfilled", "fulfilled"],
-              ["refunded", "refunded"],
-              ["cancelled", "cancelled"],
-            ]}
-          />
-        }
-      >
-        <div className="row">
-          <Button size="sm" onClick={loadOrders}>
-            刷新订单
-          </Button>
-          <Field label="order_id">
-            <TInput mono value={orderId} placeholder="ord_…" onChange={(e) => setOrderId(e.target.value)} />
-          </Field>
-        </div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Button size="sm" onClick={readOrder}>
-            详情
-          </Button>
-          <Button size="sm" onClick={orderEvents}>
-            事件
-          </Button>
-          <Button size="sm" onClick={cancelOrder}>
-            取消
-          </Button>
-          <Button size="sm" onClick={revealAddress}>
-            揭示地址（一次性）
-          </Button>
-        </div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Field label="payment_ref">
-            <TInput mono value={paymentRef} placeholder="provider:ref" onChange={(e) => setPaymentRef(e.target.value)} />
-          </Field>
-          <Button size="sm" onClick={payOrder}>
-            确认收款
-          </Button>
-          <Field label="退款原因">
-            <TInput value={refundReason} onChange={(e) => setRefundReason(e.target.value)} />
-          </Field>
-          <Button size="sm" onClick={refundOrder}>
-            退款
-          </Button>
-        </div>
-        <Field label="交付内容 JSON" hint="≤8 KiB；数字商品即授权码/许可证，实体商品只放运单信息">
-          <TextArea rows={2} value={deliveryJson} onChange={(e) => setDeliveryJson(e.target.value)} />
-        </Field>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Button size="sm" onClick={fulfillOrder}>
-            交付
-          </Button>
-        </div>
-        <Table
-          rows={orders}
-          empty="（还没有订单）"
-          cols={[
-            {
-              label: "order_id",
-              render: (o) => (
-                <span className="mono" title={o.order_id}>
-                  {short(o.order_id, 12, 4)}
-                </span>
-              ),
-            },
-            { label: "sku", render: (o) => o.sku || "—" },
-            { label: "数量", num: true, render: (o) => o.quantity },
-            { label: "总额(分)", num: true, render: (o) => fmtInt(o.total_minor) },
-            {
-              label: "状态",
-              render: (o) => (
-                <Chip tone={o.status === "fulfilled" ? "g" : o.status === "cancelled" || o.status === "refunded" ? "w" : "i"}>
-                  {o.status}
-                </Chip>
-              ),
-            },
-            { label: "买家", render: (o) => <span className="mono">{short(o.pairwise_uid, 10, 4)}</span> },
-            { label: "创建", render: (o) => ago(o.created_at_ms) },
           ]}
         />
       </Section>
@@ -806,11 +1276,7 @@ export function StorePanel() {
       <Section
         title="支付配置"
         note="webhook_secret 只写不读；sandbox 是模拟通道，页面不承诺真实结算"
-        actions={
-          <Button size="sm" onClick={loadPaymentConfig}>
-            读取
-          </Button>
-        }
+        actions={<Button size="sm" onClick={loadPaymentConfig}>读取</Button>}
       >
         <div className="grid2">
           <Field label="provider">
@@ -824,212 +1290,252 @@ export function StorePanel() {
           <TInput mono type="password" value={webhookSecret} onChange={(e) => setWebhookSecret(e.target.value)} />
         </Field>
         <div className="row" style={{ marginTop: 10 }}>
-          <Button variant="filled" onClick={savePaymentConfig}>
-            保存配置
-          </Button>
-        </div>
-      </Section>
-
-      <Section title="买家链路演练" note="匿名 pairwise_uid：报价 → 签名订单 → 领取交付，全程无注册">
-        <div className="grid2">
-          <Field label="pairwise_uid">
-            <TInput mono value={pairwise} onChange={(e) => setPairwise(e.target.value)} />
-          </Field>
-          <Field label="sku / 数量">
-            <div className="row">
-              <TInput mono value={quoteSku} style={{ flex: 1 }} onChange={(e) => setQuoteSku(e.target.value)} />
-              <TInput mono type="number" className="mini" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
-            </div>
-          </Field>
-        </div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Button variant="filled" onClick={makeQuote}>
-            创建报价
-          </Button>
-          <Button size="sm" onClick={submitOrder}>
-            提交订单
-          </Button>
-          <Button size="sm" onClick={buyerOrder}>
-            买家查单
-          </Button>
-          <Button size="sm" onClick={pullDelivery}>
-            领取交付
-          </Button>
-          <Button size="sm" onClick={submitAddress}>
-            提交地址
-          </Button>
-          <Button size="sm" onClick={simulateCallback}>
-            模拟支付回调
-          </Button>
-        </div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Field label="新时段 start_at_ms" hint="改期到哪个网格时段">
-            <TInput mono type="number" value={reschedStart} onChange={(e) => setReschedStart(e.target.value)} />
-          </Field>
-          <Button size="sm" onClick={rescheduleOrder}>
-            改期
-          </Button>
-          <Button size="sm" onClick={cancelBookingOrder}>
-            取消预约
-          </Button>
-          <Button size="sm" onClick={payGiftCard}>
-            礼品卡支付
-          </Button>
-          <Button size="sm" onClick={pullNotifications}>
-            拉取通知
-          </Button>
-        </div>
-        {quote ? (
-          <p className="hint">
-            报价 <span className="mono">{quote.quote_id}</span> · 总额 {fmtInt((quote as any).total_minor ?? "?")} 分 ·
-            <span className="mono"> {short(quote.store?.store_id || "", 12, 4)}</span>
-          </p>
-        ) : null}
-        <Field label="quote payload_b64 / signature_b64 / approval_token" hint="创建报价后自动填入；也可手工粘贴">
-          <TextArea rows={2} className="mono" value={buyPayload} onChange={(e) => setBuyPayload(e.target.value)} />
-        </Field>
-        <TextArea rows={2} className="mono" value={buySignature} onChange={(e) => setBuySignature(e.target.value)} />
-        <TInput mono value={buyToken} placeholder="pxst1.…" onChange={(e) => setBuyToken(e.target.value)} />
-        <Field label="order_id">
-          <TInput mono value={buyOrderId} placeholder="提交订单后自动填入" onChange={(e) => setBuyOrderId(e.target.value)} />
-        </Field>
-        <Field label="MCP 请求 JSON" hint="JSON-RPC 2.0：initialize / tools/list / tools/call">
-          <TextArea rows={2} className="mono" value={mcpCall} onChange={(e) => setMcpCall(e.target.value)} />
-        </Field>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Button size="sm" onClick={mcpSend}>
-            MCP 调用
-          </Button>
+          <Button variant="filled" onClick={savePaymentConfig}>保存配置</Button>
         </div>
       </Section>
 
       <Section
-        title="联邦目录"
-        note="只收录签名公开摘要：无订单、无资金、无买家身份"
+        title="高级与开发者工具（Developer & Ledger Tools）"
+        note="买家链路演练（MCP / payload_b64）、联邦目录、平台账本属于调试与内部记账工具，日常经营不需要，默认折叠。"
         actions={
-          <Button size="sm" onClick={loadDirectory}>
-            刷新
+          <Button size="sm" onClick={() => setDevOpen((v) => !v)}>
+            {devOpen ? "收起工具" : "展开工具"}
           </Button>
         }
       >
-        <div className="row">
-          <Field label="store_id">
-            <TInput mono value={directoryId} placeholder="store_…" onChange={(e) => setDirectoryId(e.target.value)} />
-          </Field>
-          <Button size="sm" onClick={getDirectoryStore}>
-            查看条目
-          </Button>
-        </div>
-        <Field label="清单信封 JSON" hint="对端 GET /api/v1/store/manifest 的响应体（manifest_b64/signature_b64/public_key/key_id）">
-          <TextArea rows={3} className="mono" value={manifestJson} onChange={(e) => setManifestJson(e.target.value)} />
-        </Field>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Button size="sm" onClick={ingestManifest}>
-            摄入清单
-          </Button>
-        </div>
-        <Table
-          rows={directoryRows}
-          empty="（目录为空）"
-          cols={[
-            { label: "store_id", render: (s) => <span className="mono">{short(s.store_id, 12, 4)}</span> },
-            { label: "名称", render: (s) => s.name },
-            { label: "currency", render: (s) => s.currency },
-            { label: "商品数", num: true, render: (s) => fmtInt(s.product_count) },
-            { label: "公钥", render: (s) => <span className="mono">{short(s.public_key, 10, 6)}</span> },
-            { label: "更新", render: (s) => ago(s.updated_at_ms) },
-          ]}
-        />
+        {!devOpen ? <p className="hint">已收起。展开后可运行匿名报价/订单演练、摄入联邦清单、检查账本哈希链。</p> : null}
       </Section>
 
-      <Section
-        title="平台账本（内部记账）"
-        note="整数分复式记账 · 追加写 + 哈希链；不是法币银行结算"
-        actions={
-          <Button size="sm" onClick={loadLedger}>
-            刷新账本
-          </Button>
-        }
-      >
-        {ledgerSummary ? (
-          <div className="row" style={{ gap: 16, flexWrap: "wrap" }}>
-            <Chip tone="i">{"流水 " + fmtInt(ledgerSummary.transactions)}</Chip>
-            <Chip tone="i">{"钱包 " + fmtInt(ledgerSummary.wallets)}</Chip>
-            <Chip tone={ledgerSummary.balanced ? "g" : "w"}>
-              {"借贷平衡 " + (ledgerSummary.balanced ? "是" : "否")}
-            </Chip>
-            <Chip tone={ledgerSummary.chain_valid ? "g" : "w"}>
-              {"哈希链 " + (ledgerSummary.chain_valid ? "完整" : "断裂")}
-            </Chip>
-          </div>
-        ) : (
-          <p className="hint">刷新后显示摘要；COMMERCIAL_BILLING=0 时订单不写账本。</p>
-        )}
-        <div className="grid2" style={{ marginTop: 10 }}>
-          <Field label="wallet_id" hint="例如 quota:pw_agent_demo_01">
-            <TInput mono value={walletId} onChange={(e) => setWalletId(e.target.value)} />
-          </Field>
-          <Field label="owner / currency">
-            <div className="row">
-              <TInput value={walletOwner} placeholder="owner" style={{ flex: 1 }} onChange={(e) => setWalletOwner(e.target.value)} />
-              <TInput mono className="mini" value={walletCurrency} onChange={(e) => setWalletCurrency(e.target.value)} />
+      {devOpen ? (
+        <>
+          <Section
+            title="店铺概览（只读）"
+            note="以买家视角读取本店对外公开的数据：身份公钥、在售目录、签名清单信封；只读，不写库。"
+          >
+            <div className="row" style={{ flexWrap: "wrap" }}>
+              {OVERVIEW_SOURCES.map((src) => (
+                <Button key={src.key} size="sm" onClick={() => loadOverview(src.key, src.label)}>
+                  {src.label}
+                </Button>
+              ))}
             </div>
-          </Field>
-          <Field label="grant amount_minor / idempotency_key">
-            <div className="row">
-              <TInput mono type="number" value={grantAmount} style={{ flex: 1 }} onChange={(e) => setGrantAmount(e.target.value)} />
-              <TInput mono value={grantKey} placeholder="grant:demo-1" style={{ flex: 1 }} onChange={(e) => setGrantKey(e.target.value)} />
-            </div>
-          </Field>
-          <Field label="txn_id">
-            <div className="row">
-              <TInput mono value={txnId} placeholder="txn_…" style={{ flex: 1 }} onChange={(e) => setTxnId(e.target.value)} />
-              <Button size="sm" onClick={readEntries}>
-                分录
-              </Button>
-            </div>
-          </Field>
-        </div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <Button size="sm" onClick={createWallet}>
-            创建钱包
-          </Button>
-          <Button size="sm" onClick={grantQuota}>
-            发放额度
-          </Button>
-        </div>
-        <Table
-          rows={wallets}
-          empty="（还没有钱包）"
-          cols={[
-            { label: "wallet_id", render: (w) => <span className="mono">{short(w.wallet_id, 16, 4)}</span> },
-            { label: "owner", render: (w) => w.owner },
-            { label: "currency", render: (w) => w.currency },
-            { label: "可用(分)", num: true, render: (w) => fmtInt(w.available_minor) },
-            { label: "冻结(分)", num: true, render: (w) => fmtInt(w.reserved_minor) },
-          ]}
-        />
-        <Table
-          rows={txns}
-          empty="（还没有流水）"
-          cols={[
-            { label: "txn_id", render: (t) => <span className="mono">{short(t.txn_id, 12, 4)}</span> },
-            { label: "kind", render: (t) => <Chip tone="i">{t.kind}</Chip> },
-            { label: "wallet", render: (t) => <span className="mono">{short(t.wallet_id, 14, 4)}</span> },
-            { label: "金额(分)", num: true, render: (t) => fmtInt(t.amount_minor) },
-            { label: "幂等键", render: (t) => <span className="mono">{t.idempotency_key}</span> },
-            { label: "时间", render: (t) => ago(t.created_at_ms) },
-          ]}
-        />
-      </Section>
+            {OVERVIEW_SOURCES.some((src) => overview[src.key]) ? (
+              <div className="grid2" style={{ marginTop: 10 }}>
+                {OVERVIEW_SOURCES.filter((src) => overview[src.key]).map((src) => (
+                  <Field key={src.key} label={src.label + "（" + src.hint + "）"}>
+                    <TextArea rows={5} className="mono" readOnly value={overview[src.key]} />
+                  </Field>
+                ))}
+              </div>
+            ) : (
+              <p className="hint">点上方按钮读取；结果只显示在当前页面。</p>
+            )}
+          </Section>
 
-      <Section title="最近响应" note="每次操作的结果按时间倒序保留">
+          <Section title="买家链路演练" note="匿名 pairwise_uid：报价 → 签名订单 → 领取交付，全程无注册">
+            <div className="grid2">
+              <Field label="pairwise_uid">
+                <TInput mono value={pairwise} onChange={(e) => setPairwise(e.target.value)} />
+              </Field>
+              <Field label="sku / 数量">
+                <div className="row">
+                  <TInput mono value={quoteSku} style={{ flex: 1 }} onChange={(e) => setQuoteSku(e.target.value)} />
+                  <TInput mono type="number" className="mini" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+                </div>
+              </Field>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <Button variant="filled" onClick={makeQuote}>创建报价</Button>
+              <Button size="sm" onClick={submitOrder}>提交订单</Button>
+              <Button size="sm" onClick={buyerOrder}>买家查单</Button>
+              <Button size="sm" onClick={pullDelivery}>领取交付</Button>
+              <Button size="sm" onClick={submitAddress}>提交地址</Button>
+              <Button size="sm" onClick={simulateCallback}>模拟支付回调</Button>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <Field label="新时段 start_at_ms" hint="改期到哪个网格时段">
+                <TInput mono type="number" value={reschedStart} onChange={(e) => setReschedStart(e.target.value)} />
+              </Field>
+              <Button size="sm" onClick={rescheduleOrder}>改期</Button>
+              <Button size="sm" onClick={cancelBookingOrder}>取消预约</Button>
+              <Button size="sm" onClick={payGiftCard}>礼品卡支付</Button>
+              <Button size="sm" onClick={pullNotifications}>拉取通知</Button>
+            </div>
+            {quote ? (
+              <p className="hint">
+                报价 <span className="mono">{quote.quote_id}</span> · 总额 {yuan(quote.total_minor)} {quote.currency} ·
+                <span className="mono"> {short(quote.store?.store_id || "", 12, 4)}</span>
+              </p>
+            ) : null}
+            <Field label="quote payload_b64 / signature_b64 / approval_token" hint="创建报价后自动填入；也可手工粘贴">
+              <TextArea rows={2} className="mono" value={buyPayload} onChange={(e) => setBuyPayload(e.target.value)} />
+            </Field>
+            <TextArea rows={2} className="mono" value={buySignature} onChange={(e) => setBuySignature(e.target.value)} />
+            <TInput mono value={buyToken} placeholder="pxst1.…" onChange={(e) => setBuyToken(e.target.value)} />
+            <Field label="order_id">
+              <TInput mono value={buyOrderId} placeholder="提交订单后自动填入" onChange={(e) => setBuyOrderId(e.target.value)} />
+            </Field>
+            <Field label="MCP 请求 JSON" hint="JSON-RPC 2.0：initialize / tools/list / tools/call">
+              <TextArea rows={2} className="mono" value={mcpCall} onChange={(e) => setMcpCall(e.target.value)} />
+            </Field>
+            <div className="row" style={{ marginTop: 8 }}>
+              <Button size="sm" onClick={mcpSend}>MCP 调用</Button>
+            </div>
+          </Section>
+
+          <Section
+            title="联邦目录"
+            note="只收录签名公开摘要：无订单、无资金、无买家身份"
+            actions={<Button size="sm" onClick={loadDirectory}>刷新</Button>}
+          >
+            <div className="row">
+              <Field label="store_id">
+                <TInput mono value={directoryId} placeholder="store_…" onChange={(e) => setDirectoryId(e.target.value)} />
+              </Field>
+              <Button size="sm" onClick={getDirectoryStore}>查看条目</Button>
+            </div>
+            <Field label="清单信封 JSON" hint="对端 GET /api/v1/store/manifest 的响应体（manifest_b64/signature_b64/public_key/key_id）">
+              <TextArea rows={3} className="mono" value={manifestJson} onChange={(e) => setManifestJson(e.target.value)} />
+            </Field>
+            <div className="row" style={{ marginTop: 8 }}>
+              <Button size="sm" onClick={ingestManifest}>摄入清单</Button>
+            </div>
+            <Table
+              rows={directoryRows}
+              empty="（目录为空）"
+              cols={[
+                { label: "store_id", render: (s) => <span className="mono">{short(s.store_id, 12, 4)}</span> },
+                { label: "名称", render: (s) => s.name },
+                { label: "currency", render: (s) => s.currency },
+                { label: "商品数", num: true, render: (s) => fmtInt(s.product_count) },
+                { label: "公钥", render: (s) => <span className="mono">{short(s.public_key, 10, 6)}</span> },
+                { label: "更新", render: (s) => ago(s.updated_at_ms) },
+              ]}
+            />
+          </Section>
+
+          <Section
+            title="平台账本（内部记账）"
+            note="整数分复式记账 · 追加写 + 哈希链；不是法币银行结算"
+            actions={<Button size="sm" onClick={loadLedger}>刷新账本</Button>}
+          >
+            {ledgerSummary ? (
+              <div className="row" style={{ gap: 16, flexWrap: "wrap" }}>
+                <Chip tone="i">{"流水 " + fmtInt(ledgerSummary.transactions)}</Chip>
+                <Chip tone="i">{"钱包 " + fmtInt(ledgerSummary.wallets)}</Chip>
+                <Chip tone={ledgerSummary.balanced ? "g" : "w"}>
+                  {"借贷平衡 " + (ledgerSummary.balanced ? "是" : "否")}
+                </Chip>
+                <Chip tone={ledgerSummary.chain_valid ? "g" : "w"}>
+                  {"哈希链 " + (ledgerSummary.chain_valid ? "完整" : "断裂")}
+                </Chip>
+              </div>
+            ) : (
+              <p className="hint">刷新后显示摘要；COMMERCIAL_BILLING=0 时订单不写账本。</p>
+            )}
+            <div className="grid2" style={{ marginTop: 10 }}>
+              <Field label="wallet_id" hint="例如 quota:pw_agent_demo_01">
+                <TInput mono value={walletId} onChange={(e) => setWalletId(e.target.value)} />
+              </Field>
+              <Field label="owner / currency">
+                <div className="row">
+                  <TInput value={walletOwner} placeholder="owner" style={{ flex: 1 }} onChange={(e) => setWalletOwner(e.target.value)} />
+                  <TInput mono className="mini" value={walletCurrency} onChange={(e) => setWalletCurrency(e.target.value)} />
+                </div>
+              </Field>
+              <Field label="grant amount_minor / idempotency_key">
+                <div className="row">
+                  <TInput mono type="number" value={grantAmount} style={{ flex: 1 }} onChange={(e) => setGrantAmount(e.target.value)} />
+                  <TInput mono value={grantKey} placeholder="grant:demo-1" style={{ flex: 1 }} onChange={(e) => setGrantKey(e.target.value)} />
+                </div>
+              </Field>
+              <Field label="txn_id">
+                <div className="row">
+                  <TInput mono value={txnId} placeholder="txn_…" style={{ flex: 1 }} onChange={(e) => setTxnId(e.target.value)} />
+                  <Button size="sm" onClick={readEntries}>分录</Button>
+                </div>
+              </Field>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <Button size="sm" onClick={createWallet}>创建钱包</Button>
+              <Button size="sm" onClick={grantQuota}>发放额度</Button>
+            </div>
+            <Table
+              rows={wallets}
+              empty="（还没有钱包）"
+              cols={[
+                { label: "wallet_id", render: (w) => <span className="mono">{short(w.wallet_id, 16, 4)}</span> },
+                { label: "owner", render: (w) => w.owner },
+                { label: "currency", render: (w) => w.currency },
+                { label: "可用(分)", num: true, render: (w) => fmtInt(w.available_minor) },
+                { label: "冻结(分)", num: true, render: (w) => fmtInt(w.reserved_minor) },
+              ]}
+            />
+            <Table
+              rows={txns}
+              empty="（还没有流水）"
+              cols={[
+                { label: "txn_id", render: (t) => <span className="mono">{short(t.txn_id, 12, 4)}</span> },
+                { label: "kind", render: (t) => <Chip tone="i">{t.kind}</Chip> },
+                { label: "wallet", render: (t) => <span className="mono">{short(t.wallet_id, 14, 4)}</span> },
+                { label: "金额(分)", num: true, render: (t) => fmtInt(t.amount_minor) },
+                { label: "幂等键", render: (t) => <span className="mono">{t.idempotency_key}</span> },
+                { label: "时间", render: (t) => ago(t.created_at_ms) },
+              ]}
+            />
+          </Section>
+        </>
+      ) : null}
+
+      <Section title="最近响应" note="每次操作的结果按时间倒序保留（首屏加载不记录）">
         {out.length === 0 ? (
           <p className="hint">（还没有操作）</p>
         ) : (
           out.map((item, i) => <ResultBox key={out.length - i} title={item.title} payload={item.payload} />)
         )}
       </Section>
+
+      <Dialog
+        open={action !== null}
+        onOpenChange={(open) => { if (!open) closeAction(); }}
+        title={dialogTitle}
+        actions={dialogActions}
+      >
+        {error ? <ErrorNote error={error} /> : null}
+        {dialogBody}
+      </Dialog>
+
+      <Dialog
+        open={claimShow !== null}
+        onOpenChange={(open) => { if (!open) setClaimShow(null); }}
+        title="礼品卡兑换密钥（仅此一次）"
+        description={"订单 " + (claimShow?.orderId || "") + " · 请立即复制并发送给买家"}
+        actions={
+          <>
+            <Button onClick={() => claimShow && copyToClipboard(claimShow.secret, "兑换密钥")}>复制密钥</Button>
+            <Button variant="filled" onClick={() => setClaimShow(null)}>我已保存，关闭</Button>
+          </>
+        }
+      >
+        <div
+          className="mono"
+          style={{
+            padding: "14px 16px",
+            borderRadius: 12,
+            background: "rgba(255, 196, 84, 0.22)",
+            border: "1px solid rgba(255, 196, 84, 0.55)",
+            wordBreak: "break-all",
+            userSelect: "all",
+            fontSize: 14,
+          }}
+        >
+          {claimShow?.secret}
+        </div>
+        <p className="hint">
+          关闭后商家端无法再次查看；买家可用自己的 pairwise_uid 走订单交付通道领取。
+          礼品卡余额只在本店消费，不跨店、不兑法币。
+        </p>
+      </Dialog>
     </>
   );
 }

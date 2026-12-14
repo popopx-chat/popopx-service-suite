@@ -3778,6 +3778,28 @@ class Gateway:
         status = "sent" if delivered else ("queued" if queued else "failed")
         self.notify.mark(event_key, status, {"card": card_state})
 
+    async def push_store_progress(self, kind: str, order: Dict[str, Any],
+                                  *, gift_card: bool = False) -> None:
+        """Best-effort chat notice for a store order whose buyer is a bound follower.
+
+        The store node's caller identity is the anonymous ``pairwise_uid``; a
+        buyer reaches the store from the chat window, so when that uid carries
+        a `biz_contact_bindings` row the transition can land in the same
+        conversation. No binding means no message — guessing a recipient is
+        worse than not sending, and the buyer still has the pull queue.
+        """
+        try:
+            pairwise = str(order.get("pairwise_uid") or "")
+            binding = self.notify.binding_for_pairwise(pairwise) if pairwise else None
+            if binding is None:
+                return
+            text = store_progress_text(kind, order, gift_card=gift_card)
+            if text:
+                await self.eco.send_frame_outcome(int(binding["contact_id"]), text)
+        except Exception:  # noqa: BLE001 — a chat notice must not fail the action
+            LOG.warning("store progress push failed for %s",
+                        order.get("order_id"), exc_info=True)
+
     async def _notify_reminder_loop(self) -> None:
         """Every minute: booking reminders inside the window (bridge-gated)."""
         while not self.stop_event.is_set():
@@ -4195,6 +4217,36 @@ def qr_svg_for_link(link: str) -> str:
     qr.make(fit=True)
     rendered = qr.make_image().to_string()
     return rendered.decode("utf-8") if isinstance(rendered, (bytes, bytearray)) else str(rendered)
+
+
+def store_progress_text(kind: str, order: Dict[str, Any], *, gift_card: bool = False) -> str:
+    """One zh line for a store-order transition, or "" when there is nothing to say.
+
+    The text never carries delivery material (license keys, claim secrets):
+    those stay behind the buyer's own pull, both here and in the store node's
+    notification payloads.
+    """
+    order_id = str(order.get("order_id") or "")
+    try:
+        amount = int(order.get("total_minor"))
+    except (TypeError, ValueError):
+        amount = -1
+    currency = str(order.get("currency") or "")
+    formatted = ("%d.%02d %s" % (amount // 100, amount % 100, currency)) if amount >= 0 else ""
+    if kind == "paid":
+        return ("店铺订单 %s 支付已确认（%s），商家将尽快处理。" % (order_id, formatted)
+                if formatted else "店铺订单 %s 支付已确认，商家将尽快处理。" % order_id)
+    if kind == "fulfilled":
+        if gift_card:
+            return ("店铺订单 %s 已交付：礼品卡已发放，兑换密钥请在本店铺的"
+                    "订单详情中查看。" % order_id)
+        return "店铺订单 %s 已交付，交付内容请在本店铺的订单详情中查看。" % order_id
+    if kind == "refunded":
+        return ("店铺订单 %s 已退款（%s）。" % (order_id, formatted)
+                if formatted else "店铺订单 %s 已退款。" % order_id)
+    if kind == "cancelled":
+        return "店铺订单 %s 已取消。" % order_id
+    return ""
 
 
 def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = None) -> Any:
@@ -6656,26 +6708,39 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         payment_ref = str(body.get("payment_ref") or "").strip()
         if not payment_ref:
             raise bad_request("payment_ref_required", "pass the provider's payment reference")
-        return {"ok": True, **gw.trading.record_payment(
-            order_id, payment_ref=payment_ref, provider=str(body.get("provider") or "admin"))}
+        result = gw.trading.record_payment(
+            order_id, payment_ref=payment_ref, provider=str(body.get("provider") or "admin"))
+        if not result.get("idempotent"):
+            await gw.push_store_progress("paid", result["order"])
+        return {"ok": True, **result}
 
     @app.post("/api/v1/store/admin/orders/{order_id}/fulfill")
     async def store_admin_order_fulfill(order_id: str, request: Request) -> Dict[str, Any]:
         admin_required(request)
         body = await json_body(request)
         delivery = body.get("delivery") if isinstance(body.get("delivery"), dict) else body
-        return {"ok": True, **gw.trading.fulfill(order_id, delivery)}
+        result = gw.trading.fulfill(order_id, delivery)
+        if not result.get("idempotent"):
+            gift_card = str(result["order"].get("fulfillment") or "") == "gift_card"
+            await gw.push_store_progress("fulfilled", result["order"], gift_card=gift_card)
+        return {"ok": True, **result}
 
     @app.post("/api/v1/store/admin/orders/{order_id}/refund")
     async def store_admin_order_refund(order_id: str, request: Request) -> Dict[str, Any]:
         admin_required(request)
         body = await json_body(request)
-        return {"ok": True, **gw.trading.refund(order_id, reason=str(body.get("reason") or ""))}
+        result = gw.trading.refund(order_id, reason=str(body.get("reason") or ""))
+        if not result.get("idempotent"):
+            await gw.push_store_progress("refunded", result["order"])
+        return {"ok": True, **result}
 
     @app.post("/api/v1/store/admin/orders/{order_id}/cancel")
     async def store_admin_order_cancel(order_id: str, request: Request) -> Dict[str, Any]:
         admin_required(request)
-        return {"ok": True, **gw.trading.cancel(order_id)}
+        result = gw.trading.cancel(order_id)
+        if not result.get("idempotent"):
+            await gw.push_store_progress("cancelled", result["order"])
+        return {"ok": True, **result}
 
     @app.get("/api/v1/store/admin/products/{product_id}/schedule")
     async def store_admin_product_schedule(product_id: str, request: Request) -> Dict[str, Any]:

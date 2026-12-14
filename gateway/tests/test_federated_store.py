@@ -20,6 +20,10 @@ and the store engine at once.
 * **E2E C** — a tampered quote amount, an expired quote, a refund (inventory
   restored, ledger reversed, second refund idempotent) and a cancelled order
   that refuses settlement.
+* **E2E D** — every merchant-side transition (settle, fulfil, refund, cancel)
+  lands in the buyer's one-shot notification queue without delivery material,
+  and when the buyer's uid carries a business chat binding the same progress
+  also reaches that conversation through the outbox.
 
 No consumer account exists to create: the only caller identity in this file is
 the uid the caller itself picks.
@@ -501,3 +505,77 @@ def test_the_admin_store_routes_require_the_token_and_the_public_ones_do_not(nod
     assert _ok(_call(a, "GET", "/api/v1/store/catalog"))["store"]["status"] == "open"
     assert _ok(_call(a, "POST", "/api/v1/store/quote", body={
         "sku": "copy-1", "pairwise_uid": PAIRWISE}))["quote_id"].startswith("qte_")
+
+
+# ── E2E D: buyer progress rows and the bound-follower chat push ────────────
+
+
+def test_e2e_d_settle_fulfil_refund_lands_in_the_buyer_queue(nodes):
+    b = nodes["b"]
+    _, paid = _order_and_pay(b, payment_ref="sandbox:queue-1")
+    order_id = paid["order_id"]
+
+    notes = _ok(_call(b, "GET", "/api/v1/store/notifications",
+                      params={"pairwise_uid": PAIRWISE}))["notifications"]
+    assert [note["kind"] for note in notes] == ["order_paid"]
+    assert notes[0]["payload"]["status"] == "paid"
+    assert notes[0]["payload"]["total_minor"] == 450
+
+    # An idempotent replay (same payment_ref) enqueues nothing new.
+    _ok(_call(b, "POST", "/api/v1/store/admin/orders/%s/pay" % order_id,
+              headers=b["root"], body={"payment_ref": "sandbox:queue-1"}))
+    assert _ok(_call(b, "GET", "/api/v1/store/notifications",
+                     params={"pairwise_uid": PAIRWISE}))["notifications"] == []
+
+    fulfilled = _ok(_call(b, "POST", "/api/v1/store/admin/orders/%s/fulfill" % order_id,
+                          headers=b["root"], body={"delivery": {"license_key": "POPX-Q-1"}}))
+    assert fulfilled["delivery"] == {"license_key": "POPX-Q-1"}
+    refunded = _ok(_call(b, "POST", "/api/v1/store/admin/orders/%s/refund" % order_id,
+                         headers=b["root"], body={"reason": "buyer_request"}))
+    assert refunded["order"]["status"] == "refunded"
+
+    notes = _ok(_call(b, "GET", "/api/v1/store/notifications",
+                      params={"pairwise_uid": PAIRWISE}))["notifications"]
+    by_kind = {note["kind"]: note["payload"] for note in notes}
+    assert sorted(by_kind) == ["order_fulfilled", "order_refunded"]
+    assert by_kind["order_fulfilled"]["fulfillment"] == "digital"
+    assert by_kind["order_refunded"]["amount_minor"] == 450
+    # Progress rows never carry delivery material.
+    assert "license_key" not in json.dumps(by_kind)
+    assert "claim_secret" not in json.dumps(by_kind)
+
+
+def test_e2e_d_only_a_bound_follower_hears_the_progress_over_chat(nodes):
+    b = nodes["b"]
+    gw = b["gateway"]
+
+    # Unbound: the queue speaks, the chat stays silent.
+    _order_and_pay(b, payment_ref="sandbox:unbound-1")
+    assert (gw.db.scalar("SELECT COUNT(*) FROM outbox") or 0) == 0
+
+    # Bind the buyer's pairwise uid the way the business redeem hook does.
+    with gw.db.transaction():
+        gw.db.execute(
+            "INSERT INTO contacts (contact_id, pairwise_uid, local_display_name,"
+            " first_seen_ms, last_seen_ms) VALUES (4242, ?, 'Store Buyer', 1, 1)",
+            (PAIRWISE,))
+    gw.notify.record_issued("tk_store_1", "mch_store", 4242)
+    gw.notify.on_redeemed("tk_store_1", PAIRWISE, "mch_store")
+
+    _, paid = _order_and_pay(b, payment_ref="sandbox:bound-1")
+    order_id = paid["order_id"]
+    _ok(_call(b, "POST", "/api/v1/store/admin/orders/%s/fulfill" % order_id,
+              headers=b["root"], body={"delivery": {"license_key": "POPX-CHAT-1"}}))
+    _ok(_call(b, "POST", "/api/v1/store/admin/orders/%s/refund" % order_id,
+              headers=b["root"], body={}))
+    pending = _ok(_submit(b, _quote(b)))["order"]
+    _ok(_call(b, "POST", "/api/v1/store/admin/orders/%s/cancel" % pending["order_id"],
+              headers=b["root"]))
+
+    frames = gw.db.query("SELECT * FROM outbox WHERE contact_id = 4242 ORDER BY id")
+    bodies = [str(frame["body"]) for frame in frames]
+    assert len(bodies) == 4
+    assert "支付已确认" in bodies[0] and order_id in bodies[0]
+    assert "已交付" in bodies[1] and "POPX-CHAT-1" not in bodies[1]
+    assert "已退款" in bodies[2]
+    assert "已取消" in bodies[3] and pending["order_id"] in bodies[3]
