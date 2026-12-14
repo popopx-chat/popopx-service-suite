@@ -792,6 +792,12 @@ class Config:
     #: empty ``NODE_*`` key must block the vault, not fall through to it.
     explicit_keys: FrozenSet[str] = field(default_factory=frozenset)
     warnings: List[str] = field(default_factory=list)
+    #: Zero-IP-Retention privacy mode. On (the default), the outermost ASGI
+    #: layer overwrites ``scope["client"]`` with ``("0.0.0.0", 0)`` and strips
+    #: every source-address request header before a route, logger, rate
+    #: limiter or audit write can observe them; off keeps the historical
+    #: peer-address behavior byte-for-byte.
+    privacy_no_ip_log: bool = True
     #: Recorded by the browser setup wizard (``/setup``). The gateway itself
     #: does not dial cloudflared or BTCPay from these; they exist so one
     #: wizard run leaves a complete, auditable ``.env`` and the access layer
@@ -811,7 +817,7 @@ class Config:
     def redacted_summary(self) -> str:
         """One line for the boot banner. No secret appears in it, ever."""
         return (
-            "env=%s node=%s listen=%s:%d public=%s db=%s plugins=%s billing=%s proxied=%s"
+            "env=%s node=%s listen=%s:%d public=%s db=%s plugins=%s billing=%s proxied=%s privacy=%s"
             % (
                 self.environment,
                 self.node.ws_url,
@@ -822,6 +828,7 @@ class Config:
                 ",".join(self.plugins.enabled) or "(none)",
                 "voucher-required" if self.billing.require_voucher else "open",
                 str(len(self.trusted_proxies)),
+                "no-ip" if self.privacy_no_ip_log else "legacy-ip",
             )
         )
 
@@ -1060,6 +1067,7 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         web3_solana_rpc_url=_as_url(source, _ENV_PREFIX + "WEB3_SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com", ["http", "https"]),
         web3_poll_interval_seconds=_as_int(source, _ENV_PREFIX + "WEB3_POLL_INTERVAL_SECONDS", 30, minimum=5),
         catalog_local_writes=_as_bool(source, _ENV_PREFIX + "CATALOG_LOCAL_WRITES", True),
+        privacy_no_ip_log=_as_bool(source, _ENV_PREFIX + "PRIVACY_NO_IP_LOG", True),
         booking_webhook_url=_as_url(source, _ENV_PREFIX + "BOOKING_WEBHOOK_URL", "", ["http", "https"]),
         booking_webhook_secret=_as_str(source, _ENV_PREFIX + "BOOKING_WEBHOOK_SECRET"),
         connector_allowed_domains=_as_host_list(source, _ENV_PREFIX + "CONNECTOR_ALLOWED_DOMAINS"),
@@ -1616,6 +1624,16 @@ def self_test() -> List[str]:
     # ── 9b. the catalog and the booking adapter ─────────────────────────────
     check("catalog_registration_writes_default_to_local_only", three_lines.catalog_local_writes is True)
     check("the_catalog_local_write_rule_can_be_relaxed_explicitly", load({"POPOPX_CATALOG_LOCAL_WRITES": "0"}).catalog_local_writes is False)
+
+    # ── 9c. zero-IP-retention privacy mode ──────────────────────────────────
+    check("the_privacy_mode_is_on_by_default", three_lines.privacy_no_ip_log is True)
+    check("the_privacy_mode_reads_an_explicit_off", load({"POPOPX_PRIVACY_NO_IP_LOG": "0"}).privacy_no_ip_log is False)
+    check("the_privacy_mode_reads_an_explicit_on", load({"POPOPX_PRIVACY_NO_IP_LOG": "yes"}).privacy_no_ip_log is True)
+    check("an_unreadable_privacy_flag_is_refused",
+          "POPOPX_PRIVACY_NO_IP_LOG" in refusal("POPOPX_PRIVACY_NO_IP_LOG", lambda: load({"POPOPX_PRIVACY_NO_IP_LOG": "banana"})))
+    check("the_boot_banner_names_the_privacy_posture",
+          "privacy=no-ip" in banner
+          and "privacy=legacy-ip" in load({"POPOPX_PRIVACY_NO_IP_LOG": "0"}).redacted_summary())
     check("the_booking_webhook_is_disabled_by_default",
           three_lines.booking_webhook_url == "" and three_lines.booking_webhook_secret == "")
     check("a_booking_webhook_url_without_its_secret_is_refused",

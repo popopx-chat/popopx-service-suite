@@ -4,6 +4,7 @@ import { call, errorMessage } from "../api";
 import { Check } from "../controls";
 import { PLUGINS, PLUGIN_ENV, fuseOf } from "../plugins";
 import { useConsole } from "../store";
+import { TunnelGuide, type GuideLang } from "../tunnel-guide";
 import { Chip, ErrorNote, Field, PanelHead, ResultBox, Section, Table, TextArea } from "../ui";
 
 interface ResultRow {
@@ -92,8 +93,61 @@ export function SettingsPanel() {
         ))}
       </Section>
 
+      <GatewayPrivacy />
+
       <PluginOverview />
     </>
+  );
+}
+
+function GatewayPrivacy() {
+  const [lang, setLang] = useState<GuideLang>("zh");
+  const [privacy, setPrivacy] = useState<boolean | null>(null);
+  const [port, setPort] = useState(8787);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    call("diagnostics")
+      .then((r) => {
+        const cfg = (r && r.config) || {};
+        setPrivacy(!!cfg.privacy_no_ip_log);
+        if (cfg.gateway_port) setPort(Number(cfg.gateway_port));
+      })
+      .catch(setError);
+  }, []);
+
+  return (
+    <Section
+      title="网关与隐私"
+      note="零 IP 留存隐私模式 · Cloudflare Tunnel 零公网 IP 双向隐身"
+      actions={
+        <div className="row">
+          <Button size="sm" variant={lang === "zh" ? "filled" : undefined} onClick={() => setLang("zh")}>
+            中文
+          </Button>
+          <Button size="sm" variant={lang === "en" ? "filled" : undefined} onClick={() => setLang("en")}>
+            EN
+          </Button>
+        </div>
+      }
+    >
+      {error ? <ErrorNote error={error} /> : null}
+      <div className="row" style={{ marginBottom: 6 }}>
+        <span className="field-label">零 IP 留存隐私模式（POPOPX_PRIVACY_NO_IP_LOG）</span>
+        {privacy === null ? (
+          <Chip tone="b">读取中</Chip>
+        ) : privacy ? (
+          <Chip tone="g">已启用 · 访问者 IP 已抹除</Chip>
+        ) : (
+          <Chip tone="w">已停用 · 保留真实 IP</Chip>
+        )}
+      </div>
+      <p className="hint">
+        切换入口在 .env（或在 /setup 向导中勾选），改动需重启网关后生效。启用后路由、日志、限流、审计与异常记录只见{" "}
+        <span className="mono">0.0.0.0</span> / <span className="mono">redacted</span>。
+      </p>
+      <TunnelGuide lang={lang} port={port} />
+    </Section>
   );
 }
 

@@ -109,6 +109,7 @@ except ImportError:  # pragma: no cover — the wheels-less self-test path
 
 from app import admin_auth
 from app import setup_mode
+from app.privacy_mode import PrivacyNoIpMiddleware, SCOPE_LOOPBACK_KEY, SCOPE_REDACTED_KEY
 from app.agent_bridge import (
     AgentBridge,
     InboundCallback,
@@ -4424,6 +4425,14 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     # the security headers, including the 401/403 bodies the gate writes.
     app.add_middleware(HostOriginMiddleware, config=cfg)
 
+    # And this one last of all, so it is the *outermost* layer: with the
+    # zero-IP-retention switch on (`POPOPX_PRIVACY_NO_IP_LOG`, default on),
+    # the peer address is overwritten and every source-IP header is stripped
+    # in the scope itself — before admin_gate, the body limits, any route,
+    # logger, rate limiter, audit write or exception record can observe them.
+    # Off keeps the historical behavior untouched.
+    app.add_middleware(PrivacyNoIpMiddleware, enabled=bool(cfg.privacy_no_ip_log))
+
     # ── public surface ──────────────────────────────────────────────────────
 
     @app.get("/healthz")
@@ -5779,6 +5788,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 "gateway_port": gw.config.gateway_port,
                 "node_ws_url": gw.config.node.ws_url,
                 "public_base_url": gw.config.public_base_url,
+                "privacy_no_ip_log": bool(gw.config.privacy_no_ip_log),
                 "plugins": {spec.toggle: bool(getattr(gw.config.plugins, spec.toggle)) for spec in PLUGIN_SPEC},
                 "warnings": list(getattr(gw.config, "warnings", []) or []),
             },
@@ -5796,8 +5806,17 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     def catalog_local_only(request: Request) -> None:
         if not gw.config.catalog_local_writes:
             return
-        host = request.client.host if request.client else ""
-        if not is_loopback_host(host):
+        scope = request.scope
+        if scope.get(SCOPE_REDACTED_KEY):
+            # Privacy mode erased the peer address; the decision rests on the
+            # loopback fact captured before redaction, never on the 0.0.0.0
+            # placeholder (which would read as "not local" and break the
+            # documented default of loopback-only catalog writes).
+            local = bool(scope.get(SCOPE_LOOPBACK_KEY))
+        else:
+            host = request.client.host if request.client else ""
+            local = is_loopback_host(host)
+        if not local:
             raise GatewayError(
                 403,
                 "local_writes_only",
@@ -10562,6 +10581,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "updater.manager",
     "app.bootstrap",
     "app.setup_mode",
+    "app.privacy_mode",
     "business.signing",
     "business.cards",
     "business.consents",

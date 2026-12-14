@@ -357,6 +357,18 @@ def build_overrides(
     # the operator's own .env already names a database.
     overrides[ENV_PREFIX + "DB_PATH"] = existing_db or "data/gateway.db"
 
+    # Zero-IP-Retention privacy mode: on unless the request says otherwise.
+    # The wizard page sends a JSON boolean; anything else is a caller bug and
+    # is refused rather than coerced into a surprising posture.
+    privacy = payload.get("privacy_no_ip_log", True)
+    if not isinstance(privacy, bool):
+        raise SetupError(
+            "invalid_privacy_no_ip_log",
+            400,
+            "privacy_no_ip_log must be the JSON boolean true or false",
+        )
+    overrides[ENV_PREFIX + "PRIVACY_NO_IP_LOG"] = "true" if privacy else "false"
+
     if mode == "public_domain":
         origin = _https_origin(_clean_str(payload, "public_url"), "public_url")
         overrides.update(
@@ -481,6 +493,7 @@ def build_overrides(
         "public_base_url": overrides[ENV_PREFIX + "PUBLIC_BASE_URL"],
         "admin_token": admin_token,
         "generated_admin_token": not keep_token,
+        "privacy_no_ip_log": privacy,
     }
 
 
@@ -659,6 +672,9 @@ def status_payload(
         "probes": dict(probes),
         "modes": list(MODES),
         "state_file": STATE_FILENAME,
+        # The recommended posture, pre-checked by the wizard: source IPs are
+        # erased at the outermost ASGI layer unless the operator opts out.
+        "privacy_no_ip_log": True,
     }
 
 
@@ -778,6 +794,29 @@ def self_test() -> List[str]:
         assert ov[ENV_PREFIX + "ENV"] == "production"
         checks.append("public_domain_generates_a_64_hex_admin_token")
         assert len(base["admin_token"]) == 64 and base["generated_admin_token"]
+        checks.append("the_privacy_mode_defaults_on_and_lands_in_the_overrides")
+        assert base["privacy_no_ip_log"] is True
+        assert ov[ENV_PREFIX + "PRIVACY_NO_IP_LOG"] == "true"
+        legacy = build_overrides(
+            {"mode": "lan", "privacy_no_ip_log": False},
+            existing={},
+            lan_address="192.0.2.7",
+            gateway_port=8787,
+        )
+        checks.append("an_explicit_privacy_opt_out_is_written_as_false")
+        assert legacy["overrides"][ENV_PREFIX + "PRIVACY_NO_IP_LOG"] == "false"
+        assert legacy["privacy_no_ip_log"] is False
+        try:
+            build_overrides(
+                {"mode": "lan", "privacy_no_ip_log": "yes"},
+                existing={},
+                lan_address="192.0.2.7",
+                gateway_port=8787,
+            )
+            raise AssertionError("a string privacy flag was accepted")
+        except SetupError as exc:
+            checks.append("a_non_boolean_privacy_flag_is_refused")
+            assert exc.code == "invalid_privacy_no_ip_log"
 
         kept = build_overrides(
             {"mode": "lan"}, existing={ENV_PREFIX + "ADMIN_TOKEN": strong}, lan_address="192.0.2.7", gateway_port=8787
@@ -944,6 +983,7 @@ def self_test() -> List[str]:
         checks.append("the_new_setup_keys_reach_the_config")
         assert cfg.cloudflared_mode == "" and cfg.cloudflared_token == ""
         assert cfg.btcpay_store_url == "" and cfg.btcpay_api_key == ""
+        assert cfg.privacy_no_ip_log is True
 
         broken = text.replace(
             ENV_PREFIX + "PUBLIC_BASE_URL=https://shop.example.test",
@@ -969,6 +1009,7 @@ def self_test() -> List[str]:
         blob = json.dumps(status)
         assert status["setup_mode"] is True and status["initialized"] is False
         assert strong not in blob and "setup_token" not in blob
+        assert status["privacy_no_ip_log"] is True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

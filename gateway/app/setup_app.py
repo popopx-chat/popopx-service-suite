@@ -227,6 +227,7 @@ def create_setup_app(
                 "ok": True,
                 "mode": plan["mode"],
                 "public_base_url": plan["public_base_url"],
+                "privacy_no_ip_log": bool(plan.get("privacy_no_ip_log", True)),
                 "console_url": plan["public_base_url"].rstrip("/") + "/",
                 "admin_token": plan["admin_token"],
                 "admin_token_generated": plan["generated_admin_token"],

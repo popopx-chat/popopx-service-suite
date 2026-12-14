@@ -5,6 +5,20 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Zero-IP-Retention privacy mode (`POPOPX_PRIVACY_NO_IP_LOG`, default on) + embedded
+  Cloudflare Tunnel guide.** An outermost ASGI layer overwrites `scope["client"]` with
+  `("0.0.0.0", 0)` and strips every source-IP request header for HTTP and WebSocket
+  scopes before `admin_gate`, the router, rate limiters, audit writes or exception
+  records can observe them; protocol headers (Host, X-Forwarded-Proto/-Host, Cookie)
+  stay intact, and the pre-redaction loopback fact feeds the catalog's local-writes
+  rule (the `0.0.0.0` placeholder would otherwise break it). `POPOPX_PRIVACY_NO_IP_LOG=0`
+  keeps the legacy IP behavior byte for byte. The wizard's step 2 gains the pre-checked
+  「零 IP 留存隐私模式（推荐）」 switch plus a bilingual, one-click-copy Cloudflare
+  Tunnel walkthrough (quick-tunnel commands, Zero Trust named-tunnel steps, Public
+  Hostname `HTTP 127.0.0.1:8787`), mirrored in the console's 设置 → 网关与隐私 panel;
+  the diagnostics config reports the posture. New key: `POPOPX_PRIVACY_NO_IP_LOG`
+  (`.env.example` 100 → 101 keys). Counts: self-test **4704 / 77** wheeled and
+  **4422 / 74** wheel-less, pytest **375 passed**.
 - **Browser setup wizard (`/setup`): zero terminal configuration.** An unconfigured boot
   (default `POPOPX_ZERO_CONFIG=auto` with a missing/weak admin token or public base URL)
   now enters Setup Mode instead of erroring out or silently minting: the gateway serves the
