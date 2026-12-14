@@ -20,6 +20,10 @@ official_keys/
 .popopx-keyring
 
 # ── runtime state ───────────────────────────────────────────────────────────
+# The chat node binary install.sh downloads (SHA-256 verified) into ./bin,
+# with its provenance file. Binary + provenance describe one host's install,
+# not source; re-running the installer re-derives both.
+/bin/
 # The browser setup wizard's one-time token and completion bit. Like .env it
 # is 0600 deployment state that must never be committed; deleting it re-arms
 # the wizard, which is exactly why it cannot live in the tree.

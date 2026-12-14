@@ -251,6 +251,24 @@ def detect_environment(which=shutil.which) -> Dict[str, bool]:
     }
 
 
+def probe_local_node(host: str = "127.0.0.1", port: int = 5225,
+                     timeout: float = 0.25) -> bool:
+    """True when something accepts TCP on the managed chat node's port.
+
+    The wizard runs *before* the gateway does, so it cannot ask the bridge
+    whether the node is up; a bound port is the one fact available this early,
+    and it is the same fact the gateway's first dial depends on. Any OSError
+    is a False, not a raise: "node not started yet" is the normal first-boot
+    state this probe exists to report, and a probe that raises would turn that
+    state into a crashed wizard page.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 # ────────────────────────────── payload validation ──────────────────────────
 
 
@@ -775,6 +793,22 @@ def self_test() -> List[str]:
             "cloudflared": True,
             "nginx": False,
         }
+
+        # The node probe, against a real socket: a live listener must read as
+        # up, and the same port right after close must read as down. The
+        # second half is the control — a probe hard-wired to True would pass
+        # the first assertion alone.
+        listener = socket.socket()
+        try:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            live_port = int(listener.getsockname()[1])
+            checks.append("probe_local_node_sees_a_live_listener")
+            assert probe_local_node(port=live_port) is True
+        finally:
+            listener.close()
+        checks.append("probe_local_node_reports_a_closed_port_as_false")
+        assert probe_local_node(port=live_port) is False
 
         # ── 5. mode matrix ──────────────────────────────────────────────────
         base = build_overrides(

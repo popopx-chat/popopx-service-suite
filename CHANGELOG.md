@@ -5,6 +5,34 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Embedded chat node auto-hosting: server-initiated pushes, broadcast and CLI auto-replies.**
+  `install.sh` (and `install_ubuntu22.sh --with-node`) now fetch the official open-source
+  `popopx-chat` release binary for the host's OS/CPU, verify its SHA-256 against the release
+  metadata (a mismatch deletes the download and aborts; a network failure degrades with a
+  warning instead), install `./bin/popopx-chat-cli` with its provenance digest, and launch it
+  on `127.0.0.1:5225` with identity and database under `./data/cli-node` (`0700`). The
+  first-run profile is minted from `POPOPX_SERVICE_NAME` (`--user-display-name`), so the
+  gateway's first dial succeeds with no manual onboarding and `node_connected` turns true;
+  `POPOPX_INSTALL_CLI_NODE=false` opts out, `POPOPX_CLI_NODE_BIN` points at a self-built
+  binary. On systemd hosts the integration is two units — `popopx-node.service` plus the
+  gateway unit gaining `Wants=`/`After=` on it (native installs default on, Docker off).
+  With the node up, the full loop works: order/payment/booking-redemption events push a
+  text sentence plus the signed `popopx.business.card.v1` object as a second frame into the
+  follower's chat (idempotent per event key; `notify_events` records `sent`/`queued`/
+  `failed`/`skipped`, and queued frames replay from the outbox on reconnect); broadcast
+  campaigns pace sends with a persisted anchor (1–600/min, pause/resume/cancel, per-contact
+  delivery rows) so a restart neither forgets nor bursts; keyword auto-reply rules
+  (seed: 商城/预约/订单/帮助) answer bound followers with their own signed cards and
+  everyone else with the connection-guidance sentence, editable via
+  `GET`/`POST /api/v1/admin/auto-reply` and the console's new 「通知与广播 · 自动回复」
+  panel (campaigns, notify log, rule editor, connect-card push). The wizard's step 3 and the
+  console's 设置 → 网关与隐私 panel show live node status with a re-check and the
+  degradation guidance (`/api/v1/diagnostics` carries `bridge.connected`). Schema v13 → v14
+  (six tables: `biz_connect_contacts`, `biz_contact_bindings`, `notify_events`,
+  `broadcast_campaigns`, `broadcast_deliveries`, `auto_reply_rules`). Routes 360 → 370
+  (declared 290 → 300; public unchanged at 67). No new `.env` template keys (101 unchanged;
+  the node/install switches are installer-side). Counts: self-test **4750 / 80** wheeled and
+  **4468 / 77** wheel-less (3 named SKIPPED groups), pytest **383 passed**.
 - **Zero-IP-Retention privacy mode (`POPOPX_PRIVACY_NO_IP_LOG`, default on) + embedded
   Cloudflare Tunnel guide.** An outermost ASGI layer overwrites `scope["client"]` with
   `("0.0.0.0", 0)` and strips every source-IP request header for HTTP and WebSocket

@@ -57,7 +57,7 @@ proxied request never may. The whole flow is described in
 
 The release-1.x zero-config bootstrap is unchanged and still one flag away: setting
 `POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
-signing seed and the v13 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
+signing seed and the v14 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
 files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
 pinned `v1.2.0` quickstart script does, because that release predates the wizard.
 Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
@@ -283,8 +283,8 @@ popopx-service-suite/
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
-  run 73 of the 76 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4422 checks across 74 groups** figure below is, and it is
+  run 77 of the 80 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **4468 checks across 77 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1317,7 +1317,7 @@ command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) li
 
 ## API overview
 
-360 routes. The 290 declared in this file's tree are printed by
+370 routes. The 300 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1374,7 +1374,15 @@ balancers. The web-setup batch adds three, all public by necessity: `GET /setup`
 wizard page; in a configured deployment it merely redirects to `/`), `GET
 /api/v1/setup/status` (mode, LAN address, tunnel/proxy probes — never a secret) and `POST
 /api/v1/setup/apply` (the atomic `.env` writer, which locks itself permanently once the
-deployment is initialized). Sixty-seven routes are public: the two catalog
+deployment is initialized). The embedded-node batch adds ten, all root-token:
+the connect-card push `POST /api/v1/admin/business/connect-card` (mint a follower
+connection token and send its URI as plain text into that chat — the token is never
+echoed in the response), the auto-reply pair `GET`/`POST /api/v1/admin/auto-reply`
+(the keyword table and the `gateway.auto_reply_enabled` toggle), the six broadcast
+doors (`GET`/`POST /api/v1/admin/broadcast`, `GET …/{campaign_id}` with per-campaign
+delivery counters, and `POST …/{campaign_id}/cancel|pause|resume`), and the notify log
+`GET /api/v1/admin/notify/events` (recent follower pushes with `sent`/`queued`/`failed`/
+`skipped`, pairwise ids kept out of the table). Sixty-seven routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
 with the provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
@@ -1384,7 +1392,7 @@ other eight are the three pages (`/`, `/setup`, `/h5/{article_id}`), the three h
 and the device-signed and workflow-token entries. The
 twenty-five business customer routes replace the admin token with the pairwise/session
 header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
-merchant's HMAC key); the twenty-eight business admin routes follow the usual token rule.
+merchant's HMAC key); the twenty-nine business admin routes follow the usual token rule.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
@@ -1501,7 +1509,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 77 groups in total, run in one command:
+Every module ships a `self_test()`; 80 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1515,12 +1523,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-14
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4422 checks across 74 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4468 checks across 77 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4704 checks across 77 groups**, and the
+`gateway/requirements.txt` installed measures **4750 checks across 80 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1536,7 +1544,7 @@ e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavaila
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
 `4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
-`4422 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4704`. The Phase 2.5 batch adds the
+`4468 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4750`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1571,13 +1579,26 @@ stripped source-IP header spellings plus a capitalised name, protocol headers ke
 the pre-redaction loopback fact, lifespan untouched, transparent when disabled)
 plus `app.config` 255→260 (default-on, explicit off/on, unreadable-value refusal,
 banner posture) and `app.setup_mode` 47→50 (the wizard's default-on, opt-out and
-non-boolean refusal); none need a wheel. The protocol
+non-boolean refusal); none need a wheel. The embedded-node batch adds the same 46
+checks to both tiers: three new stdlib groups — `app.notify_hub` 17 (every templated
+order state gets a sentence, an unknown event describes nothing, amounts render from
+minor units, booking starts print in UTC; an unbound pair records `skipped` instead of
+sending, a minted contact token becomes one binding at redeem while an unissued token
+creates none, and a bound pair's job is text plus the canonical card) — `app.broadcast`
+15 (empty titles, rates outside 1–600 and oversized bodies are refused, a campaign
+targets every non-blocked contact and filters by audience tags, the persisted pacing
+anchor releases the allowance over a frozen clock, and pause/resume/cancel move only
+legal states while the delivery counters add up) and `app.auto_reply` 12 (nothing
+matches before a rule exists, the first boot seeds four business-menu rules exactly
+once, exact beats contains, and the replace validation refuses malformed tables) —
+plus `app.setup_mode` 50→52 (the local-node probe: a live listener reads true, a
+closed port reads false); none need a wheel. The protocol
 layer is the same
 319 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-12-14 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4704 checks across 77 groups, exit 0** with the wheels installed
-and **4422 / 74** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+3.9.6 (fastapi 0.128.8): **4750 checks across 80 groups, exit 0** with the wheels installed
+and **4468 / 77** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
 `updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
@@ -1761,8 +1782,8 @@ remnants answer without widening the normal gate.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 77 groups green, no SKIPPED (4704 here)
-../.venv/bin/python -m pytest                                # 375 passed across 28 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 77, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 80 groups green, no SKIPPED (4750 here)
+../.venv/bin/python -m pytest                                # 383 passed across 29 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 80, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 5
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1772,11 +1793,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 77 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4704 checks passed across 77 groups` with no
-  `group(s) skipped`, and pytest `375 passed`.
+  requires the self-test line `4750 checks passed across 80 groups` with no
+  `group(s) skipped`, and pytest `383 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4422 checks passed across 74 groups` with exactly 3 named SKIPPED groups
+  `4468 checks passed across 77 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).
