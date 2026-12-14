@@ -15,8 +15,9 @@ The ledger is **internal quota bookkeeping in integer minor units**. It records
 what this instance believes about a caller's quota wallet; it does not move
 money, does not integrate with a bank, does not hold card data, and no external
 settlement happens on this path. The `sandbox` payment provider is an unsigned
-local simulation. When a real provider (`btcpay`/`webhook`) delivers a signed
-callback, this gateway still books only quota units against it — the fiat leg
+local simulation. `direct_address` is a merchant-recorded point-to-point
+confirmation with no provider callback. When a real provider (`btcpay`/`webhook`)
+delivers a signed callback, this gateway still books only quota units against it — the fiat leg
 happens in the provider's own system, outside this repository. Nothing in the
 code, the console, or the docs should ever be read as "the ledger settled fiat".
 

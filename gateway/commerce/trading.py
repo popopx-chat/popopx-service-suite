@@ -134,6 +134,12 @@ class TradingEngine:
         if payment_method not in methods:
             raise StoreError(400, "payment_method_unsupported",
                              "choose one of: %s" % ", ".join(methods))
+        direct_instructions = None
+        if payment_method == "direct_address":
+            direct_instructions = self.storefront.direct_payment_instructions()
+            if direct_instructions is None:
+                raise StoreError(409, "direct_address_unavailable",
+                                 "the store has no direct receiving address configured")
         unit_price = int(product["price_minor"])
         if kind == "gift_card" and body.get("amount_minor") is not None:
             amount = body.get("amount_minor")
@@ -172,6 +178,8 @@ class TradingEngine:
             payload["end_at_ms"] = end_at_ms
         elif kind == "gift_card":
             payload["gift_amount_minor"] = unit_price
+        if direct_instructions is not None:
+            payload["payment_instructions"] = direct_instructions
         signed = self.storefront.sign(payload)
         approval_token = self._mint_approval({
             "quote_id": quote_id,
@@ -223,6 +231,8 @@ class TradingEngine:
             }
         elif kind == "gift_card":
             result["gift_amount_minor"] = unit_price
+        if direct_instructions is not None:
+            result["payment_instructions"] = direct_instructions
         return result
 
     # ── order submission ────────────────────────────────────────────────────
@@ -351,6 +361,19 @@ class TradingEngine:
                 "SELECT * FROM store_orders WHERE order_id = ?", (order_id,)
             ).fetchone()
             assert created is not None
+            if str(quote["payment_method"]) == "direct_address":
+                instructions = self.storefront.direct_payment_instructions()
+                if instructions is None:
+                    raise StoreError(409, "direct_address_unavailable",
+                                     "the store has no direct receiving address configured")
+                self.booking.notify(
+                    str(quote["pairwise_uid"]), "order_awaiting_payment", order_id=order_id,
+                    payload={"order_id": order_id, "status": "authorized",
+                             "sku": str(quote["sku"]),
+                             "total_minor": int(quote["total_minor"]),
+                             "currency": str(quote["currency"]),
+                             "payment_instructions": instructions},
+                )
             return {"created": True, "order": self._order_view(dict(created))}
 
     # ── settlement ──────────────────────────────────────────────────────────
@@ -945,10 +968,23 @@ class TradingEngine:
 
     # ── payment callbacks ───────────────────────────────────────────────────
 
-    def handle_payment_callback(self, raw_body: bytes, signature_header: str) -> Dict[str, Any]:
-        provider = self.storefront.payment_config()["provider"]
+    def handle_payment_callback(
+        self,
+        raw_body: bytes,
+        signature_header: str,
+        *,
+        btcpay_signature: str = "",
+    ) -> Dict[str, Any]:
+        config = self.storefront.payment_config()
+        provider = config["provider"]
+        btcpay_mode = provider == "btcpay" and bool(str(btcpay_signature or "").strip())
         if provider != "sandbox":
-            if not self.verify_webhook_signature(raw_body, signature_header):
+            verified = (
+                self.verify_btcpay_signature(raw_body, btcpay_signature)
+                if btcpay_mode
+                else self.verify_webhook_signature(raw_body, signature_header)
+            )
+            if not verified:
                 raise StoreError(401, "invalid_signature",
                                  "the payment callback signature does not verify")
         try:
@@ -957,6 +993,28 @@ class TradingEngine:
             raise StoreError(400, "invalid_json", "the callback body is not JSON") from None
         if not isinstance(body, dict):
             raise StoreError(400, "invalid_json", "the callback body must be an object")
+        if btcpay_mode:
+            event_type = str(body.get("type") or body.get("event") or "")
+            if event_type != "InvoiceSettled":
+                return {"ignored": True, "event": event_type, "order": None}
+            configured_store = str(config.get("btcpay_store_id") or "")
+            event_store = str(body.get("storeId") or body.get("store_id") or "")
+            if configured_store and event_store and event_store != configured_store:
+                raise StoreError(400, "store_mismatch",
+                                 "the webhook storeId does not match this store")
+            metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+            order_id = str(
+                metadata.get("orderId") or metadata.get("order_id")
+                or body.get("order_id") or body.get("orderId") or ""
+            )
+            if not order_id:
+                raise StoreError(400, "order_id_required", "order_id is required")
+            invoice_id = str(body.get("invoiceId") or body.get("invoice_id") or "")
+            payment_ref = (
+                "btcpay:%s" % invoice_id if invoice_id
+                else "btcpay:%s" % secrets.token_hex(8)
+            )
+            return self.record_payment(order_id, payment_ref=payment_ref, provider="btcpay")
         if str(body.get("event") or "paid") != "paid":
             raise StoreError(400, "unsupported_event", "only the paid event is consumed")
         order_id = str(body.get("order_id") or "")
@@ -984,6 +1042,20 @@ class TradingEngine:
             return False
         expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, provided)
+
+    def verify_btcpay_signature(self, raw_body: bytes, header: str) -> bool:
+        """``BTCPay-Sig: sha256=<hex>`` over the exact raw webhook bytes."""
+        secret = self.storefront.payment_secret()
+        provided = str(header or "").strip()
+        if not secret or not provided:
+            return False
+        if "=" in provided:
+            algorithm, value = provided.split("=", 1)
+            if algorithm.strip().lower() != "sha256":
+                return False
+            provided = value.strip()
+        expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, provided.lower())
 
     # ── admin reads ─────────────────────────────────────────────────────────
 
@@ -1145,8 +1217,10 @@ class TradingEngine:
                      "checkin_token": token},
         )
 
-    @staticmethod
-    def _order_view(row: Dict[str, Any]) -> Dict[str, Any]:
+    def _order_view(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        instructions = None
+        if row["payment_method"] == "direct_address":
+            instructions = self.storefront.direct_payment_instructions()
         return {
             "order_id": row["order_id"],
             "quote_id": row["quote_id"],
@@ -1159,6 +1233,7 @@ class TradingEngine:
             "total_minor": int(row["total_minor"]),
             "currency": row["currency"],
             "payment_method": row["payment_method"],
+            "payment_instructions": instructions,
             "fulfillment": row["fulfillment"],
             "status": row["status"],
             "payment_ref": row["payment_ref"],
@@ -1366,6 +1441,49 @@ def self_test() -> List[str]:
                                 (product["product_id"],)) == 0)
             refuses("a_cancelled_order_cannot_be_paid", "invalid_state",
                     lambda: engine.record_payment(second_order, payment_ref="x", provider="sandbox"))
+
+            front.set_profile({"payment_methods": "sandbox,webhook,direct_address"})
+            refuses("a_direct_address_quote_without_a_configured_address_is_refused",
+                    "direct_address_unavailable",
+                    lambda: engine.create_quote({"pairwise_uid": pairwise, "sku": "widget-1",
+                                                 "payment_method": "direct_address"}))
+            front.set_payment_config({
+                "provider": "direct_address",
+                "direct_address": "bc1qtradingexample",
+                "direct_network": "BTC-CHAIN",
+                "direct_instructions": "备注订单号后 6 位",
+            })
+            direct_quote = engine.create_quote({"pairwise_uid": pairwise, "sku": "widget-1",
+                                                "payment_method": "direct_address"})
+            direct_payload = json.loads(ed25519.b64decode(direct_quote["payload_b64"]))
+            check("a_direct_address_quote_binds_the_payment_instructions",
+                  direct_quote["payment_instructions"]["address"] == "bc1qtradingexample"
+                  and direct_payload["payment_instructions"] == direct_quote["payment_instructions"])
+            direct_order = engine.submit_order({
+                "payload_b64": direct_quote["payload_b64"],
+                "signature_b64": direct_quote["signature_b64"],
+                "approval_token": direct_quote["approval_token"],
+            })["order"]
+            check("a_direct_address_order_shows_the_configured_instructions",
+                  direct_order["payment_method"] == "direct_address"
+                  and direct_order["payment_instructions"]["address"] == "bc1qtradingexample"
+                  and direct_order["payment_instructions"]["network"] == "BTC-CHAIN")
+            awaiting = [n for n in engine.notifications(pairwise, 100)
+                        if n["kind"] == "order_awaiting_payment"]
+            check("a_direct_address_order_leaves_a_buyer_notification_with_the_address",
+                  len(awaiting) == 1
+                  and awaiting[0]["order_id"] == direct_order["order_id"]
+                  and awaiting[0]["payload"]["payment_instructions"]["address"]
+                  == "bc1qtradingexample")
+            direct_paid = engine.record_payment(
+                direct_order["order_id"], payment_ref="tx-0xdirecthash", provider="admin")
+            check("a_direct_address_order_settles_on_the_manual_confirmation",
+                  direct_paid["order"]["status"] == "paid")
+            paid_notes = [n for n in engine.notifications(pairwise, 100)
+                          if n["kind"] == "order_paid"
+                          and n["order_id"] == direct_order["order_id"]]
+            check("the_direct_address_manual_confirmation_notifies_the_buyer",
+                  len(paid_notes) == 1 and paid_notes[0]["payload"]["status"] == "paid")
         finally:
             db.close()
 

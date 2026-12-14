@@ -146,13 +146,30 @@ workers.
 
 ## 7. Payment
 
-Providers: `sandbox` (unsigned local simulation), `btcpay` and `webhook`
+Providers: `sandbox` (unsigned local simulation), `btcpay`, `webhook`
 (`X-Popopx-Signature: t=<ms>,v1=<hex>`, HMAC-SHA256 over
 `t.body` within a 300-second window; body read under the 512 KiB webhook
-limit). Settlement is `POST …/pay` with the provider's `payment_ref`:
-same ref → idempotent, different ref on a settled order → `409 already_paid`,
-non-authorized status → `409 invalid_state`. Sandbox events are simulations;
-nothing in this path performs or claims a fiat bank settlement.
+limit) and `direct_address` (point-to-point static wallet/Lightning address
+with optional `direct_network` / `direct_instructions`, no endpoint or
+secret). The callback also accepts BTCPay's native `BTCPay-Sig:
+sha256=<hex>` header. Quotes/orders carry the direct-address instructions and
+a merchant quick-confirm uses `payment_ref` `direct:<order_id>`; settlement
+is `POST …/pay` with the provider's reference: same ref → idempotent,
+different ref on a settled order → `409 already_paid`, non-authorized status →
+`409 invalid_state`. Sandbox events and direct-address confirmations are
+merchant-recorded, not a provider callback or bank settlement.
+
+BTCPay provisioning (`POST /api/v1/store/admin/payment/btcpay/auto-provision`)
+accepts only read-only extended public keys (`xpub` / `ypub` / `zpub` / `tpub` /
+`vpub`); private keys, WIF and mnemonics are refused before any network call.
+With `POPOPX_BTCPAY_PROVISION_ADMIN_KEY` configured, five Greenfield calls create
+an isolated user, a store, the BTC-CHAIN watch-only wallet, a least-privilege API
+key (`cancreateinvoice` + `canviewinvoices`) and an `InvoiceSettled` webhook;
+the API key is vault-sealed and neither it nor the webhook secret is echoed.
+`GET`/`PUT /api/v1/store/admin/payment/btcpay/wallet` and `GET
+/api/v1/store/admin/payment/btcpay/invoices` proxy the saved store key to show
+the masked pubkey, the first three derived addresses, hot-swap the wallet and
+list the latest 20 sanitized invoices with relative checkout links.
 
 ## 8. Booking
 

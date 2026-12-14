@@ -19,15 +19,17 @@ from typing import Any, Callable, Dict, List, Optional
 from app.database import Database, now_ms
 from app.vault import VaultError, vault_for
 from commerce import ed25519
+from commerce.btcpay import mask_xpub
 from commerce.errors import StoreError
 
 __all__ = ["MANIFEST_SCHEMA", "Storefront"]
 
 MANIFEST_SCHEMA = "popopx.store.manifest.v1"
 
-PAYMENT_PROVIDERS = ("sandbox", "btcpay", "webhook")
+PAYMENT_PROVIDERS = ("sandbox", "btcpay", "webhook", "direct_address")
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
 _SKU = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _http_url(value: Any, field: str, *, allow_empty: bool = False) -> str:
@@ -39,6 +41,16 @@ def _http_url(value: Any, field: str, *, allow_empty: bool = False) -> str:
     if len(text) > 500:
         raise StoreError(400, "invalid_%s" % field, "%s is too long" % field)
     return text.rstrip("/")
+
+
+def _direct_text(value: Any, field: str, limit: int, *, required: bool = False) -> str:
+    text = _CONTROL_CHARS.sub("", str(value or "")).strip()
+    if required and not text:
+        raise StoreError(400, "invalid_%s" % field, "%s is required" % field)
+    if len(text) > limit:
+        raise StoreError(400, "invalid_%s" % field,
+                         "%s is too long (max %d characters)" % (field, limit))
+    return text
 
 
 class Storefront:
@@ -211,40 +223,81 @@ class Storefront:
         if provider not in PAYMENT_PROVIDERS:
             raise StoreError(400, "invalid_provider",
                              "provider must be one of %s" % ", ".join(PAYMENT_PROVIDERS))
-        endpoint_url = _http_url(body.get("endpoint_url", ""), "endpoint_url", allow_empty=True)
-        secret_param = body.get("webhook_secret")
-        sealed = self.db.scalar(
-            "SELECT webhook_secret_sealed FROM store_payment_config WHERE id = 1", default=""
-        ) or ""
-        if secret_param is not None:
-            text = str(secret_param)
-            if text and len(text.encode("utf-8")) < 16:
-                raise StoreError(400, "weak_webhook_secret",
-                                 "webhook_secret must be at least 16 bytes or empty")
-            sealed = self.vault.seal(
-                text, table="store_payment_config",
-                column="webhook_secret_sealed", subject=provider,
-            ) if text else ""
+        direct_address = _direct_text(body.get("direct_address", ""), "direct_address", 256)
+        direct_network = _direct_text(body.get("direct_network", ""), "direct_network", 40)
+        direct_instructions = _direct_text(
+            body.get("direct_instructions", ""), "direct_instructions", 500)
+        if provider == "direct_address":
+            if not direct_address:
+                raise StoreError(400, "invalid_direct_address",
+                                 "direct_address is required for the direct_address provider")
+            endpoint_url = ""
+            sealed = ""
+        else:
+            endpoint_url = _http_url(body.get("endpoint_url", ""), "endpoint_url", allow_empty=True)
+            secret_param = body.get("webhook_secret")
+            sealed = self.db.scalar(
+                "SELECT webhook_secret_sealed FROM store_payment_config WHERE id = 1", default=""
+            ) or ""
+            if secret_param is not None:
+                text = str(secret_param)
+                if text and len(text.encode("utf-8")) < 16:
+                    raise StoreError(400, "weak_webhook_secret",
+                                     "webhook_secret must be at least 16 bytes or empty")
+                sealed = self.vault.seal(
+                    text, table="store_payment_config",
+                    column="webhook_secret_sealed", subject=provider,
+                ) if text else ""
         with self.db.transaction():
             self.db.execute(
                 "INSERT INTO store_payment_config (id, provider, endpoint_url,"
-                " webhook_secret_sealed, updated_at_ms) VALUES (1, ?, ?, ?, ?)"
+                " webhook_secret_sealed, direct_address, direct_network, direct_instructions,"
+                " updated_at_ms) VALUES (1, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,"
                 " endpoint_url=excluded.endpoint_url,"
                 " webhook_secret_sealed=excluded.webhook_secret_sealed,"
+                " direct_address=excluded.direct_address,"
+                " direct_network=excluded.direct_network,"
+                " direct_instructions=excluded.direct_instructions,"
                 " updated_at_ms=excluded.updated_at_ms",
-                (provider, endpoint_url, sealed, self.clock()),
+                (provider, endpoint_url, sealed, direct_address, direct_network,
+                 direct_instructions, self.clock()),
             )
         return self.payment_config()
 
     def payment_config(self) -> Dict[str, Any]:
         row = self.db.query_one("SELECT * FROM store_payment_config WHERE id = 1")
         if row is None:
-            return {"provider": "sandbox", "endpoint_url": "", "webhook_secret_set": False}
+            return {"provider": "sandbox", "endpoint_url": "", "webhook_secret_set": False,
+                    "direct_address": "", "direct_network": "", "direct_instructions": "",
+                    "btcpay_store_id": "", "btcpay_xpub_masked": "",
+                    "btcpay_api_key_set": False, "btcpay_webhook_id": "",
+                    "btcpay_webhook_ready": False, "btcpay_public_url": ""}
         return {
             "provider": row["provider"],
             "endpoint_url": row["endpoint_url"],
             "webhook_secret_set": bool(row["webhook_secret_sealed"]),
+            "direct_address": row["direct_address"],
+            "direct_network": row["direct_network"],
+            "direct_instructions": row["direct_instructions"],
+            "btcpay_store_id": row["btcpay_store_id"],
+            "btcpay_xpub_masked": mask_xpub(row["btcpay_xpub"]),
+            "btcpay_api_key_set": bool(row["btcpay_api_key_sealed"]),
+            "btcpay_webhook_id": row["btcpay_webhook_id"],
+            "btcpay_webhook_ready": bool(
+                row["btcpay_store_id"] and row["webhook_secret_sealed"]),
+            "btcpay_public_url": row["btcpay_public_url"],
+        }
+
+    def direct_payment_instructions(self) -> Optional[Dict[str, str]]:
+        row = self.db.query_one("SELECT * FROM store_payment_config WHERE id = 1")
+        if row is None or row["provider"] != "direct_address" or not row["direct_address"]:
+            return None
+        return {
+            "provider": "direct_address",
+            "address": row["direct_address"],
+            "network": row["direct_network"],
+            "instructions": row["direct_instructions"],
         }
 
     def payment_secret(self) -> str:
@@ -260,6 +313,114 @@ class Storefront:
             )
         except VaultError:
             return ""
+
+    # ── BTCPay store binding (auto-provisioned, watch-only) ────────────────
+
+    def btcpay_binding(self) -> Optional[Dict[str, Any]]:
+        """Internal server-side credentials for BTCPay proxy calls.
+
+        The API key is opened only here for an outbound Authorization header;
+        no route echoes this dict. A missing binding returns None; an unreadable
+        vault secret is a named refusal, never a silent fallback.
+        """
+        row = self.db.query_one("SELECT * FROM store_payment_config WHERE id = 1")
+        if (row is None or not row["btcpay_store_id"]
+                or not row["btcpay_api_key_sealed"]):
+            return None
+        try:
+            api_key = self.vault.open(
+                row["btcpay_api_key_sealed"],
+                table="store_payment_config",
+                column="btcpay_api_key_sealed",
+                subject=row["btcpay_store_id"],
+            )
+        except VaultError as exc:
+            raise StoreError(503, "btcpay_key_unreadable", str(exc)) from None
+        return {
+            "store_id": row["btcpay_store_id"],
+            "api_key": api_key,
+            "xpub": row["btcpay_xpub"],
+            "webhook_id": row["btcpay_webhook_id"],
+            "webhook_secret_set": bool(row["webhook_secret_sealed"]),
+            "public_url": row["btcpay_public_url"],
+            "enabled": row["provider"] == "btcpay",
+        }
+
+    def save_btcpay_provision(
+        self,
+        *,
+        store_id: str,
+        api_key: str,
+        xpub: str,
+        webhook_id: str,
+        webhook_secret: str,
+        public_url: str,
+        endpoint_url: str = "",
+    ) -> Dict[str, Any]:
+        sealed_key = self.vault.seal(
+            api_key,
+            table="store_payment_config",
+            column="btcpay_api_key_sealed",
+            subject=store_id,
+        )
+        sealed_hook = self.vault.seal(
+            webhook_secret,
+            table="store_payment_config",
+            column="webhook_secret_sealed",
+            subject="btcpay",
+        )
+        now = self.clock()
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT id FROM store_payment_config WHERE id = 1"
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO store_payment_config (id, provider, endpoint_url,"
+                    " webhook_secret_sealed, btcpay_store_id, btcpay_api_key_sealed,"
+                    " btcpay_xpub, btcpay_webhook_id, btcpay_public_url, updated_at_ms)"
+                    " VALUES (1, 'btcpay', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (endpoint_url, sealed_hook, store_id, sealed_key, xpub,
+                     webhook_id, public_url, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE store_payment_config SET provider = 'btcpay',"
+                    " endpoint_url = ?, webhook_secret_sealed = ?,"
+                    " btcpay_store_id = ?, btcpay_api_key_sealed = ?,"
+                    " btcpay_xpub = ?, btcpay_webhook_id = ?,"
+                    " btcpay_public_url = ?, updated_at_ms = ? WHERE id = 1",
+                    (endpoint_url, sealed_hook, store_id, sealed_key, xpub,
+                     webhook_id, public_url, now),
+                )
+            profile = conn.execute(
+                "SELECT payment_methods FROM store_profile WHERE id = 1"
+            ).fetchone()
+            if profile is not None:
+                methods = {
+                    item.strip()
+                    for item in str(profile["payment_methods"] or "").split(",")
+                    if item.strip()
+                }
+                methods.add("btcpay")
+                conn.execute(
+                    "UPDATE store_profile SET payment_methods = ?, updated_at_ms = ?"
+                    " WHERE id = 1",
+                    (",".join(sorted(methods)), now),
+                )
+        return self.payment_config()
+
+    def save_btcpay_xpub(self, xpub: str) -> Dict[str, Any]:
+        now = self.clock()
+        with self.db.transaction() as conn:
+            updated = conn.execute(
+                "UPDATE store_payment_config SET btcpay_xpub = ?, updated_at_ms = ?"
+                " WHERE id = 1", (xpub, now),
+            ).rowcount
+        if updated != 1:
+            raise StoreError(409, "btcpay_not_provisioned",
+                             "provision or configure BTCPay before updating its wallet")
+        return self.payment_config()
 
     # ── products and inventory ──────────────────────────────────────────────
 
@@ -638,6 +799,41 @@ def self_test() -> List[str]:
             check("a_weak_payment_secret_is_refused", _raises_code(
                 lambda: front.set_payment_config({"provider": "webhook", "webhook_secret": "short"}),
                 "weak_webhook_secret"))
+
+            direct_profile = front.set_profile(
+                {"payment_methods": ["direct_address", "sandbox"]})
+            check("direct_address_is_a_listed_profile_payment_method",
+                  direct_profile["payment_methods"] == "direct_address,sandbox")
+            direct = front.set_payment_config({
+                "provider": "direct_address",
+                "direct_address": "  bc1qexampleaddress\x00\x07 ",
+                "direct_network": "BTC-CHAIN\x1b",
+                "direct_instructions": "转账时请备注订单号后 6 位\x00",
+            })
+            check("direct_address_config_round_trips_without_secrets",
+                  direct["provider"] == "direct_address"
+                  and direct["direct_address"] == "bc1qexampleaddress"
+                  and direct["direct_network"] == "BTC-CHAIN"
+                  and direct["direct_instructions"] == "转账时请备注订单号后 6 位"
+                  and direct["endpoint_url"] == ""
+                  and direct["webhook_secret_set"] is False)
+            check("direct_payment_instructions_return_the_saved_fields",
+                  front.direct_payment_instructions() == {
+                      "provider": "direct_address", "address": "bc1qexampleaddress",
+                      "network": "BTC-CHAIN",
+                      "instructions": "转账时请备注订单号后 6 位"})
+            check("a_blank_direct_address_is_refused", _raises_code(
+                lambda: front.set_payment_config({"provider": "direct_address",
+                                                  "direct_address": " \x00 "}),
+                "invalid_direct_address"))
+            check("overlong_direct_instructions_are_refused", _raises_code(
+                lambda: front.set_payment_config({"provider": "direct_address",
+                                                  "direct_address": "bc1qok",
+                                                  "direct_instructions": "x" * 501}),
+                "invalid_direct_instructions"))
+            front.set_payment_config({"provider": "sandbox"})
+            check("direct_instructions_disappear_for_other_providers",
+                  front.direct_payment_instructions() is None)
         finally:
             db.close()
     return checks

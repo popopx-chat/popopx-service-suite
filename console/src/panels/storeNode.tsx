@@ -1,7 +1,7 @@
 import { Button, Dialog } from "glisse";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { call } from "../api";
-import { TInput, TSelect } from "../controls";
+import { Check, TInput, TSelect } from "../controls";
 import { ago, fmtInt, short } from "../format";
 import { useConsole } from "../store";
 import { Chip, ErrorNote, Field, PanelHead, ResultBox, Section, Table, TextArea } from "../ui";
@@ -19,10 +19,27 @@ const PROFILE_STATUS: [string, string][] = [
 ];
 
 const PROVIDERS: [string, string][] = [
-  ["sandbox", "sandbox（模拟，无签名）"],
-  ["btcpay", "btcpay（HMAC 回调）"],
+  ["direct_address", "direct_address（个人直连收款地址，零服务器）"],
+  ["sandbox", "sandbox（模拟通道，无签名）"],
+  ["btcpay", "btcpay（BTCPay 非托管 · 可一键自动开通）"],
   ["webhook", "webhook（HMAC 回调）"],
 ];
+
+const PAYMENT_METHODS: [string, string][] = [
+  ["direct_address", "个人直连收款地址（direct_address）"],
+  ["btcpay", "BTCPay 非托管收款（btcpay）"],
+  ["webhook", "Webhook 回调（webhook）"],
+  ["sandbox", "Sandbox 模拟测试（sandbox）"],
+];
+
+function paymentMethodSet(raw: string): Set<string> {
+  return new Set(
+    String(raw || "")
+      .split(/[\s,]+/)
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
+}
 
 const ORDER_FILTER: [string, string][] = [
   ["", "全部状态"],
@@ -126,7 +143,16 @@ export function StorePanel() {
   const [baseUrl, setBaseUrl] = useState("");
   const [profileStatus, setProfileStatus] = useState("draft");
   const [fulfillment, setFulfillment] = useState("digital");
-  const [payments, setPayments] = useState("sandbox");
+  const [payments, setPayments] = useState("direct_address,sandbox");
+
+  const selectedPayments = paymentMethodSet(payments);
+
+  function togglePaymentMethod(method: string, on: boolean): void {
+    const next = new Set(selectedPayments);
+    if (on) next.add(method);
+    else next.delete(method);
+    setPayments(PAYMENT_METHODS.map(([value]) => value).filter((value) => next.has(value)).join(","));
+  }
 
   async function loadProfile() {
     const r = await act("读取店铺资料", () => call("storeProfile"), true);
@@ -433,11 +459,12 @@ export function StorePanel() {
     setAction(null);
   }
 
-  async function payNow(order: any) {
+  async function payNow(order: any, overrideRef?: string) {
+    const ref = (overrideRef !== undefined ? overrideRef : payRef).trim();
     const r = await act("确认收款 " + short(order.order_id, 12, 4), () =>
       call("storePay", {
         params: { order_id: order.order_id },
-        body: { payment_ref: payRef.trim(), provider: "admin" },
+        body: { payment_ref: ref, provider: "admin" },
       }),
     );
     if (r) {
@@ -502,10 +529,36 @@ export function StorePanel() {
   }
 
   /* —— 支付配置 —— */
-  const [provider, setProvider] = useState("sandbox");
+  const [provider, setProvider] = useState("direct_address");
   const [endpoint, setEndpoint] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
   const [secretSet, setSecretSet] = useState(false);
+  const [directAddress, setDirectAddress] = useState("");
+  const [directNetwork, setDirectNetwork] = useState("");
+  const [directInstructions, setDirectInstructions] = useState("");
+  const [btcpayStoreId, setBtcpayStoreId] = useState("");
+  const [btcpayXpubMasked, setBtcpayXpubMasked] = useState("");
+  const [btcpayWebhookReady, setBtcpayWebhookReady] = useState(false);
+  const [btcpayXpubInput, setBtcpayXpubInput] = useState("");
+  const [wallet, setWallet] = useState<any>(null);
+  const [invoices, setInvoices] = useState<any[]>([]);
+  const [walletDialogOpen, setWalletDialogOpen] = useState(false);
+  const [newXpub, setNewXpub] = useState("");
+
+  async function loadWallet(quiet = false) {
+    const r = await act("读取钱包状态", () => call("storeBtcpayWallet"), quiet);
+    if (r?.wallet) {
+      setWallet(r.wallet);
+      setBtcpayStoreId(r.wallet.store_id || "");
+      setBtcpayXpubMasked(r.wallet.xpub_masked || "");
+      setBtcpayWebhookReady(Boolean(r.wallet.webhook_ready));
+    }
+  }
+
+  async function loadInvoices(quiet = false) {
+    const r = await act("刷新发票流水", () => call("storeBtcpayInvoices"), quiet);
+    if (r) setInvoices(r.invoices || []);
+  }
 
   async function loadPaymentConfig() {
     const r = await act("读取支付配置", () => call("storePaymentConfig"), true);
@@ -514,16 +567,85 @@ export function StorePanel() {
       setProvider(p.provider || "sandbox");
       setEndpoint(p.endpoint_url || "");
       setSecretSet(Boolean(p.webhook_secret_set));
+      setDirectAddress(p.direct_address || "");
+      setDirectNetwork(p.direct_network || "");
+      setDirectInstructions(p.direct_instructions || "");
+      setBtcpayStoreId(p.btcpay_store_id || "");
+      setBtcpayXpubMasked(p.btcpay_xpub_masked || "");
+      setBtcpayWebhookReady(Boolean(p.btcpay_webhook_ready));
+      if (p.btcpay_store_id && p.btcpay_api_key_set) {
+        void (async () => {
+          await loadWallet(true);
+          await loadInvoices(true);
+        })();
+      } else {
+        setWallet(null);
+        setInvoices([]);
+      }
     }
   }
 
   async function savePaymentConfig() {
-    const body: Record<string, unknown> = { provider, endpoint_url: endpoint };
-    if (webhookSecret) body.webhook_secret = webhookSecret;
+    let body: Record<string, unknown>;
+    if (provider === "direct_address") {
+      if (!directAddress.trim()) {
+        toast("请填写收款钱包地址或闪电地址", "bad");
+        return;
+      }
+      body = {
+        provider,
+        direct_address: directAddress,
+        direct_network: directNetwork,
+        direct_instructions: directInstructions,
+      };
+    } else {
+      body = { provider, endpoint_url: endpoint };
+      if (webhookSecret) body.webhook_secret = webhookSecret;
+    }
     const r = await act("保存支付配置", () => call("storePaymentConfigSet", { body }));
     if (r) {
       setWebhookSecret("");
       await loadPaymentConfig();
+    }
+  }
+
+  async function provisionBtcpay() {
+    const xpub = btcpayXpubInput.trim();
+    if (!xpub) {
+      toast("请粘贴钱包只读 zpub / xpub", "bad");
+      return;
+    }
+    const r = await act("一键开通 BTCPay", () =>
+      call("storeBtcpayProvision", { body: { xpub } }),
+    );
+    if (r) {
+      setBtcpayXpubInput("");
+      toast("BTCPay 已自动开通，Webhook 已就绪", "good");
+      if (r.payment) {
+        setBtcpayStoreId(r.payment.btcpay_store_id || r.store_id || "");
+        setBtcpayXpubMasked(r.payment.btcpay_xpub_masked || r.xpub_masked || "");
+        setBtcpayWebhookReady(Boolean(r.payment.btcpay_webhook_ready ?? r.webhook_ready));
+      }
+      await loadPaymentConfig();
+    }
+  }
+
+  async function updateWallet() {
+    const xpub = newXpub.trim();
+    if (!xpub) {
+      toast("请填写新的只读 zpub / xpub", "bad");
+      return;
+    }
+    const r = await act("更换收款钱包", () =>
+      call("storeBtcpayWalletSet", { body: { xpub } }),
+    );
+    if (r?.wallet) {
+      setWallet(r.wallet);
+      setBtcpayXpubMasked(r.wallet.xpub_masked || "");
+      setBtcpayWebhookReady(Boolean(r.wallet.webhook_ready));
+      setNewXpub("");
+      setWalletDialogOpen(false);
+      toast("收款钱包已更新并刷新预览地址", "good");
     }
   }
 
@@ -774,7 +896,7 @@ export function StorePanel() {
   }
 
   useEffect(() => {
-    void Promise.all([loadProfile(), reloadProducts(), loadOrders(), loadSummary()]);
+    void Promise.all([loadProfile(), reloadProducts(), loadOrders(), loadSummary(), loadPaymentConfig()]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -801,6 +923,19 @@ export function StorePanel() {
             <Field label="总额">{yuan(o.total_minor)} {o.currency}</Field>
             <Field label="买家"><span className="mono" style={{ userSelect: "all" }}>{o.pairwise_uid}</span></Field>
             <Field label="支付流水"><span className="mono">{o.payment_ref || "—"}</span></Field>
+            {o.payment_method === "direct_address" && o.payment_instructions ? (
+              <>
+                <Field label="直连收款地址">
+                  <span className="mono" style={{ userSelect: "all" }}>{o.payment_instructions.address}</span>
+                </Field>
+                {o.payment_instructions.network ? (
+                  <Field label="网络/币种">{o.payment_instructions.network}</Field>
+                ) : null}
+                {o.payment_instructions.instructions ? (
+                  <Field label="收款说明">{o.payment_instructions.instructions}</Field>
+                ) : null}
+              </>
+            ) : null}
             <Field label="收货地址">{o.address_revealed ? "已揭示" : o.address_received ? "已收到（未揭示）" : "未收到"}</Field>
             <Field label="交付状态">{o.delivery_state || "—"}</Field>
             <Field label="创建">{ago(o.created_at_ms)}</Field>
@@ -826,22 +961,49 @@ export function StorePanel() {
         />
       );
     } else if (action.kind === "pay") {
+      const directOrder = o.payment_method === "direct_address";
       dialogTitle = "确认收款 " + short(o.order_id, 12, 4);
       dialogBody = (
         <>
+          {directOrder && o.payment_instructions ? (
+            <div style={{ marginBottom: 10 }}>
+              <p className="hint">
+                买家应已按以下收款信息完成点对点转账；请核对到账后填写转账流水号/哈希，或点击「快捷确认」。
+              </p>
+              <div className="grid2">
+                <Field label="收款地址">
+                  <span className="mono" style={{ userSelect: "all" }}>{o.payment_instructions.address}</span>
+                </Field>
+                {o.payment_instructions.network ? (
+                  <Field label="网络/币种">{o.payment_instructions.network}</Field>
+                ) : null}
+              </div>
+              {o.payment_instructions.instructions ? (
+                <p className="hint">收款说明：{o.payment_instructions.instructions}</p>
+              ) : null}
+            </div>
+          ) : null}
           <p className="hint">
             确认收款 = 记录支付渠道的结算流水（payment_ref 必填），订单进入「待交付」。
             sandbox 是模拟通道，不会真实扣款；请在渠道核实到账后再确认。
           </p>
-          <Field label="支付流水号 payment_ref" hint="例如 sandbox:order-1001 或渠道交易号">
+          <Field
+            label="支付流水号 payment_ref"
+            hint={directOrder ? "填写链上转账哈希，或点击下方「快捷确认」生成直连收款流水" : "例如 sandbox:order-1001 或渠道交易号"}
+          >
             <TInput mono value={payRef} placeholder="provider:ref" onChange={(e) => setPayRef(e.target.value)} />
           </Field>
-          <p className="hint">买家绑定过连接卡时，本次进度会自动推送到其会话。</p>
+          <p className="hint">买家绑定过连接卡时，本次进度会自动推送到其会话，确认收款后也会通过 notify_hub 通知顾客。</p>
         </>
       );
       dialogActions = (
         <>
           <Button onClick={closeAction}>取消</Button>
+          {directOrder ? (
+            <Button disabled={!!busy} onClick={() => payNow(o, "direct:" + o.order_id)}>
+              快捷确认
+            </Button>
+          ) : null}
           <Button variant="filled" disabled={!payRef.trim() || !!busy} onClick={() => payNow(o)}>
             确认收款
           </Button>
@@ -1034,9 +1196,22 @@ export function StorePanel() {
             <Field label="fulfillment_methods" hint="空格分隔：digital physical booking gift_card">
               <TInput mono value={fulfillment} onChange={(e) => setFulfillment(e.target.value)} />
             </Field>
-            <Field label="payment_methods" hint="空格分隔：sandbox btcpay webhook">
-              <TInput mono value={payments} onChange={(e) => setPayments(e.target.value)} />
-            </Field>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <span className="field-label">收款方式 payment_methods</span>
+              <p className="hint" style={{ margin: "4px 0 8px" }}>
+                零服务器门槛推荐勾选 direct_address（个人直连收款地址），无需自建 BTCPay 或 Webhook 服务器即可收款。
+              </p>
+              <div className="row" style={{ gap: 14, flexWrap: "wrap" }}>
+                {PAYMENT_METHODS.map(([value, label]) => (
+                  <Check
+                    key={value}
+                    label={label}
+                    checked={selectedPayments.has(value)}
+                    onChange={(on) => togglePaymentMethod(value, on)}
+                  />
+                ))}
+              </div>
+            </div>
           </div>
           <Field label="描述">
             <TextArea rows={2} value={desc} onChange={(e) => setDesc(e.target.value)} />
@@ -1275,24 +1450,220 @@ export function StorePanel() {
 
       <Section
         title="支付配置"
-        note="webhook_secret 只写不读；sandbox 是模拟通道，页面不承诺真实结算"
+        note="direct_address 零服务器门槛直连收款；btcpay 支持只读 xpub/zpub 一键自动开通；webhook_secret 只写不读"
         actions={<Button size="sm" onClick={loadPaymentConfig}>读取</Button>}
       >
         <div className="grid2">
           <Field label="provider">
             <TSelect label="provider" value={provider} onChange={setProvider} options={PROVIDERS} />
           </Field>
-          <Field label="endpoint_url">
-            <TInput mono value={endpoint} placeholder="https://pay.example.com/callback" onChange={(e) => setEndpoint(e.target.value)} />
-          </Field>
         </div>
-        <Field label="webhook_secret" hint={secretSet ? "已设置（留空则不修改，至少 16 字节）" : "未设置；设置后回调须带 X-Popopx-Signature"}>
-          <TInput mono type="password" value={webhookSecret} onChange={(e) => setWebhookSecret(e.target.value)} />
-        </Field>
-        <div className="row" style={{ marginTop: 10 }}>
-          <Button variant="filled" onClick={savePaymentConfig}>保存配置</Button>
-        </div>
+        {provider === "direct_address" ? (
+          <>
+            <Field
+              label="收款钱包地址 / 闪电地址（必填）"
+              hint="BTC bc1q... / Lightning alice@getalby.com / USDT 等链上地址；保存后买家下单会看到。只填收款地址，绝不填写私钥或助记词"
+            >
+              <TInput mono value={directAddress} placeholder="bc1q... 或 alice@getalby.com" onChange={(e) => setDirectAddress(e.target.value)} />
+            </Field>
+            <div className="grid2">
+              <Field label="网络 / 币种标识（可选）" hint="例如 BTC-CHAIN / LIGHTNING / CUSTOM">
+                <TInput mono value={directNetwork} placeholder="BTC-CHAIN" onChange={(e) => setDirectNetwork(e.target.value)} />
+              </Field>
+            </div>
+            <Field label="给顾客的静态收款说明（≤ 500 字，可选）" hint="例如：转账时请备注订单号后 6 位，店主核对后秒发卡密">
+              <TextArea rows={3} maxLength={500} value={directInstructions} onChange={(e) => setDirectInstructions(e.target.value)} />
+            </Field>
+            <p className="hint">
+              买家创建订单后，订单详情与聊天推送会附带以上收款信息；你核对到账后在订单行点击「确认收款」即可推进订单并通知顾客。
+            </p>
+            <div className="row" style={{ marginTop: 10 }}>
+              <Button variant="filled" disabled={!directAddress.trim() || !!busy} onClick={savePaymentConfig}>保存配置</Button>
+            </div>
+          </>
+        ) : null}
+        {provider === "btcpay" ? (
+          <>
+            <div style={{ padding: 12, borderRadius: 12, border: "1px solid rgba(255,255,255,0.12)", marginBottom: 12 }}>
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong>一键自动开通（推荐，只需贴入钱包只读 zpub/xpub）</strong>
+                {btcpayStoreId ? <Chip tone="g">已绑定 Store</Chip> : <Chip tone="i">未开通</Chip>}
+                {btcpayWebhookReady ? <Chip tone="g">Webhook 已就绪</Chip> : null}
+              </div>
+              <p className="hint" style={{ margin: "6px 0" }}>
+                如何从 BlueWallet / Sparrow / 硬件钱包导出只读公钥：打开钱包账户设置 → 导出扩展公钥（选 zpub 或 xpub）→ 粘贴到下方。
+                只粘贴只读公钥，绝不输入私钥或助记词。
+              </p>
+              <Field label="只读扩展公钥（xpub / ypub / zpub / tpub / vpub）">
+                <TInput mono value={btcpayXpubInput} placeholder="zpub6... 或 xpub6..." onChange={(e) => setBtcpayXpubInput(e.target.value)} />
+              </Field>
+              <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: "wrap" }}>
+                <Button variant="filled" disabled={!btcpayXpubInput.trim() || !!busy} onClick={provisionBtcpay}>
+                  一键开通
+                </Button>
+                {btcpayStoreId ? (
+                  <Button size="sm" disabled={!!busy} onClick={() => loadWallet()}>刷新钱包状态</Button>
+                ) : null}
+              </div>
+              {btcpayStoreId ? (
+                <p className="hint" style={{ marginTop: 8 }}>
+                  已绑定 Store ID：<span className="mono" style={{ userSelect: "all" }}>{btcpayStoreId}</span> · Webhook 已就绪
+                </p>
+              ) : null}
+            </div>
+            <details>
+              <summary className="hint" style={{ cursor: "pointer" }}>高级：手动填写自有 BTCPay 端点与密钥</summary>
+              <div style={{ marginTop: 8 }}>
+                <div className="grid2">
+                  <Field label="endpoint_url">
+                    <TInput mono value={endpoint} placeholder="https://pay.example.com/callback" onChange={(e) => setEndpoint(e.target.value)} />
+                  </Field>
+                </div>
+                <Field label="webhook_secret" hint={secretSet ? "已设置（留空则不修改，至少 16 字节）" : "未设置；设置后回调须带签名"}>
+                  <TInput mono type="password" value={webhookSecret} onChange={(e) => setWebhookSecret(e.target.value)} />
+                </Field>
+                <div className="row" style={{ marginTop: 10 }}>
+                  <Button variant="filled" disabled={!!busy} onClick={savePaymentConfig}>保存手动配置</Button>
+                </div>
+              </div>
+            </details>
+          </>
+        ) : null}
+        {provider === "webhook" || provider === "sandbox" ? (
+          <>
+            {provider === "webhook" ? (
+              <>
+                <div className="grid2">
+                  <Field label="endpoint_url">
+                    <TInput mono value={endpoint} placeholder="https://pay.example.com/callback" onChange={(e) => setEndpoint(e.target.value)} />
+                  </Field>
+                </div>
+                <Field label="webhook_secret" hint={secretSet ? "已设置（留空则不修改，至少 16 字节）" : "未设置；设置后回调须带 X-Popopx-Signature"}>
+                  <TInput mono type="password" value={webhookSecret} onChange={(e) => setWebhookSecret(e.target.value)} />
+                </Field>
+              </>
+            ) : (
+              <p className="hint">sandbox 是模拟通道，不会真实扣款；仅用于演练下单、交付与退款流程。</p>
+            )}
+            <div className="row" style={{ marginTop: 10 }}>
+              <Button variant="filled" disabled={!!busy} onClick={savePaymentConfig}>保存配置</Button>
+            </div>
+          </>
+        ) : null}
       </Section>
+
+      {provider === "btcpay" || btcpayStoreId ? (
+        <Section
+          title="我的 Store 与收款钱包（非托管只读）"
+          note="直接在店铺后台管理 BTCPay Store 与只读收款钱包；API Key 与 webhook_secret 只在服务端使用，绝不回显"
+          actions={
+            <Button size="sm" disabled={!!busy} onClick={() => loadWallet()}>
+              刷新钱包状态
+            </Button>
+          }
+        >
+          {btcpayStoreId ? (
+            <>
+              <div className="grid2">
+                <Field label="Store ID">
+                  <span className="mono" style={{ userSelect: "all" }}>{btcpayStoreId}</span>
+                </Field>
+                <Field label="只读公钥摘要">
+                  <span className="mono">{wallet?.xpub_masked || btcpayXpubMasked || "—"}</span>
+                </Field>
+                <Field label="状态">
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Chip tone={wallet?.enabled === false ? "w" : "g"}>
+                      {wallet?.enabled === false ? "未启用" : "已启用"}
+                    </Chip>
+                    <Chip tone={(btcpayWebhookReady || wallet?.webhook_ready) ? "g" : "w"}>
+                      Webhook 已就绪
+                    </Chip>
+                  </div>
+                </Field>
+              </div>
+              <p className="hint">
+                请核对第 1 个派生地址是否与您手机/硬件钱包一致，确认无误即可安心收款。
+              </p>
+              {wallet?.addresses?.length ? (
+                <div className="grid2">
+                  {wallet.addresses.slice(0, 3).map((addr: string, i: number) => (
+                    <Field key={addr + "-" + i} label={"派生收款地址 #" + (i + 1)}>
+                      <span className="mono" style={{ userSelect: "all" }}>{addr}</span>
+                    </Field>
+                  ))}
+                </div>
+              ) : (
+                <p className="hint">还没有读取到预览地址；点击「刷新钱包状态」从 BTCPay 拉取前 3 个派生地址。</p>
+              )}
+              <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap" }}>
+                <Button
+                  size="sm"
+                  disabled={!!busy}
+                  onClick={() => {
+                    setNewXpub("");
+                    setWalletDialogOpen(true);
+                  }}
+                >
+                  更换收款钱包（更新 zpub/xpub）
+                </Button>
+                <Button size="sm" disabled={!!busy} onClick={() => loadInvoices()}>刷新发票流水</Button>
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <Table
+                  rows={invoices}
+                  empty="（还没有发票流水，点击「刷新发票流水」）"
+                  cols={[
+                    { label: "invoiceId", render: (inv: any) => <span className="mono">{short(inv.invoiceId, 14, 4)}</span> },
+                    { label: "关联订单", render: (inv: any) => <span className="mono">{inv.orderId || "—"}</span> },
+                    { label: "金额", num: true, render: (inv: any) => `${inv.amount || "—"} ${inv.currency || ""}` },
+                    {
+                      label: "状态",
+                      render: (inv: any) => (
+                        <Chip tone={inv.status === "Settled" ? "g" : inv.status === "Expired" ? "w" : "i"}>
+                          {inv.status || "—"}
+                        </Chip>
+                      ),
+                    },
+                    { label: "创建时间", render: (inv: any) => (inv.createdAtMs ? ago(inv.createdAtMs) : String(inv.createdTime || "—")) },
+                    {
+                      label: "结账链接",
+                      render: (inv: any) => (
+                        inv.checkoutLink
+                          ? <a href={inv.checkoutLink} target="_blank" rel="noreferrer">打开</a>
+                          : "—"
+                      ),
+                    },
+                  ]}
+                />
+              </div>
+            </>
+          ) : (
+            <p className="hint">
+              先在支付配置里点击「一键开通」绑定只读 zpub/xpub；开通后这里会显示 Store ID、前 3 个派生收款地址和最近 20 笔发票流水。
+            </p>
+          )}
+          <Dialog
+            open={walletDialogOpen}
+            onOpenChange={setWalletDialogOpen}
+            title="更换收款钱包（更新 zpub/xpub）"
+            actions={
+              <>
+                <Button onClick={() => setWalletDialogOpen(false)}>取消</Button>
+                <Button variant="filled" disabled={!newXpub.trim() || !!busy} onClick={updateWallet}>确认更换</Button>
+              </>
+            }
+          >
+            <p className="hint">
+              只接受只读扩展公钥（xpub / ypub / zpub / tpub / vpub）；私钥、WIF 与助记词会被拒绝。
+              更换后 BTCPay 会热更新 BTC-CHAIN 收款钱包并刷新预览地址。
+            </p>
+            <Field label="新的只读扩展公钥">
+              <TInput mono value={newXpub} placeholder="zpub6... 或 xpub6..." onChange={(e) => setNewXpub(e.target.value)} />
+            </Field>
+          </Dialog>
+        </Section>
+      ) : null}
 
       <Section
         title="高级与开发者工具（Developer & Ledger Tools）"

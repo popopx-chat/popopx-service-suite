@@ -185,6 +185,10 @@ var API = {
   storeGiftCards: ["GET", "/api/v1/store/admin/gift-cards"],
   storePaymentConfig:["GET", "/api/v1/store/admin/payment-config"],
   storePaymentConfigSet:["PUT", "/api/v1/store/admin/payment-config"],
+  storeBtcpayProvision:["POST", "/api/v1/store/admin/payment/btcpay/auto-provision"],
+  storeBtcpayWallet:["GET", "/api/v1/store/admin/payment/btcpay/wallet"],
+  storeBtcpayWalletSet:["PUT", "/api/v1/store/admin/payment/btcpay/wallet"],
+  storeBtcpayInvoices:["GET", "/api/v1/store/admin/payment/btcpay/invoices"],
   storeSummary:   ["GET", "/api/v1/store/admin/summary"],
 
   /* —— 平台账本（内部整数分记账） —— */

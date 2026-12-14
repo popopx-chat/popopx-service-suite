@@ -36,8 +36,8 @@ body:
     id: schema
     attributes:
       label: Schema version
-      description: From `GET /health/ready` → `schema_version` (e.g. 14).
-      placeholder: "14"
+      description: From `GET /health/ready` → `schema_version` (e.g. 15).
+      placeholder: "15"
     validations:
       required: true
   - type: input

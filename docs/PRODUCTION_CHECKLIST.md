@@ -56,15 +56,15 @@ POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/a
   `"node_connected": false` 是设计内降级——网关照常服务，后台带退避重连。这不是安装失败；
   只有 `/health/live` 不应答或 `/health/ready` 回 503 才按故障处理（§2）。
 
-### 0.4 v1.1.0 → schema v14：先热备，不支持降级
+### 0.4 v1.1.0 → schema v15：先热备，不支持降级
 
-- `v1.1.0` 的 `SCHEMA_VERSION` 是 **3**；当前树是 **14**。新代码首次打开旧库时按步自动迁移
+- `v1.1.0` 的 `SCHEMA_VERSION` 是 **3**；当前树是 **15**。新代码首次打开旧库时按步自动迁移
   （`Database._ensure_bootstrapped()`），并在迁移前自动生成一份
   `<db>.pre-migration-v3-<UTC>.bak`。
 - 升级前**必须**由运维在旧版本仍运行（最好已停写）时另做一份已验证热备
   （`integrity_check` = ok、0600、与库目录分离，见 §5）：自动备份是在新代码开始迁移时才
   生成的，不能替代升级前的运维备份。同时确认磁盘能再放下一份完整备份。
-- **数据库不支持降级**：迁移是单向的，v1.1.0 代码打开 v14 库不在支持范围。唯一"降级"路径
+- **数据库不支持降级**：迁移是单向的，v1.1.0 代码打开 v15 库不在支持范围。唯一"降级"路径
   是恢复升级前备份（停服务 → 移走 `-wal`/`-shm` → 放回备份 → `chmod 600` →
   `integrity_check`）；签名更新器同样只升不降（§6）。细节见
   [`docs/operations/DATABASE_MIGRATION.md`](operations/DATABASE_MIGRATION.md)。
@@ -104,7 +104,7 @@ sudo -u popopx POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 |---|---|---|---|
 | `GET /healthz` | 富状态 JSON：`ok`、`node_connected`、`service_id`、`version` | 进程无法应答 | 人、既有部署（保持不变） |
 | `GET /health/live` | **存活**：进程/事件循环应答，`200 {"status":"live","version":"1.2.0"}` | 进程无法应答 | `docker-compose.yml` 的 healthcheck（已接）；外部编排可把它当 systemd/launchd 的 restart 判据（本仓库的 launchd 单位仍按进程退出重启，未改为 HTTP 探测） |
-| `GET /health/ready` | **就绪**：SQLite 执行 `SELECT 1` 且 `PRAGMA user_version` == `SCHEMA_VERSION`（v14）；就绪 `200 {"status":"ready","schema_version":14}`，否则 `503`（`database_unavailable` / `schema_mismatch`） | DB 打不开、文件损坏、schema 不是本代码期望的版本 | 负载均衡摘流、滚动升级门 |
+| `GET /health/ready` | **就绪**：SQLite 执行 `SELECT 1` 且 `PRAGMA user_version` == `SCHEMA_VERSION`（v15）；就绪 `200 {"status":"ready","schema_version":15}`，否则 `503`（`database_unavailable` / `schema_mismatch`） | DB 打不开、文件损坏、schema 不是本代码期望的版本 | 负载均衡摘流、滚动升级门 |
 
 三条都是公开路由（不带 `X-Admin-Token`），都不写库；`/health/ready` 的失败是
 **fail-closed**：任何异常都回 503，而不是 200。
