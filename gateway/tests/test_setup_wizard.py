@@ -33,35 +33,6 @@ def _clean_env(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-@pytest.fixture()
-def setup_state(tmp_path):
-    directory = tmp_path / "deploy"
-    directory.mkdir()
-    return setup_mode.SetupState.load_or_create(directory), directory
-
-
-@pytest.fixture()
-def wizard_client(setup_state, tmp_path, monkeypatch):
-    _clean_env(monkeypatch)
-    state, directory = setup_state
-    from app.setup_app import create_setup_app
-
-    fired = []
-    app = create_setup_app(
-        state=state,
-        root=ROOT,
-        env_target=directory / ".env",
-        host="127.0.0.1",
-        port=PORT,
-        lan_address=LAN,
-        version="1.2.0",
-        on_complete=lambda: fired.append(True),
-        probes={"cloudflared": False, "nginx": True},
-    )
-    client = TestClient(app, raise_server_exceptions=False)
-    return {"client": client, "state": state, "dir": directory, "fired": fired}
-
-
 # ── cold start: the decision and the thin app ───────────────────────────────
 
 
@@ -127,6 +98,7 @@ def test_status_payload_carries_no_secret(wizard_client):
     assert body["lan_ip"] == LAN
     assert body["probes"] == {"cloudflared": False, "nginx": True}
     assert body["token_required"] is True
+    assert body["privacy_no_ip_log"] is True
     assert state.token is not None and state.token not in response.text
 
 
@@ -169,6 +141,7 @@ def test_apply_is_atomic_0600_and_boots_through_the_real_loader(wizard_client):
     body = response.json()
     assert body["ok"] is True and body["mode"] == "lan"
     assert body["public_base_url"] == "http://%s:%d" % (LAN, PORT)
+    assert body["privacy_no_ip_log"] is True
     assert body["admin_token_generated"] is True
     assert len(body["admin_token"]) == 64
     assert body["backup"] is None
@@ -182,6 +155,7 @@ def test_apply_is_atomic_0600_and_boots_through_the_real_loader(wizard_client):
     assert written["POPOPX_GATEWAY_PORT"] == str(PORT)
     assert written["POPOPX_PUBLIC_BASE_URL"] == "http://%s:%d" % (LAN, PORT)
     assert written["POPOPX_ADMIN_TOKEN"] == body["admin_token"]
+    assert written["POPOPX_PRIVACY_NO_IP_LOG"] == "true"
 
     state_file = directory / setup_mode.STATE_FILENAME
     assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
@@ -302,6 +276,7 @@ def test_the_example_template_documents_the_wizard_keys():
         "POPOPX_BTCPAY_STORE_URL=",
         "POPOPX_BTCPAY_STORE_ID=",
         "POPOPX_BTCPAY_API_KEY=",
+        "POPOPX_PRIVACY_NO_IP_LOG=",
     ):
         assert key in text, key
     keys = {
@@ -309,4 +284,4 @@ def test_the_example_template_documents_the_wizard_keys():
         for line in text.splitlines()
         if line and not line.startswith("#") and "=" in line and line.startswith("POPOPX_")
     }
-    assert len(keys) == 100
+    assert len(keys) == 101

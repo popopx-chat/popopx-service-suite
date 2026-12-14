@@ -13,6 +13,54 @@ if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
 ADMIN_TOKEN = "pytest-admin-token-0123456789abcdef"
+LAN = "192.0.2.9"
+PORT = 8787
+
+
+def clear_popopx_env(monkeypatch):
+    for key in [k for k in os.environ if k.startswith("POPOPX_")]:
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture()
+def setup_state(tmp_path):
+    """A fresh 0600 wizard state directory with a one-time token."""
+    from app.setup_mode import SetupState
+
+    directory = tmp_path / "deploy"
+    directory.mkdir()
+    return SetupState.load_or_create(directory), directory
+
+
+@pytest.fixture()
+def wizard_client(setup_state, monkeypatch):
+    """The thin setup app over a temporary root, driven from host `testclient`.
+
+    `testclient` is *not* loopback, so every request exercises the setup-token
+    gate; the fixture hands over the token so tests that intend to succeed can.
+    """
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    clear_popopx_env(monkeypatch)
+    state, directory = setup_state
+    from app.setup_app import create_setup_app
+
+    root = Path(__file__).resolve().parents[2]
+    fired = []
+    app = create_setup_app(
+        state=state,
+        root=root,
+        env_target=directory / ".env",
+        host="127.0.0.1",
+        port=PORT,
+        lan_address=LAN,
+        version="1.2.0",
+        on_complete=lambda: fired.append(True),
+        probes={"cloudflared": False, "nginx": True},
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    return {"client": client, "state": state, "dir": directory, "fired": fired}
 
 
 @pytest.fixture()

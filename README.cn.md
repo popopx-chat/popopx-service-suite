@@ -110,7 +110,7 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 远程节点必须是 `wss://` 并记录远程放行。以上全部可跳过：不填就写安全默认值，启动时没有任何
 降级。
 
-**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 100 键 `.env`
+**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 101 键 `.env`
 （保留操作者已有值与注释，绝不把非 POPOPX 杂项带进来），先让组合文本在临时文件上过一遍
 真实的 `load_config`（loader 会拒的文件永远落不成 `.env`），然后原子写入：原 `.env` →
 `.env.bak-<UTC>`（`0600`），新文件走 mkstemp + fchmod `0600` + fsync + `os.replace`。
@@ -124,6 +124,63 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 `docker compose logs gateway | grep 'setup code'`，host 网络下向导就在发布端口上）。向导写
 出的 `.env` 在容器**内部**，容器重建后向导会再次启动；需要重建的部署请保留宿主侧 `.env`
 （compose `env_file`），或设置 `POPOPX_ZERO_CONFIG=on` 走卷持久化的 1.x 引导路径。
+
+## 零 IP 留存隐私模式与 Cloudflare Tunnel 双向隐身部署
+
+`POPOPX_PRIVACY_NO_IP_LOG`（默认 `true`）让网关在最外层 ASGI 层抹除访问者来源地址，
+早于任何其他观察者：
+
+- `scope["client"]` 被改写为 `("0.0.0.0", 0)`：`request.client.host` 与一切 ASGI 级记录
+  读到的都是占位符，而不是真实地址；
+- 所有携带来源 IP 的请求头都从 scope 中剥离（`X-Forwarded-For`、`X-Real-IP`、
+  `CF-Connecting-IP`、`True-Client-IP`、`Forwarded`、`X-Client-IP`、
+  `X-Cluster-Client-IP`、`Client-IP`、`X-Originating-IP`、`CF-Pseudo-IPv4`）——即使隧道或
+  nginx 把地址塞了进来，应用代码也无从取回；协议头（`Host`、`X-Forwarded-Proto`/`-Host`、
+  `Cookie`）原样保留，Host 校验与 H5 HMAC 照常工作；
+- 这一层最后挂载，因此先于 `admin_gate`、体积限制、路由、限流器、审计写入与异常处理器执行：
+  本该携带地址的记录一律写 `0.0.0.0` / `redacted`；姿态由 `/api/v1/diagnostics` 的
+  `config.privacy_no_ip_log` 报告；
+- 剥除前先捕获两个事实放到 scope 上：剥除前的 loopback 布尔值（服务目录默认的「仅本机写」
+  规则查它，所以地址被抹掉后本地注册照常可用）与 `client_redacted` 标记。
+  `POPOPX_PRIVACY_NO_IP_LOG=0` 则逐字节恢复历史的 IP 行为。
+
+开关就是 `/setup` 向导里一级的「零 IP 留存隐私模式（推荐）」复选框（默认已勾选，写入
+`POPOPX_PRIVACY_NO_IP_LOG=true`），`GET /api/v1/setup/status` 会返回它、apply 响应会回显它，
+控制台「设置 → 网关与隐私」面板与诊断表也都会显示。商城 / 预约 / 文章 H5 的功能完全不变：
+页面照常渲染、配对 HMAC 照常验签——消失的只有访问者的来源地址。
+
+### Cloudflare Tunnel：双向零公网 IP
+
+配合 Cloudflare Tunnel，部署在两个方向上同时隐身：主机不开放任何入站端口、不持有公网
+地址，Cloudflare 持有公网域名与 TLS，网关自身留存**零**个访问者 IP。此布局不需要部署
+`popopx-chat-cli`。
+
+1. **快速试用（临时域名）。** 在网关旁边运行下列命令，把终端打印的
+   `https://<随机名>.trycloudflare.com` 填回向导的隧道域名字段：
+
+   ```bash
+   cloudflared tunnel --url http://127.0.0.1:8787        # macOS / Linux
+   cloudflared.exe tunnel --url http://127.0.0.1:8787    # Windows
+   ```
+
+   临时域名每次重启都会变化，仅适合试用。
+
+2. **固定域名（Cloudflare Zero Trust）。** 在 Zero Trust 控制台 → Networks → Tunnels →
+   Create a tunnel → 选择 Cloudflared，命名为例如 `popopx-store`；在
+   「Install and run a connector」复制带 `--token` 的命令并在本机运行
+   （`cloudflared tunnel run --token <YOUR_TUNNEL_TOKEN>`）；在 Public Hostname 添加
+   `shop.yourdomain.com`，Service Type 选 `HTTP`，URL 填 `127.0.0.1:8787`；然后把固定
+   域名填进向导（或控制台面板），保持隐私开关开启，保存并启用。
+
+向导与控制台面板以中/英双语内嵌这份分步说明并提供一键复制按钮，内置状态行直接点名姿态：
+当前服务仅监听 `127.0.0.1:8787` 本地回环，所有外部流量均经 Cloudflare 加密出站隧道进入，
+且网关已自动剥离访问者 IP 头——无需部署 `popopx-chat-cli`，即可兼顾完整商城 / 预约 / 文章
+H5 与双向 IP 隐身。
+
+**套件内的证明。** `gateway/tests/test_privacy_no_ip.py` 驱动一个传输层会报告具体 peer
+并发送 `X-Forwarded-For` / `CF-Connecting-IP` 的真实 HTTP 栈：处理器看到的是 `0.0.0.0:0`，
+两个头都读不到，而 `X-Forwarded-Proto` 仍可读；websocket scope 同样被抹除；关闭时逐字节
+保留旧视图；真实网关的「仅本机写」目录规则在地址被抹掉后仍接受本地写入、仍拒绝远程对端。
 
 ## 协议与商标
 
@@ -185,8 +242,8 @@ popopx-service-suite/
 - 起服务要 Python 3.11 加 `gateway/requirements.txt` 里的 wheel。没装这些 wheel 的机器上并
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
-  `gateway/app/main.py:3916`）。这种机器能做的是跑 76 组自检里的 73 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4404 条 / 73 组** 就是这么来的，它不是一台正在
+  `gateway/app/main.py:3916`）。这种机器能做的是跑 77 组自检里的 74 组——运行器会把依赖那两个
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4422 条 / 74 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -1099,7 +1156,7 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（100 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（101 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
@@ -1166,11 +1223,11 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-12-14 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4404 条 / 73 组**：
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4422 条 / 74 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4686 条 / 76 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4704 条 / 77 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -1184,7 +1241,7 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
 所以 4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639；本批次重测后同一算式为
-4404 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4686。Phase 2.5 批次给两档
+4422 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4704。Phase 2.5 批次给两档
 再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
 签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
 Service Suite 2.0 批次给两档加同样的 319 条：八个 `suite.*` 组——identity 40、registry 55、
@@ -1208,11 +1265,16 @@ web 初始化批次给两档加同样的 47 条，组成全新一组 `app.setup_
 决策矩阵、`0600` 状态文件（一次性令牌、重启复用、恒时比较、世界可读拒启、永久完成锁）、
 三种接入方式的覆写矩阵（https 源修剪与拒绝、隧道 XOR 规则、局域网探测）、原子 `.env`
 组合器（模板顺序与注释保留、令牌只渲染一次、非 POPOPX 杂项不带入、重写先备份）以及用真实
-loader 拒掉不可启动组合文件的探针；都不需要 wheel。协议层在两种解释器下
+loader 拒掉不可启动组合文件的探针；都不需要 wheel。零 IP 隐私批次给两档加同样的 18 条：
+全新 stdlib 组 `app.privacy_mode`（10 条——http 与 websocket scope 一律改写为
+`0.0.0.0:0`、十个来源 IP 头拼写外加一个大小写变体全部剥离、协议头保留、剥除前的
+loopback 事实、lifespan 不动、关闭时完全透明），外加 `app.config` 255→260（默认开启、
+显式 on/off、非法值拒绝、banner 姿态）与 `app.setup_mode` 47→50（向导的默认开启、
+显式退出与非布尔拒绝）；都不需要 wheel。协议层在两种解释器下
 都是同样的 319 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-14 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4686 条 / 76 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4404 条 / 73 组**。CI 每次推送都会
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4704 条 / 77 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4422 条 / 74 组**。CI 每次推送都会
 同时重测 3.9 与 3.11。更新器那三组是 `updater.manifest`（37）、`updater.audit`（9）与
 `updater.manager`（20）：先验签后解析（未签名字节不进 JSON 解析器）、product/format/version/
 schema 四道门槛、按签名 size+SHA-256 的流式下载、哈希链审计（创世、篡改检测、链断拒绝追加）、
@@ -1343,8 +1405,8 @@ Setup Mode、错误的初始化码被拒且不写任何东西、apply 落出真�
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 76 组全绿、无 SKIPPED（本机实测 4686 条）
-../.venv/bin/python -m pytest                                # 359 passed，分布在 27 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 76、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 77 组全绿、无 SKIPPED（本机实测 4704 条）
+../.venv/bin/python -m pytest                                # 375 passed，分布在 28 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 77、联邦店铺 E2E 13、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13、隐私零 IP 15
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1353,9 +1415,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 76 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4686 checks passed across 76 groups` 且没有任何 `group(s) skipped`，pytest 要求 `359 passed`。
+  `4704 checks passed across 77 groups` 且没有任何 `group(s) skipped`，pytest 要求 `375 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `4404 checks passed across 73 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `4422 checks passed across 74 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。

@@ -130,7 +130,7 @@ and the node address must be a `ws(s)://` URL — production demands `wss://` fo
 node and records the remote opt-in. Every one of these is optional: skipping them writes
 the safe defaults and nothing degrades at boot.
 
-**Apply is the only write.** `POST /api/v1/setup/apply` composes the *entire* 100-key
+**Apply is the only write.** `POST /api/v1/setup/apply` composes the *entire* 101-key
 `.env` from the template (operator values and comments preserved, unknown non-POPOPX extras
 never carried in), runs the text through the real `load_config` on a temporary file before
 committing (a composed file the loader would refuse can never land as `.env`), then writes
@@ -149,6 +149,73 @@ the wizard is at the published port). The `.env` the wizard writes lives *inside
 container, so recreated containers start the wizard again; keep a host-side `.env` (compose
 `env_file`) for anything you recreate, or set `POPOPX_ZERO_CONFIG=on` to keep the volume-backed
 release-1.x bootstrap.
+
+## Zero-IP-Retention privacy mode and the Cloudflare Tunnel double-blind layout
+
+`POPOPX_PRIVACY_NO_IP_LOG` (default `true`) makes the gateway erase the visitor's source
+address at the outermost ASGI layer, before anything else can observe it:
+
+- `scope["client"]` is overwritten with `("0.0.0.0", 0)`, so `request.client.host` and
+  every ASGI-level record read the placeholder, never a real address;
+- every source-IP request header is stripped from the scope (`X-Forwarded-For`,
+  `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `Forwarded`, `X-Client-IP`,
+  `X-Cluster-Client-IP`, `Client-IP`, `X-Originating-IP`, `CF-Pseudo-IPv4`), so
+  application code cannot recover the address even when a tunnel or nginx put it there;
+  protocol headers (`Host`, `X-Forwarded-Proto`/`-Host`, `Cookie`) stay intact, so Host
+  validation and the H5 HMAC keep working;
+- the layer is added last, so it runs *before* `admin_gate`, the body limits, the router,
+  rate limiters, audit writes and exception handlers — a record that would have carried an
+  address writes `0.0.0.0` / `redacted`. The posture is reported as
+  `config.privacy_no_ip_log` on `/api/v1/diagnostics`;
+- two facts are captured before the erasure and stored on the scope: the pre-redaction
+  loopback flag (the catalog's default "local writes only" rule consults it, so local
+  registration keeps working with the address gone) and a `client_redacted` marker.
+  `POPOPX_PRIVACY_NO_IP_LOG=0` restores the historical IP-based behavior byte for byte.
+
+The switch is the first-class 「零 IP 留存隐私模式（推荐）」 checkbox in the `/setup`
+wizard (default checked, written as `POPOPX_PRIVACY_NO_IP_LOG=true`), is surfaced by
+`GET /api/v1/setup/status`, echoed in the apply response, and shown in the console's
+设置 → 网关与隐私 panel and the diagnostics table. Nothing about the storefront / booking
+/ article-H5 surface changes: the pages still render and the pairing HMACs still verify —
+only the visitor's source address is gone.
+
+### Cloudflare Tunnel: zero public IP in both directions
+
+Together with a Cloudflare Tunnel the deployment becomes invisible in both directions:
+the host opens no inbound port and owns no public address, Cloudflare holds the public
+hostname and TLS, and the gateway itself retains **zero** visitor IPs. No
+`popopx-chat-cli` is needed for this layout.
+
+1. **Quick trial (temporary hostname).** Run next to the gateway and paste the printed
+   `https://<random>.trycloudflare.com` hostname back into the wizard's tunnel-hostname
+   field:
+
+   ```bash
+   cloudflared tunnel --url http://127.0.0.1:8787        # macOS / Linux
+   cloudflared.exe tunnel --url http://127.0.0.1:8787    # Windows
+   ```
+
+   The hostname changes on every restart — trial only.
+
+2. **Fixed hostname (Cloudflare Zero Trust).** In the Zero Trust console → Networks →
+   Tunnels → Create a tunnel → Cloudflared, name it (e.g. `popopx-store`); under
+   "Install and run a connector" copy the `--token` command and run it on this host
+   (`cloudflared tunnel run --token <YOUR_TUNNEL_TOKEN>`); add a Public Hostname
+   `shop.yourdomain.com` with Service Type `HTTP` and URL `127.0.0.1:8787`; then enter
+   the fixed hostname in the wizard (or the console panel), keep the privacy switch on,
+   save, and enable.
+
+The wizard and the console panel render this guide bilingually with one-click copy
+buttons, and a built-in status line names the posture directly: 当前服务仅监听
+`127.0.0.1:8787` 本地回环，所有外部流量均经 Cloudflare 加密出站隧道进入，且网关已自动剥离
+访问者 IP 头——无需部署 `popopx-chat-cli`，即可兼顾完整商城 / 预约 / 文章 H5 与双向 IP 隐身。
+
+**Proof in the suite.** `gateway/tests/test_privacy_no_ip.py` drives a real HTTP stack
+whose transport reports a concrete peer and sends `X-Forwarded-For` / `CF-Connecting-IP`;
+the handler sees `0.0.0.0:0`, cannot read either header, and still reads
+`X-Forwarded-Proto`; websocket scopes are redacted too; the disabled mode preserves the
+legacy view byte for byte; and the real gateway's loopback-only catalog rule keeps
+accepting local writes with the address erased while refusing a remote peer.
 
 ## License and trademarks
 
@@ -217,7 +284,7 @@ popopx-service-suite/
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
   run 73 of the 76 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4404 checks across 73 groups** figure below is, and it is
+  as `SKIPPED` — that is what the **4422 checks across 74 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1366,7 +1433,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (100 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (101 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -1434,7 +1501,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 76 groups in total, run in one command:
+Every module ships a `self_test()`; 77 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1448,12 +1515,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-14
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4404 checks across 73 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4422 checks across 74 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4686 checks across 76 groups**, and the
+`gateway/requirements.txt` installed measures **4704 checks across 77 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1469,7 +1536,7 @@ e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavaila
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
 `4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
-`4404 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4686`. The Phase 2.5 batch adds the
+`4422 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4704`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1498,13 +1565,19 @@ constant-time compare, world-readable refusal, permanent completion lock), the t
 modes' override matrices (https-origin trimming and refusals, the tunnel XOR rules, the LAN
 detection), the atomic `.env` composer (template order and comments preserved, token rendered
 once, non-POPOPX extras never carried in, backup on rewrite) and the real-loader probe that
-refuses a composed file the gateway could not boot; none need a wheel. The protocol
+refuses a composed file the gateway could not boot; none need a wheel. The zero-IP privacy batch adds the same 18 checks to both tiers: a new stdlib group
+`app.privacy_mode` (10 — http and websocket scopes redacted to `0.0.0.0:0`, the ten
+stripped source-IP header spellings plus a capitalised name, protocol headers kept,
+the pre-redaction loopback fact, lifespan untouched, transparent when disabled)
+plus `app.config` 255→260 (default-on, explicit off/on, unreadable-value refusal,
+banner posture) and `app.setup_mode` 47→50 (the wizard's default-on, opt-out and
+non-boolean refusal); none need a wheel. The protocol
 layer is the same
 319 checks on both interpreters: without `cryptography`
 the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
 being skipped. Every figure above was re-measured on 2026-12-14 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4686 checks across 76 groups, exit 0** with the wheels installed
-and **4404 / 73** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+3.9.6 (fastapi 0.128.8): **4704 checks across 77 groups, exit 0** with the wheels installed
+and **4422 / 74** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
 `updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
@@ -1688,8 +1761,8 @@ remnants answer without widening the normal gate.
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 76 groups green, no SKIPPED (4686 here)
-../.venv/bin/python -m pytest                                # 359 passed across 27 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 76, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 77 groups green, no SKIPPED (4704 here)
+../.venv/bin/python -m pytest                                # 375 passed across 28 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 77, federated store E2E 13, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1699,11 +1772,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 76 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4686 checks passed across 76 groups` with no
-  `group(s) skipped`, and pytest `359 passed`.
+  requires the self-test line `4704 checks passed across 77 groups` with no
+  `group(s) skipped`, and pytest `375 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4404 checks passed across 73 groups` with exactly 3 named SKIPPED groups
+  `4422 checks passed across 74 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).

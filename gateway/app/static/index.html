@@ -31339,6 +31339,187 @@ function TokensPanel() {
 		})
 	] });
 }
+// src/tunnel-guide.tsx
+var G = {
+	copy: {
+		zh: "复制",
+		en: "Copy"
+	},
+	copied: {
+		zh: "已复制",
+		en: "Copied"
+	},
+	builtinHint: {
+		zh: "当前服务仅监听 127.0.0.1:{port} 本地回环，所有外部流量均经 Cloudflare 加密出站隧道进入，且网关会自动剥离访问者 IP 头——无需部署 popopx-chat-cli，即可兼顾完整商城 / 预约 / 文章 H5 与双向 IP 隐身。",
+		en: "This gateway listens on 127.0.0.1:{port} (loopback) only; every external request arrives through Cloudflare's outbound encrypted tunnel, and the gateway strips visitor IP headers automatically — no popopx-chat-cli needed, with the full storefront / booking / article H5 surface and two-way IP invisibility preserved."
+	},
+	quickTitle: {
+		zh: "快速隧道（临时域名，试用）",
+		en: "Quick tunnel (temporary hostname, trial)"
+	},
+	quickNote: {
+		zh: "无需域名和账号。命令运行后终端会打印一个 https://<随机名>.trycloudflare.com 地址，把它填到上方的隧道域名（或在首次启动后写回 .env）。",
+		en: "No domain or account needed. The command prints a https://<random>.trycloudflare.com address — paste it into the tunnel hostname field above (or write it back into .env after first boot)."
+	},
+	macLinux: {
+		zh: "macOS / Linux",
+		en: "macOS / Linux"
+	},
+	windows: {
+		zh: "Windows",
+		en: "Windows"
+	},
+	quickCaveat: {
+		zh: "临时地址每次重启都会变化，仅适合试用；长期使用请按下方固定域名步骤②配置。",
+		en: "The temporary address changes on every restart — trial only. For production use the fixed-hostname steps in ② below."
+	},
+	namedTitle: {
+		zh: "② 固定域名隧道（Cloudflare Zero Trust）",
+		en: "② Fixed hostname tunnel (Cloudflare Zero Trust)"
+	},
+	step1: {
+		zh: "登录 Cloudflare Zero Trust 控制台 → Networks → Tunnels → Create a tunnel → 选择 Cloudflared → 命名为例如 popopx-store。",
+		en: "Open the Cloudflare Zero Trust console → Networks → Tunnels → Create a tunnel → choose Cloudflared → name it e.g. popopx-store."
+	},
+	step2: {
+		zh: "在「Install and run a connector」中选择操作系统，复制带 --token 的安装命令并在本机运行。隧道是出站连接：无需在路由器或防火墙开放任何入站端口。",
+		en: "Under “Install and run a connector”, pick the OS, copy the --token install command and run it on this host. The tunnel dials outbound — no inbound port on the router or firewall."
+	},
+	step3: {
+		zh: "在 Public Hostname 中添加：Subdomain / Domain 例如 shop.yourdomain.com，Service Type 选 HTTP，URL 填 127.0.0.1:{port}。",
+		en: "Add a Public Hostname: Subdomain/Domain e.g. shop.yourdomain.com, Service Type HTTP, URL 127.0.0.1:{port}."
+	},
+	step4: {
+		zh: "把该固定域名填入上方的隧道域名，保持「零 IP 留存隐私模式（POPOPX_PRIVACY_NO_IP_LOG=true）」开启，保存并启用。",
+		en: "Paste the fixed hostname into the tunnel hostname field above, keep “Zero-IP-Retention privacy mode (POPOPX_PRIVACY_NO_IP_LOG=true)” on, then save and enable."
+	},
+	dashLink: {
+		zh: "打开 Cloudflare Zero Trust 控制台（one.dash.cloudflare.com）",
+		en: "Open the Cloudflare Zero Trust console (one.dash.cloudflare.com)"
+	}
+};
+function g(key, lang) {
+	const entry = G[key];
+	return entry ? entry[lang] : key;
+}
+var codeStyle = {
+	fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+	wordBreak: "break-all",
+	flex: "1 1 18rem",
+	background: "rgba(127,127,127,.12)",
+	padding: "6px 8px",
+	borderRadius: 8
+};
+function CommandRow({ text, lang }) {
+	const [copied, setCopied] = (0, import_react.useState)(false);
+	function copy() {
+		navigator.clipboard?.writeText(text).then(() => {
+			setCopied(true);
+			window.setTimeout(() => setCopied(false), 1500);
+		}, () => setCopied(false));
+	}
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		style: {
+			display: "flex",
+			gap: 8,
+			alignItems: "center",
+			flexWrap: "wrap"
+		},
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", {
+			style: codeStyle,
+			children: text
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+			size: "sm",
+			onClick: copy,
+			children: copied ? g("copied", lang) : g("copy", lang)
+		})]
+	});
+}
+/** Cloudflare Tunnel setup, embedded both in /setup and the console settings panel. */
+function TunnelGuide({ lang, port }) {
+	const quickMac = `cloudflared tunnel --url http://127.0.0.1:${port}`;
+	const quickWin = `cloudflared.exe tunnel --url http://127.0.0.1:${port}`;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		style: {
+			display: "grid",
+			gap: 10
+		},
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "field-hint",
+				style: { margin: 0 },
+				children: g("builtinHint", lang).replace("{port}", String(port))
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h5", {
+				style: { margin: 0 },
+				children: ["① ", g("quickTitle", lang)]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "field-hint",
+				style: { margin: 0 },
+				children: g("quickNote", lang)
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "field",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "field-label",
+					children: g("macLinux", lang)
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CommandRow, {
+					text: quickMac,
+					lang
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "field",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "field-label",
+					children: g("windows", lang)
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CommandRow, {
+					text: quickWin,
+					lang
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				className: "field-hint",
+				style: { margin: 0 },
+				children: g("quickCaveat", lang)
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h5", {
+				style: { margin: 0 },
+				children: g("namedTitle", lang)
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("ol", {
+				style: {
+					margin: 0,
+					paddingLeft: "1.2rem",
+					display: "grid",
+					gap: 8
+				},
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: g("step1", lang) }),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [g("step2", lang), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: { marginTop: 6 },
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CommandRow, {
+							text: "cloudflared tunnel run --token <YOUR_TUNNEL_TOKEN>",
+							lang
+						})
+					})] }),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: g("step3", lang).replace("{port}", String(port)) }),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: g("step4", lang) })
+				]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				style: { margin: 0 },
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", {
+					href: "https://one.dash.cloudflare.com/",
+					target: "_blank",
+					rel: "noreferrer",
+					children: g("dashLink", lang)
+				})
+			})
+		]
+	});
+}
 // src/panels/settings.tsx
 function SettingsPanel() {
 	const { toast } = useConsole();
@@ -31454,8 +31635,81 @@ function SettingsPanel() {
 				}, i))
 			]
 		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(GatewayPrivacy, {}),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PluginOverview, {})
 	] });
+}
+function GatewayPrivacy() {
+	const [lang, setLang] = (0, import_react.useState)("zh");
+	const [privacy, setPrivacy] = (0, import_react.useState)(null);
+	const [port, setPort] = (0, import_react.useState)(8787);
+	const [error, setError] = (0, import_react.useState)(null);
+	(0, import_react.useEffect)(() => {
+		call("diagnostics").then((r) => {
+			const cfg = r && r.config || {};
+			setPrivacy(!!cfg.privacy_no_ip_log);
+			if (cfg.gateway_port) setPort(Number(cfg.gateway_port));
+		}).catch(setError);
+	}, []);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+		title: "网关与隐私",
+		note: "零 IP 留存隐私模式 · Cloudflare Tunnel 零公网 IP 双向隐身",
+		actions: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "row",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				variant: lang === "zh" ? "filled" : void 0,
+				onClick: () => setLang("zh"),
+				children: "中文"
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				variant: lang === "en" ? "filled" : void 0,
+				onClick: () => setLang("en"),
+				children: "EN"
+			})]
+		}),
+		children: [
+			error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorNote, { error }) : null,
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "row",
+				style: { marginBottom: 6 },
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "field-label",
+					children: "零 IP 留存隐私模式（POPOPX_PRIVACY_NO_IP_LOG）"
+				}), privacy === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+					tone: "b",
+					children: "读取中"
+				}) : privacy ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+					tone: "g",
+					children: "已启用 · 访问者 IP 已抹除"
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+					tone: "w",
+					children: "已停用 · 保留真实 IP"
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+				className: "hint",
+				children: [
+					"切换入口在 .env（或在 /setup 向导中勾选），改动需重启网关后生效。启用后路由、日志、限流、审计与异常记录只见",
+					" ",
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "mono",
+						children: "0.0.0.0"
+					}),
+					" / ",
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "mono",
+						children: "redacted"
+					}),
+					"。"
+				]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TunnelGuide, {
+				lang,
+				port
+			})
+		]
+	});
 }
 function PluginOverview() {
 	const { state, loadStatus } = useConsole();
@@ -32054,6 +32308,10 @@ function DiagnosticsPanel() {
 		["public_base_url", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 			className: "mono",
 			children: cfg.public_base_url || "—"
+		})],
+		["零 IP 留存隐私模式", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+			tone: cfg.privacy_no_ip_log ? "g" : "w",
+			children: cfg.privacy_no_ip_log ? "已启用（访问者 IP 已抹除）" : "已停用（保留真实 IP）"
 		})],
 		["插件开关", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 			className: "row",
@@ -38059,6 +38317,30 @@ var T = {
 	base: {
 		zh: "公开基址",
 		en: "Public base"
+	},
+	privacyTitle: {
+		zh: "零 IP 留存隐私模式（推荐）",
+		en: "Zero-IP-Retention privacy mode (recommended)"
+	},
+	privacyDesc: {
+		zh: "网关于最外层抹除访问者来源 IP：客户端地址改写为 0.0.0.0，并剥离 X-Forwarded-For / CF-Connecting-IP 等全部 IP 头，商城、预约与文章 H5 均不受影响。关闭则保留传统 IP 记录。",
+		en: "The gateway erases visitor source IPs at the outermost layer: the client address becomes 0.0.0.0 and every IP header (X-Forwarded-For, CF-Connecting-IP, …) is stripped. Storefront, booking and article H5 keep working. Off keeps legacy IP recording."
+	},
+	privacyLabel: {
+		zh: "隐私模式",
+		en: "Privacy mode"
+	},
+	privacyOn: {
+		zh: "已启用（零 IP 留存）",
+		en: "Enabled (zero-IP retention)"
+	},
+	privacyOff: {
+		zh: "已停用（保留 IP）",
+		en: "Disabled (IPs kept)"
+	},
+	tunnelGuideTitle: {
+		zh: "Cloudflare Tunnel 分步说明（零公网 IP 双向隐身）",
+		en: "Cloudflare Tunnel step-by-step (zero public IP, both directions hidden)"
 	}
 };
 function t(key, lang) {
@@ -38081,12 +38363,16 @@ function SetupWizard() {
 	const [storeId, setStoreId] = (0, import_react.useState)("");
 	const [apiKey, setApiKey] = (0, import_react.useState)("");
 	const [nodeUrl, setNodeUrl] = (0, import_react.useState)("");
+	const [privacy, setPrivacy] = (0, import_react.useState)(true);
 	const [busy, setBusy] = (0, import_react.useState)(false);
 	const [error, setError] = (0, import_react.useState)("");
 	const [result, setResult] = (0, import_react.useState)(null);
 	const [copied, setCopied] = (0, import_react.useState)(false);
 	(0, import_react.useEffect)(() => {
-		call("setupStatus").then((data) => setStatus(data || {})).catch((e) => setStatusError(errorMessage(e)));
+		call("setupStatus").then((data) => {
+			setStatus(data || {});
+			if (data && data.privacy_no_ip_log === false) setPrivacy(false);
+		}).catch((e) => setStatusError(errorMessage(e)));
 	}, []);
 	const port = status?.listen?.port || 8787;
 	const lanIp = status?.lan_ip || "";
@@ -38123,6 +38409,7 @@ function SetupWizard() {
 			} : { type: "quick" };
 			if (tunnelType === "token" && tunnelUrl.trim()) body.public_url = tunnelUrl.trim();
 		}
+		body.privacy_no_ip_log = privacy;
 		if (nodeUrl.trim()) body.node_url = nodeUrl.trim();
 		if (storeUrl.trim() || storeId.trim() || apiKey.trim()) body.btcpay = {
 			store_url: storeUrl.trim(),
@@ -38306,6 +38593,10 @@ function SetupWizard() {
 								children: publicBase || "—"
 							})]
 						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							style: { display: "contents" },
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("privacyLabel", lang) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: result.privacy_no_ip_log === false ? t("privacyOff", lang) : t("privacyOn", lang) })]
+						}),
 						result.backup && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							style: { display: "contents" },
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("backup", lang) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
@@ -38462,78 +38753,102 @@ function SetupWizard() {
 						})
 					]
 				}),
-				mode === "tunnel" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-					className: "field",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "field-label",
-						children: t("tunnelTypeLabel", lang)
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-						style: {
-							display: "flex",
-							gap: 14,
-							flexWrap: "wrap"
-						},
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-							className: "check",
-							style: {
-								display: "flex",
-								gap: 6
-							},
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-								type: "radio",
-								name: "tunnel-type",
-								checked: tunnelType === "token",
-								onChange: () => setTunnelType("token")
-							}), t("tunnelNamed", lang)]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-							className: "check",
-							style: {
-								display: "flex",
-								gap: 6
-							},
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-								type: "radio",
-								name: "tunnel-type",
-								checked: tunnelType === "quick",
-								onChange: () => {
-									setTunnelType("quick");
-									setTunnelToken("");
-								}
-							}), t("tunnelQuick", lang)]
-						})]
-					})]
-				}), tunnelType === "token" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-					className: "field",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "field-label",
-						children: t("tunnelTokenLabel", lang)
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Input, {
-						"aria-label": t("tunnelTokenLabel", lang),
-						type: "password",
-						value: tunnelToken,
-						onValueChange: setTunnelToken,
-						style: monoStyle
-					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-					className: "field",
-					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				mode === "tunnel" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+						className: "field",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 							className: "field-label",
-							children: t("tunnelUrlLabel", lang)
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Input, {
-							"aria-label": t("tunnelUrlLabel", lang),
-							placeholder: "https://…",
-							value: tunnelUrl,
-							onValueChange: setTunnelUrl,
+							children: t("tunnelTypeLabel", lang)
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							style: {
+								display: "flex",
+								gap: 14,
+								flexWrap: "wrap"
+							},
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+								className: "check",
+								style: {
+									display: "flex",
+									gap: 6
+								},
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "radio",
+									name: "tunnel-type",
+									checked: tunnelType === "token",
+									onChange: () => setTunnelType("token")
+								}), t("tunnelNamed", lang)]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+								className: "check",
+								style: {
+									display: "flex",
+									gap: 6
+								},
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "radio",
+									name: "tunnel-type",
+									checked: tunnelType === "quick",
+									onChange: () => {
+										setTunnelType("quick");
+										setTunnelToken("");
+									}
+								}), t("tunnelQuick", lang)]
+							})]
+						})]
+					}),
+					tunnelType === "token" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+						className: "field",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "field-label",
+							children: t("tunnelTokenLabel", lang)
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Input, {
+							"aria-label": t("tunnelTokenLabel", lang),
+							type: "password",
+							value: tunnelToken,
+							onValueChange: setTunnelToken,
 							style: monoStyle
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "field-hint",
-							children: t("tunnelUrlHint", lang)
-						})
-					]
-				})] }) : null] }),
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+						className: "field",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "field-label",
+								children: t("tunnelUrlLabel", lang)
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Input, {
+								"aria-label": t("tunnelUrlLabel", lang),
+								placeholder: "https://…",
+								value: tunnelUrl,
+								onValueChange: setTunnelUrl,
+								style: monoStyle
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "field-hint",
+								children: t("tunnelUrlHint", lang)
+							})
+						]
+					})] }) : null,
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("details", {
+						className: "item",
+						style: {
+							padding: "10px 12px",
+							borderRadius: 14,
+							border: "1px solid rgba(127,127,127,.25)"
+						},
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("summary", {
+							style: {
+								cursor: "pointer",
+								fontWeight: 600
+							},
+							children: t("tunnelGuideTitle", lang)
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: { marginTop: 10 },
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TunnelGuide, {
+								lang,
+								port
+							})
+						})]
+					})
+				] }),
 				mode === "lan" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "field",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -38577,6 +38892,32 @@ function SetupWizard() {
 							children: t("previewNote", lang)
 						})
 					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+					className: "item",
+					style: {
+						display: "grid",
+						gap: 4,
+						padding: "10px 12px",
+						cursor: "pointer",
+						outline: privacy ? "2px solid var(--accent, #6c8cff)" : "1px solid rgba(127,127,127,.25)",
+						borderRadius: 14
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						style: {
+							display: "flex",
+							gap: 8,
+							alignItems: "center"
+						},
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+							type: "checkbox",
+							checked: privacy,
+							onChange: (e) => setPrivacy(e.target.checked)
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: t("privacyTitle", lang) })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "field-hint",
+						children: t("privacyDesc", lang)
+					})]
 				})
 			] }),
 			step === 3 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [

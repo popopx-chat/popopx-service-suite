@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Glass, Input } from "glisse";
 import { ApiError, call, errorMessage, tokenSave } from "./api";
+import { TunnelGuide } from "./tunnel-guide";
 
 type Lang = "zh" | "en";
 
@@ -103,6 +104,15 @@ const T: Record<string, { zh: string; en: string }> = {
   backup: { zh: "旧环境文件备份", en: "Previous env backup" },
   mode: { zh: "访问方式", en: "Mode" },
   base: { zh: "公开基址", en: "Public base" },
+  privacyTitle: { zh: "零 IP 留存隐私模式（推荐）", en: "Zero-IP-Retention privacy mode (recommended)" },
+  privacyDesc: {
+    zh: "网关于最外层抹除访问者来源 IP：客户端地址改写为 0.0.0.0，并剥离 X-Forwarded-For / CF-Connecting-IP 等全部 IP 头，商城、预约与文章 H5 均不受影响。关闭则保留传统 IP 记录。",
+    en: "The gateway erases visitor source IPs at the outermost layer: the client address becomes 0.0.0.0 and every IP header (X-Forwarded-For, CF-Connecting-IP, …) is stripped. Storefront, booking and article H5 keep working. Off keeps legacy IP recording.",
+  },
+  privacyLabel: { zh: "隐私模式", en: "Privacy mode" },
+  privacyOn: { zh: "已启用（零 IP 留存）", en: "Enabled (zero-IP retention)" },
+  privacyOff: { zh: "已停用（保留 IP）", en: "Disabled (IPs kept)" },
+  tunnelGuideTitle: { zh: "Cloudflare Tunnel 分步说明（零公网 IP 双向隐身）", en: "Cloudflare Tunnel step-by-step (zero public IP, both directions hidden)" },
 };
 
 function t(key: string, lang: Lang): string {
@@ -120,6 +130,7 @@ interface Status {
   listen?: { host?: string; port?: number };
   lan_ip?: string | null;
   probes?: { cloudflared?: boolean; nginx?: boolean };
+  privacy_no_ip_log?: boolean;
 }
 
 type Mode = "public_domain" | "tunnel" | "lan";
@@ -143,6 +154,7 @@ export function SetupWizard() {
   const [storeId, setStoreId] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [nodeUrl, setNodeUrl] = useState("");
+  const [privacy, setPrivacy] = useState(true);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -151,7 +163,10 @@ export function SetupWizard() {
 
   useEffect(() => {
     call("setupStatus")
-      .then((data) => setStatus(data || {}))
+      .then((data) => {
+        setStatus(data || {});
+        if (data && data.privacy_no_ip_log === false) setPrivacy(false);
+      })
       .catch((e) => setStatusError(errorMessage(e)));
   }, []);
 
@@ -187,6 +202,7 @@ export function SetupWizard() {
       body.tunnel = tunnelType === "token" ? { type: "token", token: tunnelToken.trim() } : { type: "quick" };
       if (tunnelType === "token" && tunnelUrl.trim()) body.public_url = tunnelUrl.trim();
     }
+    body.privacy_no_ip_log = privacy;
     if (nodeUrl.trim()) body.node_url = nodeUrl.trim();
     if (storeUrl.trim() || storeId.trim() || apiKey.trim()) {
       body.btcpay = { store_url: storeUrl.trim(), store_id: storeId.trim(), api_key: apiKey.trim() };
@@ -302,6 +318,10 @@ export function SetupWizard() {
           <div style={{ display: "contents" }}>
             <dt>{t("base", lang)}</dt>
             <dd className="mono">{publicBase || "—"}</dd>
+          </div>
+          <div style={{ display: "contents" }}>
+            <dt>{t("privacyLabel", lang)}</dt>
+            <dd>{result.privacy_no_ip_log === false ? t("privacyOff", lang) : t("privacyOn", lang)}</dd>
           </div>
           {result.backup && (
             <div style={{ display: "contents" }}>
@@ -456,6 +476,15 @@ export function SetupWizard() {
                   </label>
                 </>
               ) : null}
+              <details
+                className="item"
+                style={{ padding: "10px 12px", borderRadius: 14, border: "1px solid rgba(127,127,127,.25)" }}
+              >
+                <summary style={{ cursor: "pointer", fontWeight: 600 }}>{t("tunnelGuideTitle", lang)}</summary>
+                <div style={{ marginTop: 10 }}>
+                  <TunnelGuide lang={lang} port={port} />
+                </div>
+              </details>
             </>
           )}
 
@@ -480,6 +509,24 @@ export function SetupWizard() {
             </code>
             <span className="field-hint">{t("previewNote", lang)}</span>
           </div>
+
+          <label
+            className="item"
+            style={{
+              display: "grid",
+              gap: 4,
+              padding: "10px 12px",
+              cursor: "pointer",
+              outline: privacy ? "2px solid var(--accent, #6c8cff)" : "1px solid rgba(127,127,127,.25)",
+              borderRadius: 14,
+            }}
+          >
+            <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <input type="checkbox" checked={privacy} onChange={(e) => setPrivacy(e.target.checked)} />
+              <b>{t("privacyTitle", lang)}</b>
+            </span>
+            <span className="field-hint">{t("privacyDesc", lang)}</span>
+          </label>
         </>
       )}
 

@@ -61,6 +61,12 @@ export function DiagnosticsPanel() {
     ["node_ws_url", <span className="mono">{cfg.node_ws_url || "—"}</span>],
     ["public_base_url", <span className="mono">{cfg.public_base_url || "—"}</span>],
     [
+      "零 IP 留存隐私模式",
+      <Chip tone={cfg.privacy_no_ip_log ? "g" : "w"}>
+        {cfg.privacy_no_ip_log ? "已启用（访问者 IP 已抹除）" : "已停用（保留真实 IP）"}
+      </Chip>,
+    ],
+    [
       "插件开关",
       <span className="row">
         {Object.keys(plugins).map((k) => (

@@ -245,12 +245,44 @@ sandbox-only code path exists.
 - **One-shot secrets.** Connection tokens, ERP secrets and admin tokens are stored as
   digests/prefixes and printed once at creation.
 
+## Zero-IP-Retention privacy mode and Cloudflare Tunnel
+
+`POPOPX_PRIVACY_NO_IP_LOG` (default `true`, exposed as the pre-checked
+「零 IP 留存隐私模式（推荐）」 checkbox in `/setup` and the 设置 → 网关与隐私 console
+panel) erases the visitor's source address at the outermost ASGI layer, before
+`admin_gate`, the body limits, the router, rate limiters, audit writes or any
+exception record can observe it: `scope["client"]` becomes `("0.0.0.0", 0)` and
+`X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP` / `True-Client-IP` /
+`Forwarded` / `X-Client-IP` and the other source-address headers are stripped from
+the scope. Protocol headers stay intact, so Host validation and the H5 HMAC keep
+working, and the pre-redaction loopback fact is preserved for the catalog's
+"local writes only" rule. `POPOPX_PRIVACY_NO_IP_LOG=0` restores the historical
+IP-based behavior byte for byte; the posture is reported in
+`/api/v1/diagnostics` (`config.privacy_no_ip_log`) and the console diagnostics
+table.
+
+Combined with a **Cloudflare Tunnel** the deployment is invisible in both
+directions — no inbound port and no public address on the host, public hostname
+and TLS held by Cloudflare, zero visitor IPs retained by the gateway, and no
+`popopx-chat-cli` deployment needed; the full storefront / booking / article-H5
+surface keeps working. Trials use the credential-free quick tunnel
+(`cloudflared tunnel --url http://127.0.0.1:8787`; Windows:
+`cloudflared.exe tunnel --url http://127.0.0.1:8787`) and paste the printed
+`https://<random>.trycloudflare.com` hostname into the wizard. Production binds
+a fixed hostname in Cloudflare Zero Trust (Networks → Tunnels → Create a tunnel
+→ Cloudflared, then a Public Hostname `HTTP 127.0.0.1:8787`) and keeps the
+privacy switch on. Both the wizard and the console panel render this guide
+bilingually with one-click copy buttons and the built-in status line: 当前服务仅
+监听 `127.0.0.1:8787` 本地回环，所有外部流量均经 Cloudflare 加密出站隧道进入，且网关已
+自动剥离访问者 IP 头——无需部署 `popopx-chat-cli`，即可兼顾完整商城 / 预约 / 文章 H5 与
+双向 IP 隐身。
+
 ## Verification
 
 - Self-test groups: `app.bootstrap`, `business.signing`, `business.cards`,
   `business.consents`, `business.merchants`, `business.commerce`, `business.workflows`,
   `business.ai_services`, `business.service_management`, `business.erp_bridge`,
-  `business.engine` — 256 of the suite's 4,605 checks (wheeled), the same on the
+  `business.engine` — 256 of the suite's 4,704 checks (wheeled), the same on the
   wheel-less tier.
 - End-to-end (`gateway/tests/test_business_e2e.py`): zero-config cold start in a
   throwaway `POPOPX_DATA_DIR` → wizard with an industry template → connection URI →
@@ -259,5 +291,10 @@ sandbox-only code path exists.
   negatives (external payment link, forged ERP signature, foreign order confirmation).
 - Console: the business panel's `check:tables` gate requires every server route to be
   declared in the built `index.html`.
+- Zero-IP privacy (`gateway/tests/test_privacy_no_ip.py`): a real HTTP stack hands
+  the handler `0.0.0.0:0` and no source-IP headers while protocol headers survive;
+  websocket scopes are redacted; the disabled mode is byte-for-byte legacy; the
+  real gateway mounts the layer outermost, reports the switch in diagnostics, and
+  keeps loopback-only catalog writes working with the address erased.
 
 Protocol details: [`BUSINESS_CARD_PROTOCOL.md`](BUSINESS_CARD_PROTOCOL.md).
