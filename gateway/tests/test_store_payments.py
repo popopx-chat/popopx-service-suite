@@ -449,7 +449,10 @@ def test_btcpay_auto_provision_runs_five_steps_and_keeps_secrets_private(node):
     assert store == {"name": "Lantern Books", "defaultCurrency": "USD"}
     assert wallet == {"enabled": True, "config": {"derivationScheme": ZPUB}}
     assert api_key["permissions"] == [
-        "btcpay.store.cancreateinvoice", "btcpay.store.canviewinvoices",
+        "btcpay.store.cancreateinvoice:" + STORE_ID,
+        "btcpay.store.canviewinvoices:" + STORE_ID,
+        "btcpay.store.canviewstoresettings:" + STORE_ID,
+        "btcpay.store.canmodifystoresettings:" + STORE_ID,
     ]
     assert api_key["label"].startswith("popopx-store-")
     assert webhook == {
@@ -458,8 +461,7 @@ def test_btcpay_auto_provision_runs_five_steps_and_keeps_secrets_private(node):
         "automaticRedelivery": True,
         "authorizedEvents": {
             "everything": False,
-            "includedEvents": ["InvoiceSettled"],
-            "excludedEvents": [],
+            "specificEvents": ["InvoiceSettled"],
         },
     }
 

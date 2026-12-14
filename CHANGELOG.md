@@ -19,8 +19,10 @@ history and the READMEs.
   refused as `private_key_refused` before any network call — requires a reachable
   `public_base_url`, then runs five Greenfield calls against `POPOPX_BTCPAY_PUBLIC_URL`:
   create the user, create the store, bind and enable the BTC-CHAIN watch-only wallet, mint
-  a least-privilege API key (`btcpay.store.cancreateinvoice` + `canviewinvoices`) and
-  register an `InvoiceSettled` webhook back to this gateway; the API key is vault-sealed,
+  a store-scoped least-privilege API key (`btcpay.store.cancreateinvoice` +
+  `canviewinvoices` + `canviewstoresettings` + `canmodifystoresettings`, each suffixed with
+  `:<store_id>`) and register an `InvoiceSettled` webhook (`specificEvents`) back to this
+  gateway; the API key is vault-sealed,
   the webhook secret is never echoed, `btcpay` is added to `payment_methods`, and an unset
   `POPOPX_BTCPAY_PROVISION_ADMIN_KEY` answers `503 btcpay_provision_not_configured` with a
   clear message while manual and direct-address modes keep working. Three admin proxies

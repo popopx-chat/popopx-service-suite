@@ -982,7 +982,8 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   `direct:<order_id>`）即把订单推进至 `paid` 并经通知中枢推送买家已收款。`btcpay` 可针对
   `BTCPAY_PUBLIC_URL` 一键自动开通：先在本地校验只读 `xpub`/`ypub`/`zpub`/`tpub`/`vpub`
   （私钥、WIF 与助记词在任何网络调用前拒绝），再经五步 Greenfield 调用创建隔离用户、
-  Store、BTC-CHAIN 只读钱包、最小权限 API Key（`cancreateinvoice` + `canviewinvoices`）与
+  Store、BTC-CHAIN 只读钱包、按 Store 限域的最小权限 API Key（`cancreateinvoice` +
+  `canviewinvoices` + `canviewstoresettings` + `canmodifystoresettings`）与
   `InvoiceSettled` webhook；回调地址写入本店支付配置，API Key 封印且两枚凭据均不回显。
   同一把最小权限 Key 驱动内嵌代理路由 `GET`/`PUT
   /api/v1/store/admin/payment/btcpay/wallet`（掩码公钥、前 3 个派生地址、热更换钱包）与

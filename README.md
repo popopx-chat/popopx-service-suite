@@ -1242,8 +1242,9 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   provisioned in one click against `BTCPAY_PUBLIC_URL`: a read-only `xpub`/`ypub`/`zpub`/
   `tpub`/`vpub` is validated locally (private keys, WIF and mnemonics are refused before
   any network call), then five Greenfield calls create the user, store, BTC-CHAIN
-  watch-only wallet, a least-privilege API key (`cancreateinvoice` + `canviewinvoices`) and
-  an `InvoiceSettled` webhook; the callback URL lands in local store payment config, with
+  watch-only wallet, a store-scoped least-privilege API key (`cancreateinvoice` +
+  `canviewinvoices` + `canviewstoresettings` + `canmodifystoresettings`) and an
+  `InvoiceSettled` webhook; the callback URL lands in local store payment config, with
   the API key sealed and both credentials non-echoing. The same least-privilege key powers
   the embedded proxy routes `GET`/`PUT /api/v1/store/admin/payment/btcpay/wallet` (masked
   pubkey, first 3 derived addresses, hot wallet replacement) and
