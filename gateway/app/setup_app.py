@@ -161,13 +161,19 @@ def create_setup_app(
 
     @app.get("/api/v1/setup/status")
     async def setup_status() -> Dict[str, Any]:
+        # `local_node` is re-probed per request (everything else in `probes`
+        # is a host capability that cannot change while this process lives):
+        # an operator who starts the node and clicks reload must see the
+        # wizard agree, not a stale snapshot from process start.
+        live = dict(probes)
+        live["local_node"] = setup_mode.probe_local_node()
         return setup_mode.status_payload(
             state,
             version=version,
             listen_host=host,
             listen_port=port,
             lan_address=lan_address,
-            probes=probes,
+            probes=live,
         )
 
     @app.post("/api/v1/setup/apply")

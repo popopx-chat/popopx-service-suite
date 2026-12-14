@@ -108,6 +108,9 @@ except ImportError:  # pragma: no cover — the wheels-less self-test path
     FileResponse = HTMLResponse = JSONResponse = RedirectResponse = Any  # type: ignore[assignment]
 
 from app import admin_auth
+from app import auto_reply as auto_reply_engine
+from app import broadcast as broadcast_engine
+from app import notify_hub
 from app import setup_mode
 from app.privacy_mode import PrivacyNoIpMiddleware, SCOPE_LOOPBACK_KEY, SCOPE_REDACTED_KEY
 from app.agent_bridge import (
@@ -212,6 +215,7 @@ from app.vault import SecretBox, VaultError, vault_for
 from app.pap import PapError, PapService
 from app.pap.transport import pinned_fetcher as pap_pinned_fetcher
 from business.engine import BusinessSuite
+from business.errors import BusinessError
 from suite.adapters import AdapterSupervisor
 from suite.channel import ChannelManager
 from suite.credentials import CredentialIssuer
@@ -320,6 +324,13 @@ SETTING_AUTO_ACCEPT = "gateway.auto_accept"
 SETTING_WELCOME_TEXT = "gateway.welcome_text"
 SETTING_ARTICLE_PREFIX = "article:"
 SETTING_INVITE_LINK_PREFIX = "invite_link:"
+
+#: Chat-side automation caps and worker cadences. One card per catalog item
+#: would flood a phone after one keyword, and a reminder sweep that runs on
+#: every outbox tick would re-query `biz_workflows` hundreds of times a minute.
+AUTO_REPLY_MAX_CARDS = 5
+NOTIFY_REMINDER_INTERVAL_SECONDS = 60.0
+BROADCAST_INTERVAL_SECONDS = 2.0
 
 #: Kinds the invite-link audit table accepts. The CHECK in `database.py` is the
 #: enforcement; this tuple is what keeps the API and the DDL from drifting.
@@ -2630,12 +2641,23 @@ class InboundRouter:
         *,
         broker: Optional[Any] = None,
         runtime: Optional[Any] = None,
+        business: Optional[Any] = None,
+        auto_reply: Optional[Any] = None,
+        notify: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.billing = billing
         self.eco = eco
         self.plugins = plugins
+        # The business suite, when the router lives inside a Gateway. A bare
+        # router (tests, embedders) simply has no business targets to answer
+        # with, and keyword rules degrade to their plain-text sentences.
+        self.business = business
+        self.auto_reply = auto_reply
+        # `notify` is only read for the contact → pairwise bindings that a
+        # minted connect card produces; delivery stays in the gateway.
+        self.notify = notify
         # The encrypted runtime config, when the router lives inside a Gateway.
         # A standalone router (tests, embedders) keeps reading the static Config,
         # which is the same precedence chain with an empty vault layer.
@@ -2825,8 +2847,12 @@ class InboundRouter:
            AI answer to a configured command is a regression the follower sees;
         2. an alert resolve keyword, which is an operator's message, not a
            customer's (`alert_ops_plugin.py:1755-1764` documents this exact hook);
-        3. the plugins that own `callback_kinds=("text",)` — the AI agent, last, so
-           that it is the fallback rather than the first thing to grab a sentence.
+        3. a configured auto-reply rule — the out-of-the-box 商城/预约/订单 menu —
+           answered with the follower's own signed business cards or a short
+           sentence;
+        4. the presets, then the plugins that own `callback_kinds=("text",)` —
+           the AI agent, last, so that it is the fallback rather than the
+           first thing to grab a sentence.
         """
         text = str(getattr(message, "text", "") or "").strip()
         if not text:
@@ -2842,6 +2868,10 @@ class InboundRouter:
                 outcome = await resolver(alert.deps, int(message.contact_id), text)
                 if outcome:
                     return ("handled", "alert_ops:keyword", None)
+        if self.auto_reply is not None:
+            rule = self.auto_reply.match(text)
+            if rule is not None:
+                return await self._run_auto_reply(int(message.contact_id), rule)
         preset_call = utility_service_preset.match_text(text)
         if preset_call is not None:
             return await self._run_utility_preset(int(message.contact_id), preset_call, source="text")
@@ -3169,6 +3199,76 @@ class InboundRouter:
         result = await self.eco.deliver_card(card, contact_id)
         return bool(result.sent or result.queued)
 
+    # ── chat automation (auto-reply) ────────────────────────────────────────
+
+    async def _run_auto_reply(
+        self, contact_id: int, rule: Mapping[str, Any]
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """Answer one keyword rule: business cards when bound, text otherwise.
+
+        The business targets answer with the follower's *own* signed cards —
+        the same objects the customer APIs hand an app — encoded the way
+        `popopx.business.card.v1` travels over chat (canonical JSON as a
+        plain text frame). The reply is uncharged, like the plugin text seam:
+        paying for a message the merchant configured to be automatic would
+        price the menu itself. A contact with no redeemed connection gets
+        guidance instead of another merchant's data.
+        """
+        target = str(rule.get("business_target") or "")
+        reply_text = str(rule.get("reply_text") or "")
+        if not target:
+            delivered, queued = await self.eco.send_frame_outcome(contact_id, reply_text)
+            outcome = "handled" if (delivered or queued) else "ignored"
+            return (outcome, "auto_reply:text", None if (delivered or queued) else "send_failed")
+        if self.business is None or self.notify is None:
+            return ("ignored", "auto_reply:" + target, "business_unavailable")
+        bindings = self.notify.bindings_for_contact(contact_id)
+        binding = next((item for item in bindings if item.get("merchant_id")), None)
+        if binding is None:
+            delivered, queued = await self.eco.send_frame_outcome(
+                contact_id, auto_reply_engine.UNBOUND_GUIDANCE_TEXT)
+            outcome = "handled" if (delivered or queued) else "ignored"
+            return (outcome, "auto_reply:" + target, None if (delivered or queued) else "send_failed")
+        pairwise = str(binding["pairwise_connection_id"])
+        merchant_id = str(binding["merchant_id"])
+        cards: List[Dict[str, Any]] = []
+        try:
+            if target == "store":
+                cards = list(self.business.commerce.catalog_cards(
+                    pairwise, merchant_id)["cards"])
+            elif target == "booking":
+                cards = list(self.business.workflows.slot_cards(
+                    pairwise, merchant_id=merchant_id)["cards"])
+            elif target == "orders":
+                for order in self.business.commerce.orders_for_pairwise(pairwise, limit=AUTO_REPLY_MAX_CARDS):
+                    cards.append(self.business.commerce.order_card(order))
+        except BusinessError as exc:
+            if exc.code == "connection_revoked":
+                delivered, queued = await self.eco.send_frame_outcome(
+                    contact_id, auto_reply_engine.UNBOUND_GUIDANCE_TEXT)
+                outcome = "handled" if (delivered or queued) else "ignored"
+                return (outcome, "auto_reply:" + target, "connection_revoked")
+            return ("ignored", "auto_reply:" + target, exc.code)
+        cards = cards[:AUTO_REPLY_MAX_CARDS]
+        if not cards:
+            empty = {"store": "商城暂时没有上架商品。",
+                     "booking": "暂时没有开放中的可预约时段。",
+                     "orders": "你还没有订单记录。"}.get(target, "")
+            delivered, queued = await self.eco.send_frame_outcome(contact_id, empty)
+            outcome = "handled" if (delivered or queued) else "ignored"
+            return (outcome, "auto_reply:" + target, None if (delivered or queued) else "send_failed")
+        delivered_all = True
+        for card in cards:
+            encoded = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"))
+            if len(encoded) > EcoLimits.frame_chars:
+                LOG.warning("auto-reply card exceeds the frame budget; skipped")
+                continue
+            delivered, queued = await self.eco.send_frame_outcome(contact_id, encoded)
+            delivered_all = delivered_all and (delivered or queued)
+        outcome = "handled" if delivered_all else "ignored"
+        return (outcome, "auto_reply:" + target, None if delivered_all else "send_failed")
+
     # ── bookkeeping ─────────────────────────────────────────────────────────
 
     def _record(self, message: InboundMessage) -> Optional[int]:
@@ -3430,6 +3530,45 @@ class Gateway:
             identity=self.suite_identity,
             gateway_base_url=config.business_gateway_url,
         )
+        # Chat-side automation for the business stack (schema v14). Business
+        # transitions fan out to the follower's chat window (`notify`), bulk
+        # notices pace themselves in the database (`broadcast`), and any
+        # follower can type a configured keyword and get an answer
+        # (`auto_reply`). Delivery rides the same outbox/bridge every other
+        # frame uses; these three objects only decide *what* to say.
+        self.notify = notify_hub.NotifyHub(
+            self.db,
+            card_builder=self._business_card_for,
+            dispatcher=self._dispatch_notify_job,
+        )
+        self.broadcast = broadcast_engine.BroadcastService(self.db)
+        self.auto_reply = auto_reply_engine.AutoReplyService(self.db)
+        # The ERP hook stays installed and runs first: it is the merchant's
+        # copy and owns its own retry queue. The follower push is chained
+        # behind it, and neither side can break the other — `NotifyHub`
+        # swallows its own exceptions and `CommerceService._hook` already
+        # guards the chain.
+        _erp_order_hook = self.business.commerce.on_order_event
+
+        def _order_event(event_type: str, order: Dict[str, Any],
+                         extra: Optional[Dict[str, Any]] = None) -> None:
+            if _erp_order_hook is not None:
+                _erp_order_hook(event_type, order, extra or {})
+            self.notify.on_event(event_type, order)
+
+        self.business.commerce.on_order_event = _order_event
+        _erp_booking_hook = self.business.workflows.on_booking_event
+
+        def _booking_event(event_type: str, workflow: Dict[str, Any]) -> None:
+            if _erp_booking_hook is not None:
+                _erp_booking_hook(event_type, workflow)
+            self.notify.on_event(event_type, workflow)
+
+        self.business.workflows.on_booking_event = _booking_event
+        # The redeem handshake names no chat contact; a connect card minted
+        # per follower closes that gap, and this hook copies the binding onto
+        # the new pairwise id when the customer taps through.
+        self.business.merchants.on_redeemed = self.notify.on_redeemed
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
@@ -3459,6 +3598,9 @@ class Gateway:
             self.plugins,
             broker=self.data_lifecycle_broker,
             runtime=self.runtime,
+            business=self.business,
+            auto_reply=self.auto_reply,
+            notify=self.notify,
         )
         self.data_lifecycle_temp = lifecycle_cleanup.TempArea()
         # The bridge takes its callbacks as constructor arguments, and its handler
@@ -3574,6 +3716,119 @@ class Gateway:
             out.append(data)
         return out
 
+    # ── chat-side business pushes ───────────────────────────────────────────
+
+    def _business_card_for(self, event_type: str,
+                           subject: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The signed `popopx.business.card.v1` that travels beside the text.
+
+        Injected into :class:`NotifyHub`; a card that cannot be built (a
+        removed merchant, a corrupt row) is ``None`` and the sentence still
+        goes — the follower hears about the transition either way.
+        """
+        try:
+            if event_type.startswith("order."):
+                return self.business.commerce.order_card(subject)
+            if event_type.startswith("booking."):
+                workflow = self.business.workflows.get_workflow(
+                    str(subject.get("workflow_id") or ""))
+                return self.business.workflows.workflow_card(workflow)
+        except Exception:  # noqa: BLE001 — text delivery must survive a card bug
+            LOG.exception("business card build failed for %s", event_type)
+        return None
+
+    def _dispatch_notify_job(self, job: Dict[str, Any]) -> None:
+        """Hand one hub job to the loop; a bare test hub has no loop and never calls this."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._deliver_notify_job(job))
+
+    async def _deliver_notify_job(self, job: Dict[str, Any]) -> None:
+        """One follower push: text first, then the signed card, then the outcome.
+
+        The card rides as a second plain text frame — that is how
+        `popopx.business.card.v1` travels over chat — and a card larger than
+        the phone's frame budget is dropped rather than truncated: half a
+        JSON document fails the client's parse on every later tap. The
+        outcome lands in `notify_events` so the console can tell "no
+        follower bound" from "send failed".
+        """
+        event_key = str(job.get("event_key") or "")
+        contact_id = int(job.get("contact_id") or 0)
+        if contact_id <= 0 or not event_key:
+            return
+        delivered, queued = await self.eco.send_frame_outcome(
+            contact_id, str(job.get("text") or ""))
+        card_state = "absent"
+        card_json = str(job.get("card_json") or "")
+        if card_json:
+            if len(card_json) > EcoLimits.frame_chars:
+                card_state = "too_long"
+                LOG.warning("notify card for %s exceeds the frame budget; text only", event_key)
+            elif delivered:
+                card_sent, _card_queued = await self.eco.send_frame_outcome(contact_id, card_json)
+                card_state = "sent" if card_sent else "failed"
+            elif queued:
+                self.eco.enqueue(contact_id, FRAME_TEXT, card_json)
+                card_state = "queued"
+            else:
+                card_state = "failed"
+        status = "sent" if delivered else ("queued" if queued else "failed")
+        self.notify.mark(event_key, status, {"card": card_state})
+
+    async def _notify_reminder_loop(self) -> None:
+        """Every minute: booking reminders inside the window (bridge-gated)."""
+        while not self.stop_event.is_set():
+            try:
+                if self.eco.bridge_connected():
+                    for job in self.notify.reminder_jobs():
+                        await self._deliver_notify_job(job)
+            except Exception:  # noqa: BLE001 — a worker that raises dies
+                LOG.exception("booking reminder sweep failed")
+            try:
+                await asyncio.wait_for(
+                    self.stop_event.wait(), timeout=NOTIFY_REMINDER_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _broadcast_loop(self) -> None:
+        """Release pacing batches while the node is up; record every outcome.
+
+        Pacing itself lives in `broadcast.py` (persisted anchor + released
+        count), so this loop only asks for what is due and reports what the
+        send produced. A node that is down releases nothing — the campaign
+        holds its place instead of burning rows into "failed".
+        """
+        while not self.stop_event.is_set():
+            try:
+                if self.eco.bridge_connected():
+                    for batch in self.broadcast.next_batch():
+                        campaign_id = str(batch["campaign_id"])
+                        body = str(batch["body_text"] or "")
+                        for contact_id in batch["contact_ids"]:
+                            delivered, queued = await self.eco.send_frame_outcome(
+                                contact_id, body)
+                            if delivered or queued:
+                                # queued = handed to the durable outbox after a
+                                # mid-batch drop; the outbox worker delivers it,
+                                # so the campaign row is terminal either way.
+                                self.broadcast.record(
+                                    campaign_id, contact_id, "sent",
+                                    "" if delivered else "queued_to_outbox")
+                            else:
+                                self.broadcast.record(
+                                    campaign_id, contact_id, "failed", "send_failed")
+                            await asyncio.sleep(0.05)
+            except Exception:  # noqa: BLE001 — a worker that raises dies
+                LOG.exception("broadcast worker failed")
+            try:
+                await asyncio.wait_for(
+                    self.stop_event.wait(), timeout=BROADCAST_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+
     # ── lifecycle ───────────────────────────────────────────────────────────
 
     async def start(self, *, connect_node: bool = True) -> None:
@@ -3591,6 +3846,8 @@ class Gateway:
         self.router.stop_event = self.stop_event
         self._tasks.append(asyncio.ensure_future(self._outbox_loop()))
         self._tasks.append(asyncio.ensure_future(self._expiry_loop()))
+        self._tasks.append(asyncio.ensure_future(self._notify_reminder_loop()))
+        self._tasks.append(asyncio.ensure_future(self._broadcast_loop()))
         for mounted in self.plugins.values():
             if mounted.available and hasattr(mounted.module, "poll_loop"):
                 # The web3 bridge and the workflow webhook declare a `poll_loop`, and the
@@ -3621,6 +3878,17 @@ class Gateway:
                 " updated_at_ms = ? WHERE id = 1",
                 (user_id or None, address or None, now_ms()),
             )
+        # Out-of-the-box chat automation: the four keyword rules once, and the
+        # welcome line only when nothing was ever configured. Both are
+        # idempotent and never overwrite an operator's own copy.
+        try:
+            self.auto_reply.seed_defaults()
+            if (self.auto_reply.enabled()
+                    and self.db.get_setting(SETTING_WELCOME_TEXT) is None):
+                self.db.set_setting(SETTING_WELCOME_TEXT,
+                                    auto_reply_engine.DEFAULT_WELCOME_TEXT)
+        except Exception:  # noqa: BLE001 — seeding must not stop the boot
+            LOG.exception("chat automation seed failed")
 
     async def stop(self) -> None:
         if self.stop_event is not None:
@@ -5789,6 +6057,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 "node_ws_url": gw.config.node.ws_url,
                 "public_base_url": gw.config.public_base_url,
                 "privacy_no_ip_log": bool(gw.config.privacy_no_ip_log),
+                "auto_reply_enabled": gw.auto_reply.enabled(),
                 "plugins": {spec.toggle: bool(getattr(gw.config.plugins, spec.toggle)) for spec in PLUGIN_SPEC},
                 "warnings": list(getattr(gw.config, "warnings", []) or []),
             },
@@ -7616,6 +7885,151 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             slot_id=str(body.get("slot_id") or ""),
             message=str(body.get("message") or ""))}
 
+    # ── chat automation admin: connect cards, auto-reply, broadcast ─────────
+
+    @app.post("/api/v1/admin/business/connect-card")
+    async def business_admin_connect_card(request: Request) -> Dict[str, Any]:
+        """Mint a connect card for one follower and push it into their chat.
+
+        The mint is bound to the contact (`biz_connect_contacts`) *before* the
+        frame leaves, because the redeem handshake never sees a chat contact;
+        the token itself is not echoed — it lives only inside the URI the
+        follower was just sent, matching the wizard's shown-once rule.
+        ``open_url`` actions reject non-http(s) targets on the phone, so the
+        URI travels as plain text, the same way the quickstart hands it out.
+        """
+        admin_required(request)
+        body = await json_body(request)
+        merchant_id = str(body.get("merchant_id") or "").strip()
+        try:
+            contact_id = int(body.get("contact_id"))
+        except (TypeError, ValueError):
+            raise bad_request("contact_id_invalid", "contact_id must be an integer") from None
+        merchant = gw.business.merchants.get(merchant_id)
+        issued = gw.business.merchants.issue_connection_token(merchant_id)
+        uri = gw.business.merchants.connection_uri(
+            issued["token"], merchant=merchant, merchant_id=merchant_id)
+        gw.notify.record_issued(issued["token_id"], merchant_id, contact_id)
+        text = ("来自「%s」的服务连接卡片：在 POPOPX Chat 中打开下面的连接地址，"
+                "即可浏览商城、预约并接收订单通知。\n%s"
+                % (merchant["display_name"], uri))
+        delivered, queued = await gw.eco.send_frame_outcome(contact_id, text)
+        return {"ok": True, "token_id": issued["token_id"],
+                "token_prefix": issued["token_prefix"], "contact_id": contact_id,
+                "delivered": delivered, "queued": queued,
+                "card": gw.business.merchants.identity_card(merchant_id)}
+
+    @app.get("/api/v1/admin/auto-reply")
+    async def auto_reply_status(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "enabled": gw.auto_reply.enabled(),
+                "rules": gw.auto_reply.rules()}
+
+    @app.post("/api/v1/admin/auto-reply")
+    async def auto_reply_update(request: Request) -> Dict[str, Any]:
+        """Toggle and/or replace the keyword table (the console's editor)."""
+        admin_required(request)
+        body = await json_body(request)
+        if "enabled" in body:
+            gw.auto_reply.set_enabled(bool(body.get("enabled")))
+        if "rules" in body:
+            try:
+                gw.auto_reply.replace(body.get("rules"))
+            except auto_reply_engine.AutoReplyError as exc:
+                raise bad_request(exc.code, str(exc)) from exc
+        return {"ok": True, "enabled": gw.auto_reply.enabled(),
+                "rules": gw.auto_reply.rules()}
+
+    @app.get("/api/v1/admin/notify/events")
+    async def notify_events(request: Request) -> Dict[str, Any]:
+        """Recent follower pushes and their delivery outcomes, newest first.
+
+        `detail_json` stays here: it carries the pairwise id, which is the
+        customer's pseudonymous identity and has no business in a console
+        table.
+        """
+        admin_required(request)
+        try:
+            limit = int(request.query_params.get("limit") or 100)
+        except ValueError:
+            raise bad_request("limit_invalid", "limit must be an integer") from None
+        rows = gw.db.query(
+            "SELECT event_key, kind, merchant_id, subject_id, contact_id, status,"
+            " created_at_ms FROM notify_events"
+            " ORDER BY created_at_ms DESC, event_key LIMIT ?",
+            (max(1, min(limit, 500)),))
+        counts = {str(row["status"]): int(row["n"]) for row in gw.db.query(
+            "SELECT status, COUNT(*) AS n FROM notify_events GROUP BY status")}
+        return {"ok": True,
+                "counts": counts,
+                "events": [{"event_key": str(row["event_key"]),
+                            "kind": str(row["kind"]),
+                            "merchant_id": str(row["merchant_id"]),
+                            "subject_id": str(row["subject_id"]),
+                            "contact_id": int(row["contact_id"] or 0),
+                            "status": str(row["status"]),
+                            "created_at_ms": int(row["created_at_ms"])}
+                           for row in rows]}
+
+    @app.get("/api/v1/admin/broadcast")
+    async def broadcast_campaigns(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        # Snapshots, not bare rows: the console table shows delivery counts,
+        # and those come from the per-contact rows (never from `total`).
+        return {"ok": True, "campaigns": [
+            gw.broadcast.snapshot(str(row["campaign_id"]))
+            for row in gw.broadcast.campaigns()]}
+
+    @app.post("/api/v1/admin/broadcast")
+    async def broadcast_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        try:
+            campaign = gw.broadcast.create(
+                str(body.get("title") or ""),
+                str(body.get("body_text") or ""),
+                audience_tags=body.get("audience_tags")
+                if isinstance(body.get("audience_tags"), list) else None,
+                rate_per_minute=body.get("rate_per_minute", 30),
+                contact_ids=body.get("contact_ids")
+                if isinstance(body.get("contact_ids"), list) else None,
+            )
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+        return {"ok": True, "campaign": campaign}
+
+    @app.get("/api/v1/admin/broadcast/{campaign_id}")
+    async def broadcast_detail(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.snapshot(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise not_found(exc.code, str(exc)) from exc
+
+    @app.post("/api/v1/admin/broadcast/{campaign_id}/pause")
+    async def broadcast_pause(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.pause(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+
+    @app.post("/api/v1/admin/broadcast/{campaign_id}/resume")
+    async def broadcast_resume(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.resume(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+
+    @app.post("/api/v1/admin/broadcast/{campaign_id}/cancel")
+    async def broadcast_cancel(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.cancel(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+
     # ── setup-mode remnants ─────────────────────────────────────────────────
     # The wizard itself lives in `app.setup_app`, served only while the
     # deployment is unconfigured. A configured gateway keeps the three shapes
@@ -9378,9 +9792,13 @@ def self_test() -> List[str]:
         run(gw.router.on_event("contact_request", contact_request(5)))
         check("auto_accept_off_leaves_the_request_for_the_console", bridge.accepted == [])
         db.set_setting(SETTING_AUTO_ACCEPT, 1)
+        sent_before_accept = len(bridge.sent)
         run(gw.router.on_event("contact_request", contact_request(6)))
-        check("a_contact_request_is_accepted_then_handshaken",
-              bridge.accepted == [6] and payload_of(bridge.sent[-1][1]).get("t") == "sh")
+        accept_frames = [text for _cid, text in bridge.sent[sent_before_accept:]]
+        check("a_contact_request_is_accepted_then_handshaken_and_welcomed",
+              bridge.accepted == [6] and len(accept_frames) == 2
+              and payload_of(accept_frames[0]).get("t") == "sh"
+              and accept_frames[1] == auto_reply_engine.DEFAULT_WELCOME_TEXT)
         sent_before_event = len(bridge.sent)
         run(gw.router.on_event("contact_request", {"type": "contactRequest", "contactRequest": {}}))
         run(gw.router.on_event("msgReceived", {}))
@@ -10538,6 +10956,9 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.crypto_service",
     "app.billing_service",
     "app.agent_bridge",
+    "app.notify_hub",
+    "app.broadcast",
+    "app.auto_reply",
     "app.connectors",
     "app.plugins",
     "app.plugins.ai_agent_plugin",

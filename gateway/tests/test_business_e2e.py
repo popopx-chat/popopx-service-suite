@@ -175,7 +175,7 @@ def test_zero_config_cold_start_wizard_connect_uri_and_sandbox(zero_config_gatew
         assert path.is_file(), name
         assert (path.stat().st_mode & 0o777) == 0o600, name
     with sqlite3.connect(config.db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
 
     # ── step 0: an empty install needs onboarding ───────────────────────────
     onboarding = client.get("/api/v1/admin/business/onboarding", headers=root).json()

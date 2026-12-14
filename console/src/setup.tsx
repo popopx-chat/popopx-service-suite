@@ -55,6 +55,18 @@ const T: Record<string, { zh: string; en: string }> = {
     en: "No LAN address detected (offline host?) — use a domain or tunnel instead.",
   },
   probes: { zh: "本机检测", en: "Host probes" },
+  nodeProbeLabel: { zh: "消息节点状态", en: "Chat node status" },
+  nodeProbeOn: { zh: "已连接", en: "connected" },
+  nodeProbeOff: { zh: "未连接", en: "not connected" },
+  nodeProbeHintOn: {
+    zh: "本机节点在线：服务器主动推送、广播与机器人自动回复可即刻使用。",
+    en: "The local node is online: server-initiated pushes, broadcasts and bot auto-replies work immediately.",
+  },
+  nodeProbeHintOff: {
+    zh: "127.0.0.1:5225 无应答。install.sh 默认自动下载并在网关旁托管该节点；手动部署先运行 ./bin/popopx-chat-cli --chat-server-port 5225（systemd 用 install_ubuntu22.sh --with-node），再点「重新检测」。节点缺席时网关优雅降级：推送进入待发队列，节点连接后自动补发。",
+    en: "Nothing answers on 127.0.0.1:5225. install.sh downloads and supervises this node by default; for manual installs run ./bin/popopx-chat-cli --chat-server-port 5225 (systemd: install_ubuntu22.sh --with-node), then Re-check. Without it the gateway degrades gracefully: pushes queue up and are delivered once the node connects.",
+  },
+  nodeProbeRecheck: { zh: "重新检测", en: "Re-check" },
   previewTitle: { zh: "顾客扫码入口预览", en: "Customer QR target preview" },
   previewNote: {
     zh: "商户二维码在本控制台「商户」面板生成；扫码终端将按这个基址回连（URI 携带 &gateway= 参数）。",
@@ -129,7 +141,7 @@ interface Status {
   version?: string;
   listen?: { host?: string; port?: number };
   lan_ip?: string | null;
-  probes?: { cloudflared?: boolean; nginx?: boolean };
+  probes?: { cloudflared?: boolean; nginx?: boolean; local_node?: boolean };
   privacy_no_ip_log?: boolean;
 }
 
@@ -161,13 +173,19 @@ export function SetupWizard() {
   const [result, setResult] = useState<any>(null);
   const [copied, setCopied] = useState(false);
 
-  useEffect(() => {
+  function refreshStatus() {
     call("setupStatus")
       .then((data) => {
         setStatus(data || {});
+        setStatusError("");
         if (data && data.privacy_no_ip_log === false) setPrivacy(false);
       })
       .catch((e) => setStatusError(errorMessage(e)));
+  }
+
+  useEffect(() => {
+    refreshStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const port = status?.listen?.port || 8787;
@@ -564,6 +582,22 @@ export function SetupWizard() {
               style={monoStyle}
             />
           </label>
+          <div className="field">
+            <span className="field-label">
+              {t("nodeProbeLabel", lang)}：<span className="mono">127.0.0.1:5225</span>{" "}
+              {status?.probes?.local_node ? (
+                <b style={{ color: "#2e9e5b" }}>{t("nodeProbeOn", lang)}</b>
+              ) : (
+                <b style={{ color: "#c98a00" }}>{t("nodeProbeOff", lang)}</b>
+              )}{" "}
+              <Button size="sm" onClick={refreshStatus}>
+                {t("nodeProbeRecheck", lang)}
+              </Button>
+            </span>
+            <span className="field-hint">
+              {status?.probes?.local_node ? t("nodeProbeHintOn", lang) : t("nodeProbeHintOff", lang)}
+            </span>
+          </div>
         </>
       )}
     </Glass>

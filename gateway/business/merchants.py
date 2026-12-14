@@ -23,7 +23,7 @@ import json
 import re
 import secrets
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from app.database import Database, now_ms
 from business.cards import action, build_card, verify_card
@@ -216,6 +216,10 @@ class MerchantService:
         #: string = the origin published as ``&gateway=`` on every connect URI.
         self.gateway_base_url = gateway_base_url
         self.pairwise_key = signer.hmac_key(purpose="pairwise")
+        #: Optional ``(token_id, pairwise_connection_id, merchant_id)`` hook the
+        #: gateway sets to bind a minted connect card to the follower who tapped
+        #: it — the redeem handshake itself never names a chat contact.
+        self.on_redeemed: Optional[Callable[[str, str, str], None]] = None
 
     # ── onboarding ──────────────────────────────────────────────────────────
 
@@ -645,6 +649,12 @@ class MerchantService:
         consent = self.consents.grant(
             merchant["merchant_id"], pairwise, scopes=scopes, refs={},
         )
+        if self.on_redeemed is not None:
+            try:
+                self.on_redeemed(str(row["token_id"]), pairwise,
+                                 str(merchant["merchant_id"]))
+            except Exception:  # noqa: BLE001 — a binding miss must not fail redeem
+                pass
         return {
             "pairwise_connection_id": pairwise,
             "session_token": session_token,

@@ -28,6 +28,7 @@ import { PapPanel } from "./panels/pap";
 import { StorePanel } from "./panels/storeNode";
 import { SuitePanel } from "./panels/suite";
 import { BusinessPanel } from "./panels/business";
+import { ChatAutoPanel } from "./panels/chatAuto";
 
 export const VIEWS: Record<string, PanelComponent> = {
   overview: Overview,
@@ -58,4 +59,5 @@ export const VIEWS: Record<string, PanelComponent> = {
   store: StorePanel,
   suite: SuitePanel,
   business: BusinessPanel,
+  chatAuto: ChatAutoPanel,
 };

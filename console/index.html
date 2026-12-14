@@ -457,7 +457,19 @@ var API = {
   bizTask:              ["GET",  "/api/v1/business/ai/task"],
   bizMine:              ["GET",  "/api/v1/business/mine"],
   bizDisconnect:        ["POST", "/api/v1/business/connect/disconnect"],
-  bizErpInbound:        ["POST", "/api/v1/business/erp/inbound/{merchant_id}"]
+  bizErpInbound:        ["POST", "/api/v1/business/erp/inbound/{merchant_id}"],
+
+  /* —— 聊天自动化（v14）：连接卡片、自动回复、通知与广播 —— */
+  chatConnectCard:      ["POST", "/api/v1/admin/business/connect-card"],
+  autoReplyGet:         ["GET",  "/api/v1/admin/auto-reply"],
+  autoReplySet:         ["POST", "/api/v1/admin/auto-reply"],
+  notifyEvents:         ["GET",  "/api/v1/admin/notify/events"],
+  broadcastList:        ["GET",  "/api/v1/admin/broadcast"],
+  broadcastCreate:      ["POST", "/api/v1/admin/broadcast"],
+  broadcastDetail:      ["GET",  "/api/v1/admin/broadcast/{campaign_id}"],
+  broadcastPause:       ["POST", "/api/v1/admin/broadcast/{campaign_id}/pause"],
+  broadcastResume:      ["POST", "/api/v1/admin/broadcast/{campaign_id}/resume"],
+  broadcastCancel:      ["POST", "/api/v1/admin/broadcast/{campaign_id}/cancel"]
 };
 
 var LINKS = {

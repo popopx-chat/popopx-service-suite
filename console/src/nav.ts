@@ -23,6 +23,7 @@ export const NAV: NavGroup[] = [
       { k: "menu", n: "菜单编排" },
       { k: "cards", n: "卡片下发" },
       { k: "articles", n: "图文与 H5" },
+      { k: "chatAuto", n: "通知与广播" },
     ],
   },
   { grp: "频道", items: [{ k: "channels", n: "频道与密钥轮换" }] },

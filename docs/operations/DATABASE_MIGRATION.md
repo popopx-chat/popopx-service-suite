@@ -1,7 +1,7 @@
 # DATABASE MIGRATION — POPOPX Service Suite
 
 - 数据库：单文件 SQLite（WAL，`isolation_level=None`，显式 `BEGIN IMMEDIATE`）。
-- 当前 schema 版本：`SCHEMA_VERSION = 13`（`gateway/app/database.py`）。
+- 当前 schema 版本：`SCHEMA_VERSION = 14`（`gateway/app/database.py`）。
 - 原则：**升级自动、密封显式、回滚靠备份**。任何写操作前先有已验证备份。
 
 ## 1. Schema 版本
@@ -21,9 +21,10 @@
 | 11 | 账本 `kind` 词汇扩宽：`usage_reserve`/`usage_capture`/`usage_release`/`usage_refund` | 条件重建 `ledger_transactions`（旧表 SQL 缺 `usage_reserve` 才触发），append-only 触发器随重建恢复，复制后 `foreign_key_check` |
 | 12 | 商务套件表（`biz_*`：商户、卡片、同意、商务订单/预约/工作流/ERP 桥与审计等，见 `_DDL`） | 全部为新表/索引/触发器，本步只做 `foreign_key_check` 并记书签 |
 | 13 | `biz_customer_consents.revoked_reason`（客户自助断开时在同意行上记录原因） | `ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT ''`（`table_info` 守卫）；常量默认值不重写任何行 |
+| 14 | 节点托管表（`biz_connect_contacts`、`biz_contact_bindings`、`notify_events`、`broadcast_campaigns`、`broadcast_deliveries`、`auto_reply_rules` 及索引） | 全部为新表/索引，`_DDL` 的 `CREATE IF NOT EXISTS` 即迁移；本步只做版本书签 |
 
 每一步在**本步完成时**才写 `PRAGMA user_version=<本步版本>`，中途崩溃会从该步重入；
-v4/v13 的列检测、v5–v7/v9/v12 的 `IF NOT EXISTS` 与 v11 的词汇探测保证重启不会重复建对象/重复重建。
+v4/v13 的列检测、v5–v7/v9/v12/v14 的 `IF NOT EXISTS` 与 v11 的词汇探测保证重启不会重复建对象/重复重建。
 v4 步骤明确写 `PRAGMA user_version=4`（此前直接跳到 `SCHEMA_VERSION`，跨多级升级会跳步）；
 v10/v11 的重建沿用 SQLite 官方表重建流程：外键执法在事务外关闭（事务内 PRAGMA 是 no-op），
 重建只改 CHECK 词汇，列值与账本哈希不变，哈希链在重建后原样通过 `verify_chain()`。
@@ -42,19 +43,19 @@ v10/v11 的重建沿用 SQLite 官方表重建流程：外键执法在事务外�
 
 操作者不需要手工跑 schema 迁移，但**必须**在升级前确认磁盘空间足够放一份完整备份。
 
-### 2.1 从 v1.1.0（schema 3）升级到 v13
+### 2.1 从 v1.1.0（schema 3）升级到 v14
 
 - `v1.1.0`（tag 对象 `2b38c10`，peeled `e5c5395`）的 `SCHEMA_VERSION` 是 **3**；升级到当前
-  树要跨 **10 步**（v4…v13），全部由新代码首启时自动完成，逐步提交、逐步写 `user_version`。
+  树要跨 **11 步**（v4…v14），全部由新代码首启时自动完成，逐步提交、逐步写 `user_version`。
 - 升级前**必须**热备：在旧版本仍在运行（最好已停写）时做一份 `integrity_check` 干净的在线
   备份（0600，与库目录分离，见 §2 第 2 条与 `BACKUP_AND_RESTORE.md`），并确认磁盘还能放下
   新代码自动生成的 `<db>.pre-migration-v3-<UTC>.bak`。自动备份发生在迁移开始时，不能替代
   升级前的那一份运维备份。
-- 升级后验收：`PRAGMA user_version` = 13、`PRAGMA integrity_check` = ok、
-  `/health/ready` 回 `200 {"status":"ready","schema_version":13}`。
+- 升级后验收：`PRAGMA user_version` = 14、`PRAGMA integrity_check` = ok、
+  `/health/ready` 回 `200 {"status":"ready","schema_version":14}`。
   `/healthz` 的 `node_connected` 只反映本机 `127.0.0.1:5225` 节点：没有节点时为 `false`
   是预期降级，不参与迁移成败判定。
-- **不支持数据库降级**：迁移单向，v1.1.0 代码无法打开 v13 库；要回退只能恢复升级前备份
+- **不支持数据库降级**：迁移单向，v1.1.0 代码无法打开 v14 库；要回退只能恢复升级前备份
   （§4），不存在"把 schema 迁回去"的路径。
 
 ## 3. Vault 密封迁移（显式 CLI）
@@ -98,7 +99,7 @@ POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 
 - schema 迁移失败：进程不会启动；把 `.pre-migration-v<N>-*.bak` 复制回数据库路径
   （先停服务、移走 `-wal`/`-shm`），再把 `user_version` 留给下一次启动重新迁移。
-- **降级不是一条迁移路径**：代码只向前迁移，用 v1.1.0 打开 v13 库不受支持。所谓"降级"
+- **降级不是一条迁移路径**：代码只向前迁移，用 v1.1.0 打开 v14 库不受支持。所谓"降级"
   只能是恢复升级前备份（等价于回到旧 schema 的数据快照），恢复后若要再升级，仍走 §2 的
   自动迁移并重新做备份。
 - vault 迁移失败/不理想：恢复 `.pre-vault-migration-*.bak`，并保持原 env（旧钥仍在
@@ -110,7 +111,7 @@ POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 
 ```bash
 DB=/var/lib/popopx-service-suite/gateway.db
-sqlite3 "$DB" 'PRAGMA user_version;'                 # 13
+sqlite3 "$DB" 'PRAGMA user_version;'                 # 14
 sqlite3 "$DB" 'PRAGMA integrity_check;'              # ok
 sqlite3 "$DB" 'PRAGMA table_info(outbox);' | grep -c claimed_at_ms   # 1
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='h5_auth_nonces';"  # 1
@@ -118,6 +119,7 @@ sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name IN ('suite_entitlem
 sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name='ledger_transactions';" | grep -c usage_reserve  # 1
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='biz_customer_consents';"  # 1（v12 起）
 sqlite3 "$DB" 'PRAGMA table_info(biz_customer_consents);' | grep -c revoked_reason  # 1（v13 起）
+sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name IN ('notify_events','broadcast_campaigns','broadcast_deliveries','auto_reply_rules');"  # 4（v14 起）
 sqlite3 "$DB" 'PRAGMA journal_mode;'                 # wal
 ```
 

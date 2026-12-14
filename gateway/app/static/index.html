@@ -19024,6 +19024,10 @@ var NAV = [
 			{
 				k: "articles",
 				n: "图文与 H5"
+			},
+			{
+				k: "chatAuto",
+				n: "通知与广播"
 			}
 		]
 	},
@@ -31643,13 +31647,24 @@ function GatewayPrivacy() {
 	const [lang, setLang] = (0, import_react.useState)("zh");
 	const [privacy, setPrivacy] = (0, import_react.useState)(null);
 	const [port, setPort] = (0, import_react.useState)(8787);
+	const [nodeUrl, setNodeUrl] = (0, import_react.useState)("");
+	const [nodeConnected, setNodeConnected] = (0, import_react.useState)(null);
+	const [autoReply, setAutoReply] = (0, import_react.useState)(null);
 	const [error, setError] = (0, import_react.useState)(null);
-	(0, import_react.useEffect)(() => {
+	function load() {
 		call("diagnostics").then((r) => {
 			const cfg = r && r.config || {};
+			const bridge = r && r.bridge || {};
 			setPrivacy(!!cfg.privacy_no_ip_log);
 			if (cfg.gateway_port) setPort(Number(cfg.gateway_port));
+			setNodeUrl(String(cfg.node_ws_url || ""));
+			setNodeConnected(!!bridge.connected);
+			setAutoReply(typeof cfg.auto_reply_enabled === "boolean" ? cfg.auto_reply_enabled : null);
+			setError(null);
 		}).catch(setError);
+	}
+	(0, import_react.useEffect)(() => {
+		load();
 	}, []);
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
 		title: "网关与隐私",
@@ -31687,6 +31702,56 @@ function GatewayPrivacy() {
 					children: "已停用 · 保留真实 IP"
 				})]
 			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "row",
+				style: {
+					marginBottom: 6,
+					marginTop: 12
+				},
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "field-label",
+						children: "消息节点状态（popopx-chat-cli）"
+					}),
+					nodeConnected === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+						tone: "b",
+						children: "读取中"
+					}) : nodeConnected ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+						tone: "g",
+						children: ["已连接 · ", nodeUrl || "ws://127.0.0.1:5225"]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+						tone: "w",
+						children: "未连接 · 推送排队待发"
+					}),
+					autoReply !== null ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+						tone: autoReply ? "g" : "b",
+						children: ["自动回复", autoReply ? "已启用" : "已停用"]
+					}) : null,
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: load,
+						children: "刷新节点状态"
+					})
+				]
+			}),
+			nodeConnected === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+				className: "hint",
+				children: [
+					"本机节点 127.0.0.1:5225 无应答，已优雅降级：事件照常入库，主动推送进入待发队列，节点恢复后自动补发；顾客来信触发的自动回复在节点连接后生效。 启用方式：install.sh 默认自动下载并在网关旁托管节点（POPOPX_INSTALL_CLI_NODE=false 关闭）；Ubuntu systemd 部署运行",
+					" ",
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "mono",
+						children: "install_ubuntu22.sh --with-node"
+					}),
+					"（生成 Wants=/After= 的 popopx-node.service）；也可手动运行",
+					" ",
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "mono",
+						children: "./bin/popopx-chat-cli --chat-server-port 5225"
+					}),
+					"。服务号地址与二维码见「服务号与节点」面板。"
+				]
+			}) : null,
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 				className: "hint",
 				children: [
@@ -37754,6 +37819,476 @@ function BusinessPanel() {
 		})
 	] });
 }
+// src/panels/chatAuto.tsx
+var TARGET_OPTIONS = [
+	["", "纯文本回复"],
+	["store", "商城卡片（store）"],
+	["booking", "可约时段卡片（booking）"],
+	["orders", "我的订单卡片（orders）"]
+];
+var STATUS_TONE = {
+	running: "b",
+	paused: "w",
+	done: "g",
+	cancelled: "",
+	sent: "g",
+	queued: "w",
+	failed: "w",
+	skipped: "i",
+	recorded: "i"
+};
+function ruleFromRow(raw) {
+	return {
+		rule_id: String(raw?.rule_id || ""),
+		priority: Number(raw?.priority ?? 100),
+		match_mode: raw?.match_mode === "contains" ? "contains" : "exact",
+		keywords: Array.isArray(raw?.keywords) ? raw.keywords.join("、") : "",
+		reply_text: String(raw?.reply_text || ""),
+		business_target: [
+			"store",
+			"booking",
+			"orders"
+		].includes(raw?.business_target) ? raw.business_target : "",
+		enabled: raw?.enabled !== false
+	};
+}
+function ChatAutoPanel() {
+	const [error, setError] = (0, import_react.useState)(null);
+	const [busy, setBusy] = (0, import_react.useState)("");
+	const [result, setResult] = (0, import_react.useState)(null);
+	const [campaigns, setCampaigns] = (0, import_react.useState)([]);
+	const [title, setTitle] = (0, import_react.useState)("");
+	const [bodyText, setBodyText] = (0, import_react.useState)("");
+	const [rate, setRate] = (0, import_react.useState)("30");
+	const [tags, setTags] = (0, import_react.useState)("");
+	const [notify, setNotify] = (0, import_react.useState)({
+		counts: {},
+		events: []
+	});
+	const [enabled, setEnabled] = (0, import_react.useState)(true);
+	const [rules, setRules] = (0, import_react.useState)([]);
+	const [cardMerchant, setCardMerchant] = (0, import_react.useState)("");
+	const [cardContact, setCardContact] = (0, import_react.useState)("");
+	async function act(name, fn) {
+		setBusy(name);
+		setError(null);
+		try {
+			const payload = await fn();
+			setResult({
+				title: name,
+				payload
+			});
+			return payload;
+		} catch (e) {
+			setError(e);
+			return null;
+		} finally {
+			setBusy("");
+		}
+	}
+	async function loadCampaigns() {
+		const r = await act("活动列表", () => call("broadcastList"));
+		if (r) setCampaigns(Array.isArray(r.campaigns) ? r.campaigns : []);
+	}
+	async function loadNotify() {
+		const r = await act("推送记录", () => call("notifyEvents", { query: { limit: 100 } }));
+		if (r) setNotify({
+			counts: r.counts || {},
+			events: Array.isArray(r.events) ? r.events : []
+		});
+	}
+	async function loadReply() {
+		const r = await act("自动回复状态", () => call("autoReplyGet"));
+		if (r) {
+			setEnabled(r.enabled !== false);
+			setRules((Array.isArray(r.rules) ? r.rules : []).map(ruleFromRow));
+		}
+	}
+	(0, import_react.useEffect)(() => {
+		loadCampaigns();
+		loadNotify();
+		loadReply();
+	}, []);
+	async function createCampaign() {
+		const audience = tags.split(/[,，\s]+/).map((t) => t.trim()).filter(Boolean);
+		if (await act("创建广播", () => call("broadcastCreate", { body: {
+			title,
+			body_text: bodyText,
+			rate_per_minute: Number(rate) || 30,
+			...audience.length ? { audience_tags: audience } : {}
+		} }))) {
+			setTitle("");
+			setBodyText("");
+			loadCampaigns();
+		}
+	}
+	async function campaignAction(verb, id) {
+		const key = verb === "pause" ? "broadcastPause" : verb === "resume" ? "broadcastResume" : "broadcastCancel";
+		if (await act(`${verb} ${id}`, () => call(key, { params: { campaign_id: id } }))) loadCampaigns();
+	}
+	async function campaignDetail(id) {
+		await act("活动详情 " + id, () => call("broadcastDetail", { params: { campaign_id: id } }));
+	}
+	function patchRule(index, patch) {
+		setRules((rows) => rows.map((row, i) => i === index ? {
+			...row,
+			...patch
+		} : row));
+	}
+	async function saveReply() {
+		const payload = rules.map((row) => ({
+			...row.rule_id ? { rule_id: row.rule_id } : {},
+			keywords: row.keywords.split(/[,，、\s]+/).map((k) => k.trim()).filter(Boolean),
+			match_mode: row.match_mode,
+			reply_text: row.reply_text,
+			business_target: row.business_target,
+			priority: row.priority,
+			enabled: row.enabled
+		}));
+		const r = await act("保存自动回复", () => call("autoReplySet", { body: {
+			enabled,
+			rules: payload
+		} }));
+		if (r) {
+			setRules((Array.isArray(r.rules) ? r.rules : []).map(ruleFromRow));
+			setEnabled(r.enabled !== false);
+		}
+	}
+	async function toggleEnabled() {
+		const next = !enabled;
+		const r = await act(next ? "开启自动回复" : "关闭自动回复", () => call("autoReplySet", { body: { enabled: next } }));
+		if (r) setEnabled(r.enabled !== false);
+	}
+	async function pushConnectCard() {
+		if (await act("推送连接卡片", () => call("chatConnectCard", { body: {
+			merchant_id: cardMerchant.trim(),
+			contact_id: Number(cardContact) || 0
+		} }))) loadNotify();
+	}
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+		/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelHead, {
+			title: "通知与广播 · 自动回复",
+			note: "订单/预约状态变化会主动推进顾客会话；批量通知按每分钟速率平滑释放，逐条记录送达结果；关键字规则即开即用，可在下方编辑。"
+		}),
+		error ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorNote, { error }) : null,
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "通知与广播",
+			note: "标题必填；正文将作为一条普通聊天消息发送。速率按每分钟条数平滑释放，暂停后恢复不会补发爆发。",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "标题",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: title,
+								onChange: (e) => setTitle(e.target.value),
+								placeholder: "到货通知"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "受众标签（可选，逗号分隔）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: tags,
+								onChange: (e) => setTags(e.target.value),
+								placeholder: "vip, new"
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "速率（条/分钟，1–600）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								value: rate,
+								onChange: (e) => setRate(e.target.value),
+								placeholder: "30"
+							})
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+					label: "正文",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextArea, {
+						rows: 3,
+						value: bodyText,
+						onChange: (e) => setBodyText(e.target.value),
+						placeholder: "本周五新款到店，欢迎选购。"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					size: "sm",
+					disabled: !!busy || !title.trim() || !bodyText.trim(),
+					onClick: createCampaign,
+					children: "创建并开始发送"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+					rows: campaigns,
+					empty: "暂无广播活动",
+					cols: [
+						{
+							label: "活动",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								title: c.campaign_id,
+								children: short(c.title, 16)
+							})
+						},
+						{
+							label: "状态",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: STATUS_TONE[c.status] ?? "",
+								children: c.status
+							})
+						},
+						{
+							label: "总数",
+							num: true,
+							render: (c) => fmtInt(c.total)
+						},
+						{
+							label: "已发",
+							num: true,
+							render: (c) => fmtInt(c.delivery?.sent ?? 0)
+						},
+						{
+							label: "失败",
+							num: true,
+							render: (c) => fmtInt(c.delivery?.failed ?? 0)
+						},
+						{
+							label: "排队",
+							num: true,
+							render: (c) => fmtInt(c.delivery?.queued ?? 0)
+						},
+						{
+							label: "创建",
+							render: (c) => ago(c.created_at_ms)
+						},
+						{
+							label: "",
+							render: (c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+								c.status === "running" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => campaignAction("pause", c.campaign_id),
+									children: "暂停"
+								}) : null,
+								c.status === "paused" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => campaignAction("resume", c.campaign_id),
+									children: "恢复"
+								}) : null,
+								[
+									"running",
+									"paused",
+									"draft"
+								].includes(c.status) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => campaignAction("cancel", c.campaign_id),
+									children: "取消"
+								}) : null,
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									onClick: () => campaignDetail(c.campaign_id),
+									children: "详情"
+								})
+							] })
+						}
+					]
+				})
+			]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "业务推送记录",
+			note: "订单/预约状态变化与预约提醒的逐条发送结果；未绑定会话的推送会记为 skipped 而不发送。",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "row",
+				children: [Object.keys(notify.counts).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+					tone: "i",
+					children: "暂无记录"
+				}) : null, Object.entries(notify.counts).map(([status, n]) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+					tone: STATUS_TONE[status] ?? "",
+					children: [
+						status,
+						" · ",
+						fmtInt(n)
+					]
+				}, status))]
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+				rows: notify.events.slice(0, 50),
+				empty: "暂无推送记录",
+				cols: [
+					{
+						label: "类型",
+						render: (e) => e.kind
+					},
+					{
+						label: "状态",
+						render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: STATUS_TONE[e.status] ?? "",
+							children: e.status
+						})
+					},
+					{
+						label: "商家",
+						render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							title: e.merchant_id,
+							children: short(e.merchant_id, 14)
+						})
+					},
+					{
+						label: "对象",
+						render: (e) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							title: e.subject_id,
+							children: short(e.subject_id, 14)
+						})
+					},
+					{
+						label: "会话",
+						render: (e) => e.contact_id ? "@" + e.contact_id : "—"
+					},
+					{
+						label: "时间",
+						render: (e) => ago(e.created_at_ms)
+					}
+				]
+			})]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "关键字自动回复",
+			note: "顾客发送关键词即得到回复；选择业务目标时，只有已连接商家服务的顾客才会收到签名卡片，其余收到连接引导。",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "row",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+						tone: enabled ? "g" : "w",
+						children: enabled ? "已开启" : "已关闭"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: toggleEnabled,
+						children: enabled ? "关闭自动回复" : "开启自动回复"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: () => setRules((rows) => [...rows, {
+							priority: 100,
+							match_mode: "exact",
+							keywords: "",
+							reply_text: "",
+							business_target: "",
+							enabled: true
+						}]),
+						children: "新增规则"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						disabled: !!busy,
+						onClick: saveReply,
+						children: "保存全部规则"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						size: "sm",
+						onClick: loadReply,
+						children: "重新载入"
+					})
+				]
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+				rows: rules,
+				empty: "暂无规则，点「新增规则」开始配置",
+				cols: [
+					{
+						label: "关键词（逗号分隔）",
+						render: (row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: row.keywords,
+							onChange: (e) => patchRule(i, { keywords: e.target.value }),
+							placeholder: "商城、商品"
+						})
+					},
+					{
+						label: "匹配",
+						render: (row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+							label: "匹配方式",
+							value: row.match_mode,
+							onChange: (e) => patchRule(i, { match_mode: e }),
+							options: [["exact", "精确"], ["contains", "包含"]]
+						})
+					},
+					{
+						label: "业务目标",
+						render: (row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TSelect, {
+							label: "业务目标",
+							value: row.business_target,
+							onChange: (e) => patchRule(i, { business_target: e }),
+							options: TARGET_OPTIONS
+						})
+					},
+					{
+						label: "回复文本",
+						render: (row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: row.reply_text,
+							onChange: (e) => patchRule(i, { reply_text: e.target.value }),
+							placeholder: "（纯文本回复）"
+						})
+					},
+					{
+						label: "优先级",
+						render: (row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: String(row.priority),
+							onChange: (e) => patchRule(i, { priority: Number(e.target.value) || 100 })
+						})
+					},
+					{
+						label: "启用",
+						render: (row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, {
+							label: "",
+							checked: row.enabled,
+							onChange: (v) => patchRule(i, { enabled: v })
+						})
+					},
+					{
+						label: "",
+						render: (_row, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							size: "sm",
+							onClick: () => setRules((rows2) => rows2.filter((_, x) => x !== i)),
+							children: "删除"
+						})
+					}
+				]
+			})]
+		}),
+		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "主动发送连接卡片",
+			note: "为指定会话生成一张连接卡片（绑定该粉丝）；顾客点击兑换后，订单推送与业务关键字即对这条会话生效。",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "商家 ID",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: cardMerchant,
+							onChange: (e) => setCardMerchant(e.target.value),
+							placeholder: "mch_…"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "会话 contact_id",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+							value: cardContact,
+							onChange: (e) => setCardContact(e.target.value),
+							placeholder: "42"
+						})
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					size: "sm",
+					disabled: !!busy || !cardMerchant.trim() || !cardContact.trim(),
+					onClick: pushConnectCard,
+					children: "发送连接卡片"
+				}),
+				result && result.title === "推送连接卡片" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ResultBox, {
+					title: result.title,
+					payload: result.payload
+				}) : null
+			]
+		})
+	] });
+}
 // src/views.ts
 var VIEWS = {
 	overview: Overview,
@@ -37783,7 +38318,8 @@ var VIEWS = {
 	pap: PapPanel,
 	store: StorePanel,
 	suite: SuitePanel,
-	business: BusinessPanel
+	business: BusinessPanel,
+	chatAuto: ChatAutoPanel
 };
 // src/app.tsx
 function currentRoute() {
@@ -38206,6 +38742,30 @@ var T = {
 		zh: "本机检测",
 		en: "Host probes"
 	},
+	nodeProbeLabel: {
+		zh: "消息节点状态",
+		en: "Chat node status"
+	},
+	nodeProbeOn: {
+		zh: "已连接",
+		en: "connected"
+	},
+	nodeProbeOff: {
+		zh: "未连接",
+		en: "not connected"
+	},
+	nodeProbeHintOn: {
+		zh: "本机节点在线：服务器主动推送、广播与机器人自动回复可即刻使用。",
+		en: "The local node is online: server-initiated pushes, broadcasts and bot auto-replies work immediately."
+	},
+	nodeProbeHintOff: {
+		zh: "127.0.0.1:5225 无应答。install.sh 默认自动下载并在网关旁托管该节点；手动部署先运行 ./bin/popopx-chat-cli --chat-server-port 5225（systemd 用 install_ubuntu22.sh --with-node），再点「重新检测」。节点缺席时网关优雅降级：推送进入待发队列，节点连接后自动补发。",
+		en: "Nothing answers on 127.0.0.1:5225. install.sh downloads and supervises this node by default; for manual installs run ./bin/popopx-chat-cli --chat-server-port 5225 (systemd: install_ubuntu22.sh --with-node), then Re-check. Without it the gateway degrades gracefully: pushes queue up and are delivered once the node connects."
+	},
+	nodeProbeRecheck: {
+		zh: "重新检测",
+		en: "Re-check"
+	},
 	previewTitle: {
 		zh: "顾客扫码入口预览",
 		en: "Customer QR target preview"
@@ -38368,11 +38928,15 @@ function SetupWizard() {
 	const [error, setError] = (0, import_react.useState)("");
 	const [result, setResult] = (0, import_react.useState)(null);
 	const [copied, setCopied] = (0, import_react.useState)(false);
-	(0, import_react.useEffect)(() => {
+	function refreshStatus() {
 		call("setupStatus").then((data) => {
 			setStatus(data || {});
+			setStatusError("");
 			if (data && data.privacy_no_ip_log === false) setPrivacy(false);
 		}).catch((e) => setStatusError(errorMessage(e)));
+	}
+	(0, import_react.useEffect)(() => {
+		refreshStatus();
 	}, []);
 	const port = status?.listen?.port || 8787;
 	const lanIp = status?.lan_ip || "";
@@ -38994,6 +39558,37 @@ function SetupWizard() {
 						value: nodeUrl,
 						onValueChange: setNodeUrl,
 						style: monoStyle
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "field",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "field-label",
+						children: [
+							t("nodeProbeLabel", lang),
+							"：",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "mono",
+								children: "127.0.0.1:5225"
+							}),
+							" ",
+							status?.probes?.local_node ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", {
+								style: { color: "#2e9e5b" },
+								children: t("nodeProbeOn", lang)
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", {
+								style: { color: "#c98a00" },
+								children: t("nodeProbeOff", lang)
+							}),
+							" ",
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								onClick: refreshStatus,
+								children: t("nodeProbeRecheck", lang)
+							})
+						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "field-hint",
+						children: status?.probes?.local_node ? t("nodeProbeHintOn", lang) : t("nodeProbeHintOff", lang)
 					})]
 				})
 			] })
@@ -40369,7 +40964,19 @@ var API = {
   bizTask:              ["GET",  "/api/v1/business/ai/task"],
   bizMine:              ["GET",  "/api/v1/business/mine"],
   bizDisconnect:        ["POST", "/api/v1/business/connect/disconnect"],
-  bizErpInbound:        ["POST", "/api/v1/business/erp/inbound/{merchant_id}"]
+  bizErpInbound:        ["POST", "/api/v1/business/erp/inbound/{merchant_id}"],
+
+  /* —— 聊天自动化（v14）：连接卡片、自动回复、通知与广播 —— */
+  chatConnectCard:      ["POST", "/api/v1/admin/business/connect-card"],
+  autoReplyGet:         ["GET",  "/api/v1/admin/auto-reply"],
+  autoReplySet:         ["POST", "/api/v1/admin/auto-reply"],
+  notifyEvents:         ["GET",  "/api/v1/admin/notify/events"],
+  broadcastList:        ["GET",  "/api/v1/admin/broadcast"],
+  broadcastCreate:      ["POST", "/api/v1/admin/broadcast"],
+  broadcastDetail:      ["GET",  "/api/v1/admin/broadcast/{campaign_id}"],
+  broadcastPause:       ["POST", "/api/v1/admin/broadcast/{campaign_id}/pause"],
+  broadcastResume:      ["POST", "/api/v1/admin/broadcast/{campaign_id}/resume"],
+  broadcastCancel:      ["POST", "/api/v1/admin/broadcast/{campaign_id}/cancel"]
 };
 
 var LINKS = {

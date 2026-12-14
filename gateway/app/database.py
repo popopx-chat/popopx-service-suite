@@ -71,7 +71,7 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: v13 adds ``biz_customer_consents.revoked_reason``: a customer self-service
 #: disconnect records on the consent row itself why it was revoked. Additive;
 #: rows revoked before v13 read as ''.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -2280,6 +2280,96 @@ BEFORE DELETE ON biz_audit
 BEGIN
     SELECT RAISE(ABORT, 'biz_audit is append-only');
 END;
+
+-- ───────────────── chat node: pushes, broadcast, auto-reply (schema v14) ──
+-- A business connection is created by redeeming a `bct_` channel token, and
+-- nothing in that handshake names the chat contact who did the redeeming. A
+-- connect card sent to a follower is minted *per contact* here, so the
+-- follow-up chat pushes (order paid, booking reminder, redemption) have a
+-- real chat window to land in instead of an anonymous pairwise id.
+CREATE TABLE IF NOT EXISTS biz_connect_contacts (
+    token_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL,
+    contact_id          INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS biz_contact_bindings (
+    pairwise_connection_id TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL,
+    contact_id          INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS biz_contact_bindings_contact
+    ON biz_contact_bindings(contact_id, revoked_at_ms);
+CREATE INDEX IF NOT EXISTS biz_contact_bindings_merchant
+    ON biz_contact_bindings(merchant_id, revoked_at_ms);
+
+-- One row per push attempted, keyed by the event that caused it. The primary
+-- key is the dedupe guard: a retried business hook, a gateway restart and the
+-- booking-reminder sweep can all see the same transition, and the follower
+-- must be told once.
+CREATE TABLE IF NOT EXISTS notify_events (
+    event_key           TEXT PRIMARY KEY,
+    kind                TEXT NOT NULL,
+    merchant_id         TEXT NOT NULL DEFAULT '',
+    subject_id          TEXT NOT NULL DEFAULT '',
+    contact_id          INTEGER,
+    status              TEXT NOT NULL DEFAULT 'recorded'
+                        CHECK (status IN ('recorded','sent','queued','failed','skipped')),
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notify_events_contact
+    ON notify_events(contact_id, created_at_ms DESC);
+
+-- Broadcast campaigns. `pacing_anchor_ms`/`pacing_sent` are the rate smoother:
+-- at time t the campaign may have released floor((t-anchor)*rate/60000)+1
+-- messages, so a bulk notice goes out evenly instead of as a burst and the
+-- pacing survives a restart because it is persisted, not held in memory.
+CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+    campaign_id         TEXT PRIMARY KEY,
+    title               TEXT NOT NULL,
+    body_text           TEXT NOT NULL,
+    audience_tags_json  TEXT NOT NULL DEFAULT '[]',
+    rate_per_minute     INTEGER NOT NULL DEFAULT 30
+                        CHECK (rate_per_minute BETWEEN 1 AND 600),
+    status              TEXT NOT NULL DEFAULT 'running'
+                        CHECK (status IN ('draft','running','paused','done','cancelled')),
+    pacing_anchor_ms    INTEGER NOT NULL,
+    pacing_sent         INTEGER NOT NULL DEFAULT 0,
+    total               INTEGER NOT NULL DEFAULT 0,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS broadcast_deliveries (
+    campaign_id         TEXT NOT NULL,
+    contact_id          INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued','sent','failed','skipped')),
+    error               TEXT NOT NULL DEFAULT '',
+    ts_ms               INTEGER NOT NULL,
+    PRIMARY KEY (campaign_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS broadcast_deliveries_queue
+    ON broadcast_deliveries(campaign_id, status, contact_id);
+
+-- Keyword auto-reply rules. `business_target` rows answer 商城/预约/订单 with
+-- the customer's own signed business cards; plain rows send `reply_text`.
+-- Disabled rules stay stored so the console toggle is not a delete.
+CREATE TABLE IF NOT EXISTS auto_reply_rules (
+    rule_id             TEXT PRIMARY KEY,
+    priority            INTEGER NOT NULL DEFAULT 100,
+    match_mode          TEXT NOT NULL DEFAULT 'exact'
+                        CHECK (match_mode IN ('exact','contains')),
+    keywords_json       TEXT NOT NULL,
+    reply_text          TEXT NOT NULL DEFAULT '',
+    business_target     TEXT NOT NULL DEFAULT ''
+                        CHECK (business_target IN ('','store','booking','orders')),
+    enabled             INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -3148,6 +3238,19 @@ class Database:
                         " ADD COLUMN revoked_reason TEXT NOT NULL DEFAULT ''"
                     )
                 conn.execute("PRAGMA user_version=13")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 14:
+            # v14 is additive tables only (chat-node pushes, broadcast, keyword
+            # auto-reply). The `executescript(_DDL)` above already created them
+            # on every path — CREATE IF NOT EXISTS is the migration — so the
+            # step only records the version bump.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("PRAGMA user_version=14")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

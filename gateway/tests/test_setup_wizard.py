@@ -96,7 +96,13 @@ def test_status_payload_carries_no_secret(wizard_client):
     body = response.json()
     assert body["setup_mode"] is True and body["initialized"] is False
     assert body["lan_ip"] == LAN
-    assert body["probes"] == {"cloudflared": False, "nginx": True}
+    # cloudflared/nginx are fixture-injected; `local_node` is re-probed against
+    # the live host per request (a developer Mac may legitimately run a node on
+    # 5225), so only its presence and type are pinned here — the probe's two
+    # outcomes are proven by app.setup_mode's own self-test.
+    probes = dict(body["probes"])
+    assert isinstance(probes.pop("local_node"), bool)
+    assert probes == {"cloudflared": False, "nginx": True}
     assert body["token_required"] is True
     assert body["privacy_no_ip_log"] is True
     assert state.token is not None and state.token not in response.text

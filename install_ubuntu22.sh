@@ -28,7 +28,13 @@ readonly RUN_USER="popopx"
 readonly PYTHON_VERSION="3.11"
 
 MODE="docker"
-WITH_NODE=0
+# Chat node switch, resolved after --mode is known: explicit flag > env >
+# mode default (native ON — that is what makes node_connected true out of the
+# box; docker OFF — the node container needs a relay image this installer
+# cannot guess).
+WITH_NODE=""
+WITH_NODE_EXPLICIT=0
+CLI_NODE_ENV="${POPOPX_INSTALL_CLI_NODE:-}"
 SKIP_APT=0
 GATEWAY_PORT="${POPOPX_GATEWAY_PORT:-8080}"
 NODE_IMAGE="${POPOPX_NODE_IMAGE:-popopx-chat-node:local}"
@@ -73,6 +79,8 @@ Options:
   --with-node            Also install and start the open-source chat node next to the gateway.
                          In native mode: downloads the matching popopx-chat CLI from GitHub Releases
                          if no local binary is found, verifies SHA2-256, generates a secure wrapper.
+                         Native mode installs it by DEFAULT; use --without-node to opt out.
+  --without-node         Do not install or start the node (overrides POPOPX_INSTALL_CLI_NODE).
   --port N               Gateway port (default 8080, or $POPOPX_GATEWAY_PORT).
   --node-port N          Node WebSocket API port (default 5225, or $POPOPX_NODE_PORT). Native mode only.
   --node-bin PATH        Path to an already-built popopx-chat binary. Skips the download.
@@ -80,6 +88,11 @@ Options:
   --no-node-download     Disable the GitHub Releases fetch. Requires --node-bin or a local binary on PATH.
   --skip-apt             Do not touch apt-get (airgapped host with packages already present).
   -h, --help             This text.
+
+Environment:
+  POPOPX_INSTALL_CLI_NODE=true|false
+                         Same switch as --with-node/--without-node. Default: true for
+                         native installs, false for docker (which needs a prepared node image).
 USAGE
 }
 
@@ -89,7 +102,8 @@ while [[ $# -gt 0 ]]; do
       [[ -n "${2:-}" ]] || die "--mode needs an argument (docker|native)"
       MODE="$2"; shift 2 ;;
     --mode=*) MODE="${1#*=}"; shift ;;
-    --with-node) WITH_NODE=1; shift ;;
+    --with-node) WITH_NODE=1; WITH_NODE_EXPLICIT=1; shift ;;
+    --without-node) WITH_NODE=0; WITH_NODE_EXPLICIT=1; shift ;;
     --port) [[ -n "${2:-}" ]] || die "--port needs a value"; GATEWAY_PORT="$2"; shift 2 ;;
     --port=*) GATEWAY_PORT="${1#*=}"; shift ;;
     --node-port) [[ -n "${2:-}" ]] || die "--node-port needs a number"; NODE_PORT="$2"; shift 2 ;;
@@ -109,6 +123,18 @@ case "${MODE}" in
   docker|native) ;;
   *) die "--mode must be 'docker' or 'native', got '${MODE}'" ;;
 esac
+
+# Resolve the node switch: explicit flag > POPOPX_INSTALL_CLI_NODE > mode default.
+if [[ ${WITH_NODE_EXPLICIT} -eq 0 && -n "${CLI_NODE_ENV}" ]]; then
+  case "$(printf '%s' "${CLI_NODE_ENV}" | tr '[:upper:]' '[:lower:]')" in
+    0|false|no|off) WITH_NODE=0 ;;
+    *) WITH_NODE=1 ;;
+  esac
+  WITH_NODE_EXPLICIT=1
+fi
+if [[ ${WITH_NODE_EXPLICIT} -eq 0 ]]; then
+  if [[ "${MODE}" == "native" ]]; then WITH_NODE=1; else WITH_NODE=0; fi
+fi
 [[ "${GATEWAY_PORT}" =~ ^[0-9]+$ ]] && (( GATEWAY_PORT >= 1 && GATEWAY_PORT <= 65535 )) \
   || die "--port must be 1-65535, got '${GATEWAY_PORT}'"
 [[ "${NODE_PORT}" =~ ^[0-9]+$ ]] && (( NODE_PORT >= 1 && NODE_PORT <= 65535 )) \
@@ -168,8 +194,13 @@ sha256_of() {
 # Queries the GitHub API for the release (latest or by tag), finds the matching asset,
 # extracts the digest from the asset's .digest field (sha256:<hex>) or falls back to parsing
 # the release body for a line "SHA2-256(<name>)= <hex>".
+#
+# The parser rides as `-c`, not as a `python3 - <<EOF` heredoc: a heredoc attached to a
+# pipeline replaces the pipe as the command's stdin, so `python3 -` reads the PROGRAM from
+# the heredoc and json.load sees an exhausted stream — the download then died with an
+# empty-input traceback on every run (measured, not theoretical).
 node_release_meta() {
-  local asset tag url digest size api_url
+  local asset url digest size api_url release_json
   asset="$(node_asset_name)"
   if [[ "${NODE_VERSION}" == "latest" ]]; then
     api_url="https://api.github.com/repos/${NODE_REPO}/releases/latest"
@@ -179,7 +210,8 @@ node_release_meta() {
   # curl the release JSON. Parse with python3 (always present on Ubuntu 22.04).
   # The .digest field is "sha256:<hex>"; the body has "SHA2-256(<name>)= <hex>" lines.
   # Emit tag⇥url⇥digest⇥size. No --noproxy: this is real egress, not a loopback probe.
-  curl -fsSL --retry 3 --max-time 60 "${api_url}" | python3 - "${asset}" <<'PYEOF'
+  release_json="$(curl -fsSL --retry 3 --max-time 60 "${api_url}")" || return 1
+  printf '%s' "${release_json}" | python3 -c '
 import json, re, sys
 asset_name = sys.argv[1]
 data = json.load(sys.stdin)
@@ -198,10 +230,10 @@ for a in data.get("assets", []):
             if m:
                 digest = m.group(1)
         if url and digest:
-            print(f"{tag}\t{url}\t{digest}\t{size}")
+            print(f"{tag}\t{url}\t{digest.lower()}\t{size}")
             sys.exit(0)
 sys.exit(1)
-PYEOF
+' "${asset}"
 }
 
 # download_node_bin: download the matching release asset, verify SHA256, install to /usr/local/bin/popopx-chat.
@@ -481,6 +513,14 @@ run_native() {
 
   ensure_env_file "${CONF_DIR}/env"
 
+  if [[ ${WITH_NODE} -eq 1 ]]; then
+    node_ws="$(awk -F= '/^POPOPX_NODE_WS_URL=/{sub(/^[^=]*=/, ""); print; exit}' "${CONF_DIR}/env" 2>/dev/null || true)"
+    if [[ -n "${node_ws}" && "${node_ws}" != *":${NODE_PORT}" ]]; then
+      warn "node port mismatch: ${CONF_DIR}/env sets POPOPX_NODE_WS_URL=${node_ws} but the node listens on ${NODE_PORT}."
+      warn "The gateway dials the FILE's value. Edit one of them to match."
+    fi
+  fi
+
   chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_ROOT}/src" "${STATE_DIR}"
 
   # Node before gateway: the gateway's env file carries NODE_WS_URL, and the gateway expects
@@ -516,6 +556,18 @@ run_native() {
     # /etc/default/popopx-node: operator-editable defaults. The installer writes it once; re-runs keep it.
     # Added: NODE_BIN_INSTALL (the binary path), NODE_SMP_SERVERS/NODE_XFTP_SERVERS (cluster override hooks).
     install -d -m 0755 /etc/default
+    # First-run identity: the service name the gateway env carries, so the node
+    # introduces itself to followers the same way the suite does. Only used
+    # until the node's database has a profile; after that the node itself
+    # refuses a differing name (that is the identity guard, not a bug).
+    node_display_name=""
+    if [[ -r "${CONF_DIR}/env" ]]; then
+      node_display_name="$(awk -F= '/^POPOPX_SERVICE_NAME=/{sub(/^[^=]*=/, ""); print; exit}' "${CONF_DIR}/env")"
+    fi
+    : "${node_display_name:=POPOPX 服务号}"
+    # The default file is SOURCED by the wrapper, so these characters would be
+    # re-interpreted there; a display name needs none of them.
+    node_display_name="$(printf '%s' "${node_display_name}" | tr -d '"\\$`\r\n\t')"
     if [[ ! -f /etc/default/popopx-node ]]; then
       cat > /etc/default/popopx-node <<DEF
 # POPOPX chat node — edited by hand, never rewritten by install_ubuntu22.sh.
@@ -531,7 +583,9 @@ NODE_PORT=${NODE_PORT}
 # exists and its display name differs, the node exits with
 # "does not match --user-display-name" — that is the node protecting an
 # identity that is already paired with devices, so set this to that name.
-NODE_DISPLAY_NAME=POPOPX Service
+# (Quoted: the wrapper SOURCES this file, and an unquoted space would make the
+# second word a command.)
+NODE_DISPLAY_NAME="${node_display_name}"
 # Cluster override hooks (empty by default). Leave empty to inherit the binary's
 # built-in popopx.chat dual-stack preset (smp1..8.popopx.chat + .onion, useSMP=4).
 # To override, fill with space-separated smp://<key>@<host>,<onion>[:port] addresses.
@@ -585,6 +639,13 @@ WRAPPER
   fi
 
   log "writing systemd units"
+  # A gateway whose node unit is not started with it comes up in the degraded
+  # node_connected=false state and stays there; Wants= starts the node
+  # alongside the gateway and After= orders the first dial behind a bound port.
+  NODE_UNIT_DEPS=""
+  if [[ ${WITH_NODE} -eq 1 ]]; then
+    NODE_UNIT_DEPS=$'\nWants=popopx-node.service\nAfter=popopx-node.service'
+  fi
   cat > /etc/systemd/system/popopx-gateway.service <<UNIT
 # Generated by install_ubuntu22.sh --mode native on $(date -u +%FT%TZ)
 # Regenerate by re-running the installer; edits here are overwritten.
@@ -592,7 +653,7 @@ WRAPPER
 Description=POPOPX service-account gateway (POPX-CP billing, eco protocol, plugins)
 Documentation=https://popopx.chat/docs/service-suite
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target${NODE_UNIT_DEPS}
 
 [Service]
 Type=simple

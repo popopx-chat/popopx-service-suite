@@ -51,7 +51,7 @@ answers `503 setup_required`. The full lifecycle — the one-time code, the perm
 Path 4 (and path 3 with the explicit flag) is the release-1.x zero-config bootstrap
 (`gateway/app/bootstrap.py`): it mints a 32-byte admin token, the vault master key, the
 merchant signing seed and the SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by
-default, directory `0700`, files `0600`), migrates the schema to v13 and prints the admin
+default, directory `0700`, files `0600`), migrates the schema to v14 and prints the admin
 token **once** in the terminal. Re-running reuses the same files and stays quiet. A
 configured deployment (strong token + public base URL in `.env`) always boots exactly as
 before, wizard feature or not.
@@ -85,7 +85,7 @@ Cloudflare 隧道 / 局域网）→ 可选 BTCPay 与节点集成——向导原
 
 也可以继续用 1.x 的零配置引导：`docker compose up -d`、`POPOPX_ZERO_CONFIG=on
 ./scripts/quickstart.sh` 或按不可变钉运行 `curl … | bash`。首次启动自动生成管理员令牌、
-保险库主密钥、商户签名种子与 v13 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
+保险库主密钥、商户签名种子与 v14 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
 0700、文件 0600），并且只在这一条日志里打印一次管理员令牌。打开
 `http://127.0.0.1:8080/#business`，三步免费开店：选行业模板 → 自动播种商品/预约时段/
 欢迎语 → 完成并签发企业身份卡片与
@@ -148,10 +148,88 @@ cleanly. Every state-changing call appends one hash-chained
 `business_customer_disconnected` event to `biz_audit` (the detail carries
 `prev_hash`/`entry_hash`; see the protocol doc).
 
-Admin routes (`/api/v1/admin/business/*`, 28 of them) require the admin token
+Admin routes (`/api/v1/admin/business/*`, 29 of them) require the admin token
 (`X-Admin-Token`); customer routes (25) require the pairwise/session pair, except
 `POST /api/v1/business/erp/inbound/{merchant_id}`, which authenticates the merchant's
 ERP with HMAC (below).
+
+## The embedded chat node: pushes, broadcasts and auto-replies
+
+Everything a customer sees inside POPOPX Chat leaves through the **chat node** — the
+open-source `popopx-chat-cli` WebSocket server on `127.0.0.1:5225`. The gateway never
+vendors the node's bytes: `install.sh` (and `install_ubuntu22.sh --with-node`) downloads
+the official release binary for this OS/CPU from the `popopx-chat` releases, verifies the
+asset's SHA-256 against the release metadata and only then installs
+`./bin/popopx-chat-cli` (the observed digest lands in `./bin/popopx-chat-cli.provenance`).
+A digest mismatch deletes the download and aborts; a network failure degrades with a
+warning rather than failing the install. The node's identity and database live in
+`./data/cli-node` (`0700`) and survive reinstalls.
+
+Switches and behaviour:
+
+- `POPOPX_INSTALL_CLI_NODE` — default `true`. `false` skips the node entirely; the
+  gateway then boots with `node_connected=false` and pushes queue in the outbox.
+- `POPOPX_CLI_NODE_BIN` — point at a self-built node binary instead of downloading.
+- `POPOPX_CLI_NODE_PORT` (default `5225`), `POPOPX_CLI_NODE_DISPLAY_NAME` — the display
+  name defaults to `POPOPX_SERVICE_NAME` from `.env`; the first run mints the identity
+  with that name, which is what makes the gateway's first dial succeed with no manual
+  onboarding.
+- On a systemd host the same integration is two units: `popopx-node.service`
+  (`127.0.0.1:5225`) and the gateway unit gaining `Wants=`/`After=` on it, so the node is
+  up before the gateway's first dial. Docker installs leave the node out (the container
+  image does not carry it) — pass `--with-node` on a native install instead.
+
+**Server-initiated pushes.** Order state changes (created, paid, fulfilled), payment
+confirmations, booking reminders (a 60 s loop over due reminders) and redemptions flow
+through the notify hub into the follower's chat window. Each push is two frames: one
+plain-text sentence, then the signed business card as a second text frame (the card
+body is machine-readable JSON; a card larger than the node's frame limit is skipped and
+recorded as such). Every attempt is one row in `notify_events` with status `sent`,
+`queued` (node down; delivered on reconnect) or `failed`, plus `skipped` for events
+whose follower never bound a chat contact. `GET /api/v1/admin/notify/events` lists the
+recent rows; the pairwise id stays out of the console table — it is the customer's
+pseudonymous identity. The one-shot delivery is idempotent per
+`kind:subject_id:state`, so a repeated ERP callback cannot double-send.
+
+**Broadcast with smooth pacing.** `POST /api/v1/admin/broadcast` creates a campaign
+(`title`, `body`, optional `rate_per_minute` 1–600, default 30) addressed to the
+contacts you pass; a 2 s worker releases messages so that the total sent after `t`
+minutes never exceeds `1 + floor(t_elapsed_minutes × rate)`, and
+`pause`/`resume`/`cancel` act on a running campaign. The pacing anchor is persisted, so
+a gateway restart neither forgets nor bursts the remaining allowance. `GET
+/api/v1/admin/broadcast/{campaign_id}` shows per-campaign delivery counters
+(`queued`/`sent`/`failed`/`skipped`), and each contact delivery is its own row
+(`broadcast_deliveries`). A node that is down releases nothing — the campaign holds its
+place instead of burning rows into `failed` — and a mid-batch drop hands the frame to
+the durable outbox (recorded as sent with `queued_to_outbox`).
+
+**Keyword auto-reply.** Inbound messages are matched against an editable rule table
+(`auto_reply_rules`, seeded with 商城/商品/店铺/买东西 → store, 预约 → booking,
+订单/我的订单 → orders and 帮助/help/菜单 → a welcome text). `GET`/`POST
+/api/v1/admin/auto-reply` read and replace the table and toggle
+`gateway.auto_reply_enabled` (on by default). When the sender is a bound follower and
+the rule names a business target, the reply is the follower's own signed cards — catalog
+items, open slots or recent orders, encoded as canonical `popopx.business.card.v1` JSON
+frames; a sender with no redeemed connection gets the connection-guidance sentence
+(`UNBOUND_GUIDANCE_TEXT`) instead of another merchant's data. Replies are uncharged —
+the menu itself is not metered. The console's 「通知与广播 · 自动回复」 panel drives
+campaigns, the notify log and the rule editor, and includes the connect-card push below.
+
+**Connect card into a chat.** `POST /api/v1/admin/business/connect-card` mints a normal
+connection token for one follower (`merchant_id`, `contact_id`), binds it to that chat
+contact *before* the frame leaves, and pushes the connect URI as plain text — the token
+is never echoed in the response, matching the wizard's shown-once rule. Redeeming the
+URI on the phone activates order pushes and business keyword replies for that
+conversation.
+
+**Live status and degradation.** The node link is visible in three places: the wizard's
+step 3 probe row (`probes.local_node`, re-checkable), the console panel 「设置 → 网关与
+隐私」 (connected / not connected, the node URL, a refresh button and the enable
+guidance) and `GET /api/v1/diagnostics` (`bridge.connected`). When the node is down the
+gateway keeps working: inbound callbacks still land, pushes queue in `notify_events`,
+broadcast pacing holds, and everything replays when the bridge reconnects (the bridge
+retries on a supervisor loop with capped backoff). Auto-replies simply do not fire until
+the node is back — nothing is lost and nothing blocks the API.
 
 ## Commerce
 
