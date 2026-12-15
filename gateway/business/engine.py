@@ -27,6 +27,7 @@ from business.errors import BusinessError
 from business.merchants import INDUSTRIES, MerchantService
 from business.service_management import ServiceManagement
 from business.signing import BusinessSigner
+from business.video_channel import VideoChannelService
 from business.workflows import WorkflowService
 
 __all__ = ["BusinessSuite", "SANDBOX_STEPS", "self_test"]
@@ -80,6 +81,10 @@ class BusinessSuite:
         self.service_management = ServiceManagement(
             db, signer=signer, merchants=self.merchants,
             consents=self.consents, commerce=self.commerce, clock=clock)
+        self.video = VideoChannelService(
+            db, signer=signer, merchants=self.merchants,
+            consents=self.consents, commerce=self.commerce,
+            entitlements=entitlements, vault=vault, clock=clock)
         self.erp = ErpBridge(
             db, signer=signer, merchants=self.merchants,
             commerce=self.commerce, service_management=self.service_management,
@@ -159,6 +164,7 @@ class BusinessSuite:
     def my_services(self, pairwise_connection_id: str) -> Dict[str, Any]:
         mine = self.consents.mine(pairwise_connection_id,
                                   subscriptions=self.subscriptions)
+        feed = self.video.my_feed(pairwise_connection_id)
         return {
             "pairwise_connection_id": mine["pairwise_connection_id"],
             "connections": mine["connections"],
@@ -169,6 +175,10 @@ class BusinessSuite:
             "workflows": self.workflows.workflows_for_pairwise(pairwise_connection_id),
             "tickets": self.service_management.my_tickets(pairwise_connection_id),
             "ai_tasks": self.ai.tasks_for_pairwise(pairwise_connection_id),
+            "video_channels": feed["video_channels"],
+            "videos": feed["videos"],
+            "video_cards": feed["video_cards"],
+            "catalog": feed["catalog"],
         }
 
     def disconnect(self, pairwise_connection_id: str, *,
@@ -424,11 +434,20 @@ def self_test() -> List[str]:
                                 message="Do you have ceramic mugs?")
         check("the_ai_step_answers_in_chat", bool(ai["result"]["answer"]))
 
+        suite.video.create(draft["merchant_id"], {
+            "title": "Engine demo", "duration_ms": 1000,
+            "media_ref": "xftp://media/engine-demo.mp4"})
         mine = suite.my_services(pairwise)
         check("my_services_unifies_connections_orders_and_tickets",
               mine["connections"] and mine["orders"] and mine["tickets"])
         check("my_services_names_the_connection_scopes",
               "order:write" in mine["scopes"])
+        check("my_services_carries_the_video_channel_and_catalog",
+              len(mine["video_channels"]) == 1 and len(mine["videos"]) == 1
+              and mine["videos"][0]["title"] == "Engine demo"
+              and mine["video_cards"][0]["card_type"] == "video_content"
+              and mine["video_cards"][0]["fields"]["locked"] is False
+              and len(mine["catalog"]) > 0)
         reset = suite.sandbox_step(draft["merchant_id"], "reset",
                                    pairwise_connection_id=pairwise)
         check("disconnect_revokes_the_connection",
@@ -436,6 +455,8 @@ def self_test() -> List[str]:
         refuses("a_revoked_pairwise_cannot_browse", "connection_revoked",
                 lambda: suite.sandbox_step(draft["merchant_id"], "catalog",
                                            pairwise_connection_id=pairwise))
+        refuses("a_revoked_pairwise_loses_the_video_feed", "connection_revoked",
+                lambda: suite.video.catalog_feed(pairwise))
         refuses("an_unknown_sandbox_step_is_refused", "invalid_sandbox_step",
                 lambda: suite.sandbox_step(draft["merchant_id"], "checkout",
                                            pairwise_connection_id=pairwise))

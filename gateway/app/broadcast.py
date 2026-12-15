@@ -17,6 +17,11 @@ the bookkeeping:
 * **Delivery stats** — ``sent``/``failed``/``queued`` come from the delivery
   rows themselves, which the worker updates from the actual send outcome —
   never from the number of rows that were created.
+* **Dual frame** — a campaign may pin one already-signed
+  ``popopx.business.card.v1`` card (a video or product card). The worker sends
+  the text summary first and the card as the second frame; every recipient has
+  one ``notify_events`` row (key ``broadcast:<campaign>:<contact>``) created at
+  enqueue time and updated with the real outcome at ``record``.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ __all__ = [
     "MAX_RATE_PER_MINUTE",
     "MAX_TITLE_CHARS",
     "MAX_BODY_CHARS",
+    "MAX_CARD_CHARS",
     "BroadcastService",
     "self_test",
 ]
@@ -38,6 +44,8 @@ __all__ = [
 MAX_RATE_PER_MINUTE = 600
 MAX_TITLE_CHARS = 80
 MAX_BODY_CHARS = 2000
+MAX_CARD_CHARS = 8192
+_CARD_SCHEMA = "popopx.business.card.v1"
 
 
 class BroadcastError(ValueError):
@@ -61,6 +69,8 @@ class BroadcastService:
         audience_tags: Optional[List[str]] = None,
         rate_per_minute: int = 30,
         contact_ids: Optional[List[int]] = None,
+        merchant_id: str = "",
+        card_json: str = "",
     ) -> Dict[str, Any]:
         title = str(title or "").strip()
         body = str(body_text or "").strip()
@@ -68,6 +78,26 @@ class BroadcastService:
             raise BroadcastError("invalid_title", "title must be 1..%d characters" % MAX_TITLE_CHARS)
         if not body or len(body) > MAX_BODY_CHARS:
             raise BroadcastError("invalid_body", "body_text must be 1..%d characters" % MAX_BODY_CHARS)
+        merchant = str(merchant_id or "").strip()[:64]
+        card_text = str(card_json or "").strip()
+        if card_text:
+            try:
+                card = json.loads(card_text)
+            except ValueError:
+                raise BroadcastError("invalid_card", "card_json is not valid JSON")
+            if not isinstance(card, dict) or card.get("schema") != _CARD_SCHEMA \
+                    or not isinstance(card.get("fields"), dict) \
+                    or not isinstance(card.get("signature"), str) or not card["signature"] \
+                    or not isinstance(card.get("actions"), list):
+                raise BroadcastError(
+                    "invalid_card",
+                    "card_json must be a signed %s object" % _CARD_SCHEMA)
+            card_text = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":"))
+            if len(card_text) > MAX_CARD_CHARS:
+                raise BroadcastError(
+                    "card_too_long",
+                    "the card second frame exceeds %d characters" % MAX_CARD_CHARS)
         try:
             rate = int(rate_per_minute)
         except (TypeError, ValueError):
@@ -99,16 +129,28 @@ class BroadcastService:
             conn.execute(
                 "INSERT INTO broadcast_campaigns (campaign_id, title, body_text,"
                 " audience_tags_json, rate_per_minute, status, pacing_anchor_ms,"
-                " pacing_sent, total, created_at_ms, updated_at_ms)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                " pacing_sent, total, merchant_id, card_json, created_at_ms, updated_at_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                 (campaign_id, title, body, json.dumps(tags, ensure_ascii=False),
-                 rate, "running" if audience else "done", ts, len(audience), ts, ts),
+                 rate, "running" if audience else "done", ts, len(audience),
+                 merchant, card_text, ts, ts),
             )
             for contact_id in audience:
                 conn.execute(
                     "INSERT INTO broadcast_deliveries (campaign_id, contact_id, status, error, ts_ms)"
                     " VALUES (?, ?, 'queued', '', ?)",
                     (campaign_id, contact_id, ts),
+                )
+                detail = json.dumps(
+                    {"campaign_id": campaign_id, "title": title,
+                     "has_card": bool(card_text)},
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                conn.execute(
+                    "INSERT OR IGNORE INTO notify_events (event_key, kind, merchant_id,"
+                    " subject_id, contact_id, status, detail_json, created_at_ms)"
+                    " VALUES (?, 'broadcast', ?, ?, ?, 'queued', ?, ?)",
+                    ("broadcast:%s:%s" % (campaign_id, contact_id), merchant,
+                     campaign_id, contact_id, detail, ts),
                 )
         return self.snapshot(campaign_id)
 
@@ -201,6 +243,8 @@ class BroadcastService:
                 "title": str(row["title"]),
                 "body_text": str(row["body_text"]),
                 "contact_ids": [int(item["contact_id"]) for item in queued],
+                "merchant_id": str(row["merchant_id"] or ""),
+                "card_json": str(row["card_json"] or ""),
             })
             # Claim at handout time: the pacing counter must account for the
             # batch even if the process dies before `record` runs, or a crash
@@ -210,14 +254,24 @@ class BroadcastService:
                 " WHERE campaign_id = ?", (len(queued), row["campaign_id"]))
         return out
 
-    def record(self, campaign_id: str, contact_id: int, status: str, error: str = "") -> None:
+    def record(self, campaign_id: str, contact_id: int, status: str, error: str = "",
+               card_state: str = "absent") -> None:
         """Report one send outcome; the pacing claim already happened at handout."""
         if status not in ("sent", "failed", "skipped"):
             raise BroadcastError("invalid_delivery_status", "status must be sent/failed/skipped")
+        error_text = str(error or "")[:300]
         self.db.execute(
             "UPDATE broadcast_deliveries SET status = ?, error = ?, ts_ms = ?"
             " WHERE campaign_id = ? AND contact_id = ?",
-            (status, str(error or "")[:300], self.clock(), campaign_id, int(contact_id)),
+            (status, error_text, self.clock(), campaign_id, int(contact_id)),
+        )
+        detail = json.dumps(
+            {"campaign_id": str(campaign_id), "card": str(card_state or "absent")[:20],
+             "error": error_text},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        self.db.execute(
+            "UPDATE notify_events SET status = ?, detail_json = ? WHERE event_key = ?",
+            (status, detail, "broadcast:%s:%s" % (campaign_id, int(contact_id))),
         )
         remaining = self.db.scalar(
             "SELECT COUNT(*) FROM broadcast_deliveries WHERE campaign_id = ? AND status = 'queued'",
@@ -242,9 +296,20 @@ class BroadcastService:
             "rate_per_minute": int(row["rate_per_minute"]),
             "status": str(row["status"]),
             "total": int(row["total"]),
+            "merchant_id": str(row["merchant_id"] or ""),
+            "has_card": bool(str(row["card_json"] or "")),
+            "card_type": _card_type_of(row["card_json"]),
             "created_at_ms": int(row["created_at_ms"]),
             "updated_at_ms": int(row["updated_at_ms"]),
         }
+
+
+def _card_type_of(raw: Any) -> str:
+    try:
+        card = json.loads(raw or "{}")
+    except ValueError:
+        return ""
+    return str(card.get("card_type") or "") if isinstance(card, dict) else ""
 
 
 def _tags_of(raw: Any) -> List[str]:
@@ -361,5 +426,46 @@ def self_test() -> List[str]:
 
         empty = service.create("空受众", "hi", contact_ids=[999])
         check("an_empty_audience_finishes_immediately", empty["status"] == "done")
+
+        refuses("a_card_without_the_business_schema_is_refused", "invalid_card",
+                lambda: service.create("t", "b", card_json='{"schema":"other"}'))
+        refuses("an_oversized_card_is_refused", "card_too_long",
+                lambda: service.create("t", "b", card_json=json.dumps({
+                    "schema": "popopx.business.card.v1", "card_type": "video_content",
+                    "fields": {"blob": "x" * (MAX_CARD_CHARS + 100)},
+                    "actions": [], "signature": "sig"})))
+        card = {"schema": "popopx.business.card.v1", "card_type": "video_content",
+                "fields": {"video_id": "vid_1", "title": "T"}, "actions": [],
+                "signature": "sig-value"}
+        dual = service.create("视频上新", "新视频已发布", contact_ids=[1, 2],
+                              rate_per_minute=60, merchant_id="mer_1",
+                              card_json=json.dumps(card))
+        check("a_dual_frame_campaign_records_its_signed_card",
+              dual["has_card"] is True and dual["card_type"] == "video_content"
+              and dual["merchant_id"] == "mer_1")
+        queued_events = db.scalar(
+            "SELECT COUNT(*) FROM notify_events WHERE kind = 'broadcast'"
+            " AND subject_id = ? AND status = 'queued'",
+            (dual["campaign_id"],), default=0)
+        check("every_recipient_queues_one_notify_event", queued_events == 2)
+        dual_batch = [item for item in service.next_batch()
+                      if item["campaign_id"] == dual["campaign_id"]]
+        canonical = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"))
+        check("the_batch_carries_the_canonical_card_json",
+              len(dual_batch) == 1 and dual_batch[0]["contact_ids"] == [1]
+              and dual_batch[0]["card_json"] == canonical)
+        service.record(dual["campaign_id"], 1, "sent", card_state="sent")
+        service.record(dual["campaign_id"], 1, "sent", card_state="sent")
+        event = db.query_one(
+            "SELECT status, detail_json FROM notify_events WHERE event_key = ?",
+            ("broadcast:%s:1" % dual["campaign_id"],))
+        detail = json.loads(event["detail_json"])
+        check("the_broadcast_outcome_updates_its_single_notify_event",
+              event["status"] == "sent" and detail["card"] == "sent")
+        count = db.scalar(
+            "SELECT COUNT(*) FROM notify_events WHERE event_key LIKE ?",
+            ("broadcast:%s:%%" % dual["campaign_id"],), default=0)
+        check("each_recipient_keeps_one_idempotent_notify_event", count == 2)
 
     return checks

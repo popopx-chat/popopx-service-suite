@@ -232,6 +232,47 @@ def test_bridge_round_trip_over_loopback_websocket(tmp_path):
     asyncio.run(scenario())
 
 
+# ─────────────────── 1b. loopback node bypasses system proxies ──────────────
+
+
+def test_bridge_bypasses_proxy_for_loopback_node(tmp_path, monkeypatch):
+    """A configured proxy must not hijack the loopback node WebSocket link.
+
+    websockets 15 enables proxy discovery by default; with a proxy that does
+    not exempt 127.0.0.1 the handshake lands on the proxy and fails, leaving
+    node_connected false. The bridge has to pass proxy=None for loopback.
+    """
+    from app.agent_bridge import AgentBridge
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    for key in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(key, raising=False)
+
+    async def scenario():
+        node = FakeNode()
+        await node.start()
+        bridge = AgentBridge(
+            node.url,
+            service_display_name=NODE_USER_NAME,
+            command_timeout=5.0,
+            reconnect_seconds=0.2,
+        )
+        try:
+            await bridge.start()
+            assert await _wait_until(lambda: bridge.connected, timeout=3.0), (
+                "loopback bridge failed to connect with HTTP_PROXY set"
+            )
+            assert bridge.user_id == 1
+        finally:
+            await bridge.stop()
+            await node.stop()
+
+    asyncio.run(scenario())
+
+
 # ─────────────────────────── 2. auto-reply round trip ───────────────────────
 
 

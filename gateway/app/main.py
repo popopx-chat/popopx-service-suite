@@ -3831,19 +3831,38 @@ class Gateway:
                     for batch in self.broadcast.next_batch():
                         campaign_id = str(batch["campaign_id"])
                         body = str(batch["body_text"] or "")
+                        card_json = str(batch.get("card_json") or "")
                         for contact_id in batch["contact_ids"]:
                             delivered, queued = await self.eco.send_frame_outcome(
                                 contact_id, body)
+                            card_state = "absent"
+                            if card_json:
+                                if len(card_json) > EcoLimits.frame_chars:
+                                    card_state = "too_long"
+                                    LOG.warning(
+                                        "broadcast card for %s exceeds the frame budget; text only",
+                                        campaign_id)
+                                elif delivered:
+                                    card_sent, _card_queued = await self.eco.send_frame_outcome(
+                                        contact_id, card_json)
+                                    card_state = "sent" if card_sent else "failed"
+                                elif queued:
+                                    self.eco.enqueue(contact_id, FRAME_TEXT, card_json)
+                                    card_state = "queued"
+                                else:
+                                    card_state = "failed"
                             if delivered or queued:
                                 # queued = handed to the durable outbox after a
                                 # mid-batch drop; the outbox worker delivers it,
                                 # so the campaign row is terminal either way.
                                 self.broadcast.record(
                                     campaign_id, contact_id, "sent",
-                                    "" if delivered else "queued_to_outbox")
+                                    "" if delivered else "queued_to_outbox",
+                                    card_state=card_state)
                             else:
                                 self.broadcast.record(
-                                    campaign_id, contact_id, "failed", "send_failed")
+                                    campaign_id, contact_id, "failed", "send_failed",
+                                    card_state=card_state)
                             await asyncio.sleep(0.05)
             except Exception:  # noqa: BLE001 — a worker that raises dies
                 LOG.exception("broadcast worker failed")
@@ -4194,6 +4213,62 @@ def _h5_shell(article_id: str, body: str, title: str, *, error: str = "") -> str
         "<footer>内容由 POPOPX 服务号签发，链接含一次性身份参数，请勿转发。</footer>"
         "</body></html>"
     ) % (html_escape(title), html_escape(title), html_escape(article_id), notice, paragraphs)
+
+
+def _duration_label(duration_ms: int) -> str:
+    total = max(0, int(duration_ms or 0)) // 1000
+    return "%d:%02d" % (total // 60, total % 60)
+
+
+def _h5_video_shell(video_id: str, title: str, *, merchant_name: str = "",
+                    duration_ms: int = 0, media_ref: str = "", description: str = "",
+                    ticket_expires_at_ms: int = 0, error: str = "") -> str:
+    """The video player page: script-free, no external request, no raw media URL.
+
+    Opened from a signed ``/h5/video/{id}?ticket=vht1.…`` link; the ticket is the
+    identity, re-checked server-side for consent, listing and entitlement before
+    this shell is rendered. The page shows metadata and the sealed media handle —
+    never an auto-playing remote resource, under the same strict CSP as `/h5/`.
+    """
+    if error:
+        body_html = (
+            "<p class=err>此视频暂时无法播放（%s）。请返回服务号会话重新打开；"
+            "若视频需要购买，请先在商城下单解锁。</p>" % html_escape(error))
+    else:
+        parts = []
+        if merchant_name:
+            parts.append("<p>来自：%s</p>" % html_escape(merchant_name))
+        if int(duration_ms or 0) > 0:
+            parts.append("<p>时长：%s</p>" % html_escape(_duration_label(int(duration_ms))))
+        if description:
+            parts.append("<p>%s</p>" % html_escape(description))
+        if media_ref:
+            parts.append("<p class=meta>加密媒体访问引用</p><pre>%s</pre>"
+                         % html_escape(media_ref))
+        if int(ticket_expires_at_ms or 0) > 0:
+            parts.append("<footer>播放签名有效期至 %d（毫秒时间戳）</footer>"
+                         % int(ticket_expires_at_ms))
+        body_html = "".join(parts)
+    return (
+        "<!doctype html><html lang=zh-Hans><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>%s</title><style>"
+        ":root{color-scheme:light dark}body{margin:0;padding:20px 18px 48px;"
+        "font:16px/1.65 -apple-system,BlinkMacSystemFont,\"PingFang SC\",sans-serif;"
+        "color:#15171a;background:#fbfbfd;max-width:34rem}"
+        "h1{font-size:20px;line-height:1.35;margin:0 0 6px}"
+        ".meta{font-size:12px;color:#8a8f98;letter-spacing:.02em;margin-bottom:8px}"
+        "p{margin:0 0 14px}pre{white-space:pre-wrap;word-break:break-all;"
+        "padding:12px 14px;border-radius:10px;background:#f1f2f5;font-size:12px}"
+        ".err{padding:12px 14px;border-radius:10px;background:#fff2f0;"
+        "color:#8c1d18;font-size:14px}footer{margin-top:32px;font-size:12px;color:#8a8f98}"
+        "@media(prefers-color-scheme:dark){body{background:#0e0f12;color:#e8e9ec}"
+        "pre{background:#1a1c20}.err{background:#2a1517;color:#ffb4ab}"
+        ".meta,footer{color:#7d828b}}"
+        "</style></head><body><h1>%s</h1><div class=meta>POPOPX 视频号 · %s</div>%s"
+        "<footer>内容由 POPOPX 服务号签发，链接含限时身份签名，请勿转发。</footer>"
+        "</body></html>"
+    ) % (html_escape(title), html_escape(title), html_escape(video_id), body_html)
 
 
 def qr_svg_for_link(link: str) -> str:
@@ -4969,6 +5044,42 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         title = str(article.get("title") or article_id)
         body = str(article.get("body") or "")
         return h5_response(_h5_shell(article_id, body, title))
+
+    @app.get("/h5/video/{video_id}", include_in_schema=False)
+    async def h5_video_page(video_id: str, request: Request) -> HTMLResponse:
+        """Signed video player page: ticket → consent → listing → entitlement."""
+        ticket = str(request.query_params.get("ticket") or "")
+
+        def h5_video_response(content: str, status_code: int = 200) -> Any:
+            response = HTMLResponse(content, status_code=status_code)
+            response.headers["Content-Security-Policy"] = H5_CSP
+            return response
+
+        titles = {
+            "video_locked": "该视频需要先购买解锁",
+            "video_not_found": "视频不存在",
+            "player_ticket_invalid": "播放签名无效",
+            "player_ticket_expired": "播放签名已过期",
+            "player_ticket_scope_mismatch": "播放签名不匹配",
+            "connection_revoked": "连接已断开",
+            "insufficient_consent": "缺少内容授权",
+        }
+        try:
+            context = gw.business.video.player_context(video_id, ticket)
+        except SuiteError as exc:
+            heading = titles.get(exc.code, "无法播放视频")
+            return h5_video_response(
+                _h5_video_shell(video_id, heading, error=exc.code),
+                status_code=exc.http_status)
+        video = context["video"]
+        merchant = context["merchant"]
+        return h5_video_response(_h5_video_shell(
+            video_id, str(video["title"]),
+            merchant_name=str(merchant.get("display_name") or ""),
+            duration_ms=int(video["duration_ms"]),
+            media_ref=str(context["media_access_ref"]),
+            description=str(video["description"]),
+            ticket_expires_at_ms=int(context["ticket_expires_at_ms"])))
 
     # ── status and node ─────────────────────────────────────────────────────
 
@@ -7534,8 +7645,14 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     @app.get("/api/v1/business/catalog")
     async def business_catalog(request: Request) -> Dict[str, Any]:
         pairwise, merchant = business_session(request)
-        return {"ok": True, **gw.business.commerce.catalog_cards(
+        return {"ok": True, **gw.business.video.catalog_feed(
             pairwise, merchant["merchant_id"])}
+
+    @app.get("/api/v1/business/videos/{video_id}")
+    async def business_video(request: Request, video_id: str) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        return {"ok": True, **gw.business.video.open_video(
+            pairwise, video_id, merchant_id=merchant["merchant_id"])}
 
     @app.post("/api/v1/business/cart")
     async def business_cart(request: Request) -> Dict[str, Any]:
@@ -7849,6 +7966,27 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         return {"ok": True, "item": gw.business.commerce.update_item(
             merchant_id, item_id, body)}
 
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/videos")
+    async def business_admin_videos(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "videos": gw.business.video.list_videos(
+            merchant_id, limit=500)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/videos")
+    async def business_admin_video_create(request: Request,
+                                          merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "video": gw.business.video.create(merchant_id, body)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/videos/{video_id}")
+    async def business_admin_video_update(request: Request, merchant_id: str,
+                                          video_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "video": gw.business.video.update(
+            merchant_id, video_id, body)}
+
     @app.get("/api/v1/admin/business/orders")
     async def business_admin_orders(request: Request) -> Dict[str, Any]:
         admin_required(request)
@@ -8099,6 +8237,42 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def broadcast_create(request: Request) -> Dict[str, Any]:
         admin_required(request)
         body = await json_body(request)
+        card_json = ""
+        card_merchant = str(body.get("merchant_id") or "").strip()
+        card_kind = str(body.get("card_type") or "").strip()
+        subject_id = str(body.get("subject_id") or body.get("video_id")
+                         or body.get("item_id") or "").strip()
+        if card_kind or subject_id:
+            if card_kind in ("video", "video_content"):
+                video = gw.business.video.get(subject_id)
+                card_merchant = card_merchant or video["merchant_id"]
+                merchant = gw.business.merchants.get(card_merchant)
+                if video["merchant_id"] != merchant["merchant_id"]:
+                    raise GatewayError(
+                        403, "card_belongs_to_another_merchant",
+                        "video %r does not belong to %r" % (subject_id, card_merchant))
+                if video["listing_state"] != "listed":
+                    raise GatewayError(409, "video_not_listed",
+                                       "video %r is not listed" % subject_id)
+                card = gw.business.video.video_card(merchant, video)
+            elif card_kind in ("product", "catalog_item"):
+                item = gw.business.commerce.get_item(subject_id)
+                card_merchant = card_merchant or item["merchant_id"]
+                merchant = gw.business.merchants.get(card_merchant)
+                if item["merchant_id"] != merchant["merchant_id"]:
+                    raise GatewayError(
+                        403, "card_belongs_to_another_merchant",
+                        "item %r does not belong to %r" % (subject_id, card_merchant))
+                if item["listing_state"] != "listed":
+                    raise GatewayError(409, "item_not_listed",
+                                       "item %r is not listed" % subject_id)
+                card = gw.business.commerce.item_card(merchant, item)
+            else:
+                raise bad_request("invalid_card_type",
+                                  "card_type must be video or product")
+            card_merchant = merchant["merchant_id"]
+            card_json = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":"))
         try:
             campaign = gw.broadcast.create(
                 str(body.get("title") or ""),
@@ -8108,6 +8282,8 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 rate_per_minute=body.get("rate_per_minute", 30),
                 contact_ids=body.get("contact_ids")
                 if isinstance(body.get("contact_ids"), list) else None,
+                merchant_id=card_merchant,
+                card_json=card_json,
             )
         except broadcast_engine.BroadcastError as exc:
             raise bad_request(exc.code, str(exc)) from exc
@@ -8214,6 +8390,7 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("GET", "/health/ready"),
         ("GET", "/"),
         ("GET", "/h5/{article_id}"),
+        ("GET", "/h5/video/{video_id}"),
         ("POST", "/api/v1/verifyH5Auth"),
         ("POST", "/api/v1/workflows/trigger"),
         ("GET", "/api/catalog/services"),
@@ -8258,6 +8435,7 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("POST", "/api/v1/business/connect/disconnect"),
         ("GET", "/api/v1/business/merchant"),
         ("GET", "/api/v1/business/catalog"),
+        ("GET", "/api/v1/business/videos/{video_id}"),
         ("POST", "/api/v1/business/cart"),
         ("POST", "/api/v1/business/orders"),
         ("GET", "/api/v1/business/orders"),
@@ -8517,7 +8695,9 @@ def plugin_route_paths() -> Dict[str, List[str]]:
 #: the follower's phone renders the signed page. They belong to the console's `LINKS`
 #: table rather than its `API` table, and the check below requires the two lists to
 #: agree — an exemption list that can only be widened is not a check.
-CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /setup", "GET /h5/{article_id}")
+CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /setup",
+                                            "GET /h5/{article_id}",
+                                            "GET /h5/video/{video_id}")
 
 #: Two decorators, one handler: the alert list is registered at both
 #: `/api/v1/plugins/alerts` and `/api/v1/plugins/alerts/` (see
@@ -9255,7 +9435,7 @@ def self_test() -> List[str]:
           ["every_console_link_is_used"] is False)
     check("the_drift_suite_notices_a_navigation_route_that_moved",
           console_drift_checks(
-              console_edited('home:    ["GET", "/"],', 'home:    ["GET", "/console"],'),
+              console_edited('home:     ["GET", "/"],', 'home:     ["GET", "/console"],'),
               served_routes)["console_navigation_routes_are_exactly_the_declared_ones"] is False)
     # `GET /api/v1/plugins/alerts/` is the same handler as `GET /api/v1/plugins/alerts`,
     # so the alias excuses it — but only while the route it stands for is reachable.
@@ -9365,6 +9545,19 @@ def self_test() -> List[str]:
     check("h5_shell_renders_two_paragraphs", shell.count("<p>") == 2)
     check("h5_shell_error_branch_names_the_reason", "expired" in _h5_shell("a1", "", "t", error="expired"))
     check("h5_shell_has_no_third_party_request", "http://" not in shell and "//cdn" not in shell and "<script" not in shell)
+    video_shell = _h5_video_shell("vid_1", "新视频", merchant_name="创作者",
+                                  duration_ms=90000, media_ref="vref_abc",
+                                  description="第一集", ticket_expires_at_ms=1700000000000)
+    check("h5_video_shell_shows_the_video_and_sealed_ref",
+          "vid_1" in video_shell and "vref_abc" in video_shell
+          and "1:30" in video_shell and "创作者" in video_shell)
+    check("h5_video_shell_error_branch_names_the_reason",
+          "video_locked" in _h5_video_shell("vid_1", "t", error="video_locked"))
+    check("h5_video_shell_escapes_its_title",
+          "&lt;b&gt;" in _h5_video_shell("vid_1", "<b>x</b>"))
+    check("h5_video_shell_has_no_third_party_request",
+          "http://" not in video_shell and "https://" not in video_shell
+          and "<script" not in video_shell)
 
     def payload_of(text: str) -> Dict[str, Any]:
         """The ECO JSON inside a frame, or a loud failure.
@@ -11128,6 +11321,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "business.ai_services",
     "business.service_management",
     "business.erp_bridge",
+    "business.video_channel",
     "business.engine",
 )
 

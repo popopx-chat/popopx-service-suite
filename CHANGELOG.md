@@ -5,6 +5,42 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Video channel, signed H5 player and dual-frame broadcast/notify cards.** A merchant can
+  publish video content on top of a pairwise connection: `POST
+  /api/v1/admin/business/videos`, `GET /api/v1/admin/business/videos` and `POST
+  /api/v1/admin/business/videos/{video_id}` create, list and edit/publish items (title,
+  description, `cover_url`, duration, an opaque media reference such as `xftp://…`,
+  optional `required_item_id` naming a `digital_entitlement` item). Raw media bytes are
+  never stored: the reference is sealed (`vault1:`/`vault2:` when the vault is enabled,
+  else a keyed `vref_` HMAC handle) and only exposed to entitled customers. Listed
+  videos merge into `GET /api/v1/business/catalog` and `/api/v1/business/mine` as signed
+  `video_content` cards (the eighth `popopx.business.card.v1` type); free items are
+  unlocked immediately, paid items stay `locked: true` without a media reference or
+  player URL until the customer holds the matching `suite_entitlements` capability.
+  `GET /api/v1/business/videos/{video_id}` returns `media_access_ref`, a relative
+  `player_url` and a five-minute `vht1.` ticket; `GET /h5/video/{video_id}?ticket=…`
+  serves a script-free H5 shell under the strict `H5_CSP` (`script-src 'none'`,
+  `frame-ancestors 'none'`) and refuses tampered, wrong-video and expired tickets with
+  named errors. Broadcast campaigns and event pushes are dual-frame: the first text
+  frame is the summary, the second is the canonical signed card. `POST
+  /api/v1/admin/broadcast` accepts optional `merchant_id`, `card_type`
+  (`video`/`video_content` or `product`/`catalog_item`) and `subject_id`; the card is
+  built and signature-verified at enqueue time (`403 card_belongs_to_another_merchant`,
+  `409 video_not_listed`/`item_not_listed`, `404 video_not_found`/`item_not_found`),
+  then delivered through the same 1–600/min smooth pacing with per-delivery and
+  idempotent `notify_events` card outcome records. The console gains a video channel
+  panel with create/edit/publish and H5 player links, plus broadcast second-frame card
+  selectors. Schema v15 → v16 adds `biz_video_items` and
+  `broadcast_campaigns.merchant_id`/`card_json` through guarded additive migration.
+  Routes 374 → 379 (declared 304 → 309; public 67 → 69). The node bridge now passes
+  `proxy=None` for loopback node WebSocket URLs when the installed `websockets` supports
+  the option (15+ enables environment/system proxy discovery and a macOS system proxy
+  that does not exempt `127.0.0.1` otherwise hijacks the handshake), while remote URLs
+  keep the default. Counts: self-test **4827 / 82** wheeled and **4545 / 79** wheel-less
+  (3 named SKIPPED groups; protocol layer +4, `app.broadcast` 15→22, `business.cards`
+  25→28, `business.engine` 31→33, new `business.video_channel` 31, `app.agent_bridge`
+  148→151), pytest **408 passed** (new `test_video_mall_e2e.py` 7 cases;
+  `test_node_autodeploy.py` 5→6; self-test gate 81→82).
 - **Store payments: `direct_address`, one-click BTCPay auto-provision and the embedded
   Store & Watch-Only Wallet manager.** The store gains a fourth provider,
   `direct_address`: the merchant saves a wallet/Lightning address, an optional

@@ -827,9 +827,9 @@ def test_schema_v15_migrates_a_v14_payment_row_without_loss(tmp_path):
 
     migrated = Database(path)
     try:
-        assert SCHEMA_VERSION == 15
+        assert SCHEMA_VERSION == 16
         version = migrated.connection().execute("PRAGMA user_version").fetchone()[0]
-        assert version == 15
+        assert version == 16
         row = migrated.query_one("SELECT * FROM store_payment_config WHERE id = 1")
         assert row["provider"] == "btcpay"
         assert row["endpoint_url"] == "https://legacy-btcpay.example"

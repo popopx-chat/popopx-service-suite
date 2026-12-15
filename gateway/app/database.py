@@ -75,7 +75,7 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: ``direct_address`` provider and adds the three plaintext fields it needs
 #: (receiving address, network label, static instructions). The singleton row
 #: is copied verbatim; a sealed webhook secret on any provider survives.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -2105,6 +2105,31 @@ CREATE TABLE IF NOT EXISTS biz_catalog_items (
 CREATE INDEX IF NOT EXISTS biz_catalog_items_merchant
     ON biz_catalog_items(merchant_id, listing_state);
 
+-- Video channel items (schema v16). A video is a listed content item owned by
+-- one merchant; `required_item_id` optionally gates playback on a
+-- digital_entitlement catalog line (paid video). `media_ref_sealed` holds the
+-- encrypted media access reference (vault) or a one-way opaque token.
+CREATE TABLE IF NOT EXISTS biz_video_items (
+    video_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    external_video_id   TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    cover_url           TEXT NOT NULL DEFAULT '',
+    duration_ms         INTEGER NOT NULL DEFAULT 0,
+    media_ref_sealed    TEXT NOT NULL DEFAULT '',
+    required_item_id    TEXT NOT NULL DEFAULT '',
+    listing_state       TEXT NOT NULL DEFAULT 'listed'
+                        CHECK (listing_state IN ('draft','listed','unlisted','archived')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    published_at_ms     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (merchant_id, external_video_id)
+);
+CREATE INDEX IF NOT EXISTS biz_video_items_merchant
+    ON biz_video_items(merchant_id, listing_state);
+
 CREATE TABLE IF NOT EXISTS biz_carts (
     cart_id             TEXT PRIMARY KEY,
     merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
@@ -2351,6 +2376,8 @@ CREATE TABLE IF NOT EXISTS broadcast_campaigns (
     pacing_anchor_ms    INTEGER NOT NULL,
     pacing_sent         INTEGER NOT NULL DEFAULT 0,
     total               INTEGER NOT NULL DEFAULT 0,
+    merchant_id         TEXT NOT NULL DEFAULT '',
+    card_json           TEXT NOT NULL DEFAULT '',
     created_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL
 );
@@ -3346,6 +3373,40 @@ class Database:
                     raise
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 16:
+            # v16 is additive: `biz_video_items` comes from `executescript(_DDL)`,
+            # and `broadcast_campaigns` gains `merchant_id`/`card_json` for the
+            # optional signed-card second frame of a broadcast. SQLite ADD COLUMN
+            # with a constant default rewrites no row, so an existing campaign
+            # keeps its text-only shape.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(broadcast_campaigns)").fetchall()
+                }
+                if "merchant_id" not in columns:
+                    conn.execute(
+                        "ALTER TABLE broadcast_campaigns"
+                        " ADD COLUMN merchant_id TEXT NOT NULL DEFAULT ''"
+                    )
+                if "card_json" not in columns:
+                    conn.execute(
+                        "ALTER TABLE broadcast_campaigns"
+                        " ADD COLUMN card_json TEXT NOT NULL DEFAULT ''"
+                    )
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        "schema v16 migration left %d foreign key violation(s)"
+                        % len(violations)
+                    )
+                conn.execute("PRAGMA user_version=16")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     # ── queries ─────────────────────────────────────────────────────────────
 
