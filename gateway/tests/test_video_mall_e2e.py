@@ -417,7 +417,8 @@ def test_video_channel_create_feed_paid_unlock_and_h5_player(video_gateway):
     assert "xftp://" not in h5.text
 
     ticket = parse_qs(urlsplit(opened["player_url"]).query)["ticket"][0]
-    tampered = ticket[:-1] + ("A" if ticket[-1] != "A" else "B")
+    ticket_head, ticket_sig = ticket.rsplit(".", 1)
+    tampered = ticket_head + "." + ("A" if ticket_sig[0] != "A" else "B") + ticket_sig[1:]
     bad = client.get("/h5/video/%s" % free["video_id"],
                      params={"ticket": tampered})
     assert bad.status_code == 401 and "player_ticket_invalid" in bad.text
