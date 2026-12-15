@@ -75,7 +75,12 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: ``direct_address`` provider and adds the three plaintext fields it needs
 #: (receiving address, network label, static instructions). The singleton row
 #: is copied verbatim; a sealed webhook secret on any provider survives.
-SCHEMA_VERSION = 16
+#: v17 adds the self-hosted crypto gateway: the provider CHECK admits
+#: ``selfhosted_crypto`` plus the safe intranet base URL, vault-sealed access and
+#: callback keys, enabled assets, neutral status cache and local sweep policy on
+#: the singleton row, and two additive tables for per-order channels and
+#: sanitized webhook audit rows.
+SCHEMA_VERSION = 17
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1440,7 +1445,7 @@ CREATE TABLE IF NOT EXISTS store_refunds (
 CREATE TABLE IF NOT EXISTS store_payment_config (
     id                  INTEGER PRIMARY KEY CHECK (id = 1),
     provider            TEXT NOT NULL DEFAULT 'sandbox'
-                        CHECK (provider IN ('sandbox','btcpay','webhook','direct_address')),
+                        CHECK (provider IN ('sandbox','btcpay','webhook','direct_address','selfhosted_crypto')),
     endpoint_url        TEXT NOT NULL DEFAULT '',
     webhook_secret_sealed TEXT NOT NULL DEFAULT '',
     direct_address      TEXT NOT NULL DEFAULT '',
@@ -1451,8 +1456,56 @@ CREATE TABLE IF NOT EXISTS store_payment_config (
     btcpay_xpub         TEXT NOT NULL DEFAULT '',
     btcpay_webhook_id   TEXT NOT NULL DEFAULT '',
     btcpay_public_url   TEXT NOT NULL DEFAULT '',
+    gateway_base_url    TEXT NOT NULL DEFAULT '',
+    gateway_api_key_sealed TEXT NOT NULL DEFAULT '',
+    gateway_webhook_secret_sealed TEXT NOT NULL DEFAULT '',
+    enabled_assets_json TEXT NOT NULL DEFAULT '',
+    gateway_status_json TEXT NOT NULL DEFAULT '{}',
+    gateway_checked_at_ms INTEGER NOT NULL DEFAULT 0,
+    gateway_sweep_json  TEXT NOT NULL DEFAULT '{}',
     updated_at_ms       INTEGER NOT NULL
 );
+
+-- One row per enabled asset invoice created for an order on the self-hosted
+-- crypto gateway. Addresses and exact crypto amounts are per order and per
+-- asset; the suite-hosted checkout page reads these rows and never stores or
+-- exposes the gateway's own URL.
+CREATE TABLE IF NOT EXISTS store_crypto_channels (
+    channel_id          TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL REFERENCES store_orders(order_id),
+    asset               TEXT NOT NULL,
+    crypto              TEXT NOT NULL,
+    network             TEXT NOT NULL,
+    address             TEXT NOT NULL,
+    payment_uri         TEXT NOT NULL,
+    amount_crypto       TEXT NOT NULL,
+    amount_fiat         TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    external_id         TEXT NOT NULL UNIQUE,
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','paid','expired','cancelled')),
+    paid_amount_crypto  TEXT NOT NULL DEFAULT '',
+    paid_txid           TEXT NOT NULL DEFAULT '',
+    expires_at_ms       INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    paid_at_ms          INTEGER,
+    UNIQUE (order_id, asset)
+);
+CREATE INDEX IF NOT EXISTS store_crypto_channels_order
+    ON store_crypto_channels(order_id, created_at_ms);
+
+-- Webhook decisions record only a sanitized reason code and opaque ids: no
+-- keys, signatures, raw bodies or provider tracebacks ever reach this table.
+CREATE TABLE IF NOT EXISTS store_crypto_webhook_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    external_id         TEXT NOT NULL DEFAULT '',
+    asset               TEXT NOT NULL DEFAULT '',
+    reason              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_crypto_webhook_audit_ts
+    ON store_crypto_webhook_audit(ts_ms DESC);
 
 -- The federation directory: only public signed manifest summaries from other
 -- self-hosted instances. `public_key` is pinned on first ingest and a later
@@ -3407,6 +3460,94 @@ class Database:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+        if from_version < 17:
+            # v17 widens `store_payment_config.provider` to admit
+            # `selfhosted_crypto` and adds the gateway's safe base URL, sealed
+            # credentials, enabled assets, neutral status cache and local sweep
+            # policy. The new channel/audit tables already came from
+            # `executescript(_DDL)`. Rebuild the singleton table so the widened
+            # CHECK lives in the file; copy whichever old columns exist.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                        " AND name = 'store_payment_config'"
+                    ).fetchone()
+                    table_sql = (row[0] or "") if row is not None else ""
+                    v17_columns = (
+                        "id", "provider", "endpoint_url", "webhook_secret_sealed",
+                        "direct_address", "direct_network", "direct_instructions",
+                        "btcpay_store_id", "btcpay_api_key_sealed", "btcpay_xpub",
+                        "btcpay_webhook_id", "btcpay_public_url", "gateway_base_url",
+                        "gateway_api_key_sealed", "gateway_webhook_secret_sealed",
+                        "enabled_assets_json", "gateway_status_json",
+                        "gateway_checked_at_ms", "gateway_sweep_json", "updated_at_ms",
+                    )
+                    present = set()
+                    if row is not None:
+                        present = {
+                            str(info[1])
+                            for info in conn.execute(
+                                "PRAGMA table_info(store_payment_config)"
+                            ).fetchall()
+                        }
+                    if (
+                        "'selfhosted_crypto'" not in table_sql
+                        or "gateway_base_url" not in present
+                        or "gateway_webhook_secret_sealed" not in present
+                        or "gateway_sweep_json" not in present
+                    ):
+                        conn.execute(
+                            "CREATE TABLE store_payment_config_v17 ("
+                            " id INTEGER PRIMARY KEY CHECK (id = 1),"
+                            " provider TEXT NOT NULL DEFAULT 'sandbox'"
+                            "  CHECK (provider IN ('sandbox','btcpay','webhook','direct_address','selfhosted_crypto')),"
+                            " endpoint_url TEXT NOT NULL DEFAULT '',"
+                            " webhook_secret_sealed TEXT NOT NULL DEFAULT '',"
+                            " direct_address TEXT NOT NULL DEFAULT '',"
+                            " direct_network TEXT NOT NULL DEFAULT '',"
+                            " direct_instructions TEXT NOT NULL DEFAULT '',"
+                            " btcpay_store_id TEXT NOT NULL DEFAULT '',"
+                            " btcpay_api_key_sealed TEXT NOT NULL DEFAULT '',"
+                            " btcpay_xpub TEXT NOT NULL DEFAULT '',"
+                            " btcpay_webhook_id TEXT NOT NULL DEFAULT '',"
+                            " btcpay_public_url TEXT NOT NULL DEFAULT '',"
+                            " gateway_base_url TEXT NOT NULL DEFAULT '',"
+                            " gateway_api_key_sealed TEXT NOT NULL DEFAULT '',"
+                            " gateway_webhook_secret_sealed TEXT NOT NULL DEFAULT '',"
+                            " enabled_assets_json TEXT NOT NULL DEFAULT '',"
+                            " gateway_status_json TEXT NOT NULL DEFAULT '{}',"
+                            " gateway_checked_at_ms INTEGER NOT NULL DEFAULT 0,"
+                            " gateway_sweep_json TEXT NOT NULL DEFAULT '{}',"
+                            " updated_at_ms INTEGER NOT NULL)"
+                        )
+                        if present:
+                            copy_cols = [name for name in v17_columns if name in present]
+                            conn.execute(
+                                "INSERT INTO store_payment_config_v17 (%s)"
+                                " SELECT %s FROM store_payment_config"
+                                % (", ".join(copy_cols), ", ".join(copy_cols))
+                            )
+                        conn.execute("DROP TABLE store_payment_config")
+                        conn.execute(
+                            "ALTER TABLE store_payment_config_v17 RENAME TO store_payment_config"
+                        )
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v17 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=17")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
 
     # ── queries ─────────────────────────────────────────────────────────────
 

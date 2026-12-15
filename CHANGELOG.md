@@ -5,6 +5,46 @@ history and the READMEs.
 
 ## Unreleased
 
+- **Self-hosted crypto payment gateway (`selfhosted_crypto`, white-label).** Adds a
+  self-hosted on-chain payment adapter for merchants running an independent upstream
+  instance on a loopback or isolated intranet address. `store_payment_config` widens its
+  provider CHECK to `selfhosted_crypto` (a legacy `shkeeper` alias normalizes to it and is
+  never echoed) and gains `gateway_base_url`, `gateway_api_key_sealed`,
+  `gateway_webhook_secret_sealed`, `enabled_assets_json`, `gateway_status_json`,
+  `gateway_checked_at_ms` and `gateway_sweep_json`. Base URLs are validated to safe
+  loopback/private/link-local/intranet HTTP(S) origins (`invalid_gateway_base_url` refuses
+  public hosts, userinfo, paths, queries, fragments and other schemes); the API key and
+  webhook secret are Vault-sealed, returned only as `has_*` flags/masks, preserved when a
+  later save leaves them blank, and rotated through a dedicated admin call with fresh
+  credentials. Enabled assets are `USDT-TRC20`, `USDT-POLYGON`, `BTC`, `LTC`,
+  `USDT-ERC20`, `ETH` and `TRX`. A quote for an enabled method announces
+  `payment_channels: []`/`payment_assets`; order creation asks the upstream node for one
+  invoice per asset and stores a `store_crypto_channels` row (address, exact crypto amount,
+  `tron:`/`ethereum:`/`bitcoin:`/`litecoin:` payment URI, expiry, external id
+  `<order_id>:<asset>`); the order view exposes `payment_channels` and a suite-hosted
+  `GET /checkout/{order_id}` page served script-free under `H5_CSP` — no upstream URL,
+  key, error body or brand ever reaches the buyer or API response. The new callback
+  `POST /api/v1/store/payment/crypto-gateway/callback` checks the API key in constant
+  time against the Vault-decrypted credential, enforces a 300 s timestamp window and
+  `HMAC-SHA256("<timestamp>." + raw body)` (neutral `X-Gateway-*` header aliases accepted),
+  validates coin/fiat/`paid`/amount claims, answers `202` for acknowledged events, settles
+  exactly once across duplicate callbacks, marks a second paid coin channel without a
+  second settlement, and records only sanitized reason codes in
+  `store_crypto_webhook_audit`. Admin routes `GET
+  /api/v1/store/admin/payment/gateway/status`, `POST …/gateway/test` and `POST
+  …/gateway/rotate` report per-coin neutral states 节点就绪 / 区块同步中 / 节点离线, recent
+  invoices and a test-invoice capability probe; upstream failures collapse into
+  `gateway_unavailable` / `gateway_auth_failed` / `gateway_request_failed` /
+  `asset_unavailable`; the cold-wallet sweep policy is stored locally and reported as
+  `manual_node_setup`. The `#store` console gains a folded four-step configuration wizard
+  (isolated node + rules; masked API/webhook keys with one-click callback URL copy; sweep
+  destination/threshold and asset toggles; one-click 测试连接), a per-coin status badge
+  dashboard, recent invoice stream and key-rotation dialog, with zero upstream-brand
+  leakage in the built static console. Schema v16 → v17 adds the two tables and columns
+  through an idempotent migration. Routes 379 → 384 (declared 309 → 314; public 69 → 71).
+  Counts: self-test **4849 / 83** wheeled and **4567 / 80** wheel-less (3 named SKIPPED
+  groups; new stdlib group `commerce.shkeeper_adapter` 22), pytest **414 passed** (new
+  `test_shkeeper_gateway.py` 5 cases; self-test gate 82→83).
 - **Video channel, signed H5 player and dual-frame broadcast/notify cards.** A merchant can
   publish video content on top of a pairwise connection: `POST
   /api/v1/admin/business/videos`, `GET /api/v1/admin/business/videos` and `POST

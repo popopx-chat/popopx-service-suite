@@ -30,6 +30,7 @@ import json
 import re
 import secrets
 import sqlite3
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional
 
 from app.database import Database, now_ms
@@ -37,6 +38,11 @@ from commerce import booking as booking_mod
 from commerce import ed25519
 from commerce import giftcards as giftcards_mod
 from commerce.errors import StoreError
+from commerce.shkeeper_adapter import (
+    ASSET_CATALOG,
+    CRYPTO_CALLBACK_PATH,
+    DEFAULT_GATEWAY_ASSETS,
+)
 
 __all__ = ["QUOTE_SCHEMA", "APPROVAL_PREFIX", "TradingEngine", "derive_approval_key"]
 
@@ -67,11 +73,13 @@ class TradingEngine:
     """The quote → order → pay → fulfil → refund state machine."""
 
     def __init__(self, db: Database, config: Any, storefront: Any,
-                 *, ledger: Any = None, clock: Callable[[], int] = now_ms) -> None:
+                 *, ledger: Any = None, gateway: Any = None,
+                 clock: Callable[[], int] = now_ms) -> None:
         self.db = db
         self.config = config
         self.storefront = storefront
         self.ledger = ledger
+        self.gateway = gateway
         self.clock = clock
         self.approval_key = derive_approval_key(
             getattr(config, "store_approval_key", ""), getattr(config, "admin_token", "")
@@ -233,6 +241,18 @@ class TradingEngine:
             result["gift_amount_minor"] = unit_price
         if direct_instructions is not None:
             result["payment_instructions"] = direct_instructions
+        if payment_method == "selfhosted_crypto":
+            assets = self.storefront.payment_config().get("gateway_enabled_assets") or list(
+                DEFAULT_GATEWAY_ASSETS)
+            result["payment_channels"] = []
+            result["payment_assets"] = [
+                {
+                    "asset": asset,
+                    "coin": ASSET_CATALOG[asset]["crypto"],
+                    "network": ASSET_CATALOG[asset]["network"],
+                }
+                for asset in assets if asset in ASSET_CATALOG
+            ]
         return result
 
     # ── order submission ────────────────────────────────────────────────────
@@ -262,7 +282,16 @@ class TradingEngine:
         existing = self.db.query_one(
             "SELECT * FROM store_orders WHERE quote_id = ?", (quote_id,))
         if existing is not None:
-            return {"created": False, "order": self._order_view(dict(existing))}
+            existing_dict = dict(existing)
+            if (str(existing_dict["payment_method"]) == "selfhosted_crypto"
+                    and str(existing_dict["status"]) == "authorized"):
+                self.ensure_gateway_channels(existing_dict)
+                refreshed = self.db.query_one(
+                    "SELECT * FROM store_orders WHERE order_id = ?",
+                    (existing_dict["order_id"],))
+                if refreshed is not None:
+                    existing_dict = dict(refreshed)
+            return {"created": False, "order": self._order_view(existing_dict)}
         # Expiry is marked in its own transaction: the refusal below aborts the
         # order transaction, and a mark written inside it would be rolled back
         # with the order — leaving a quote that reads "open" forever.
@@ -278,6 +307,7 @@ class TradingEngine:
                     " WHERE quote_id = ? AND status = 'open'", (quote_id,))
             raise StoreError(409, "quote_expired", "the quote expired; request a new one")
 
+        created_order: Optional[Dict[str, Any]] = None
         with self.db.transaction() as conn:
             order = conn.execute(
                 "SELECT * FROM store_orders WHERE quote_id = ?", (quote_id,)
@@ -374,7 +404,17 @@ class TradingEngine:
                              "currency": str(quote["currency"]),
                              "payment_instructions": instructions},
                 )
-            return {"created": True, "order": self._order_view(dict(created))}
+            created_order = dict(created)
+
+        assert created_order is not None
+        if str(created_order["payment_method"]) == "selfhosted_crypto":
+            self.ensure_gateway_channels(created_order)
+            refreshed = self.db.query_one(
+                "SELECT * FROM store_orders WHERE order_id = ?",
+                (created_order["order_id"],))
+            if refreshed is not None:
+                created_order = dict(refreshed)
+        return {"created": True, "order": self._order_view(created_order)}
 
     # ── settlement ──────────────────────────────────────────────────────────
 
@@ -966,7 +1006,306 @@ class TradingEngine:
             self._event(conn, order_id, row["status"], row["status"], "address revealed once")
         return {"order_id": order_id, "address": address, "sha256": hashlib.sha256(raw).hexdigest()}
 
-    # ── payment callbacks ───────────────────────────────────────────────────
+    # ── self-hosted crypto gateway channels ─────────────────────────────────
+
+    def gateway_channels(self, order_id: str) -> List[Dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM store_crypto_channels WHERE order_id = ?"
+            " ORDER BY created_at_ms, channel_id", (order_id,))
+        return [_channel_view(dict(row)) for row in rows]
+
+    def crypto_invoices(self, limit: int = 20) -> List[Dict[str, Any]]:
+        limit = max(1, min(int(limit or 20), 200))
+        rows = self.db.query(
+            "SELECT c.*, o.status AS order_status FROM store_crypto_channels c"
+            " JOIN store_orders o ON o.order_id = c.order_id"
+            " ORDER BY c.created_at_ms DESC, c.channel_id DESC LIMIT ?", (limit,))
+        return [
+            {
+                "order_id": row["order_id"],
+                "asset": row["asset"],
+                "coin": row["crypto"],
+                "network": row["network"],
+                "amount_crypto": row["amount_crypto"],
+                "paid_amount_crypto": row["paid_amount_crypto"],
+                "currency": row["currency"],
+                "amount_fiat": row["amount_fiat"],
+                "status": row["status"],
+                "order_status": row["order_status"],
+                "created_at_ms": int(row["created_at_ms"]),
+                "paid_at_ms": int(row["paid_at_ms"]) if row["paid_at_ms"] else None,
+            }
+            for row in rows
+        ]
+
+    def checkout_view(self, order_id: str) -> Dict[str, Any]:
+        row = self.db.query_one(
+            "SELECT * FROM store_orders WHERE order_id = ?", (order_id,))
+        if row is None:
+            raise StoreError(404, "order_not_found", "no order %r" % order_id)
+        profile = self.storefront.profile() or {}
+        channels = list(self._channels_for(_view_row(row)))
+        return {
+            "order_id": row["order_id"],
+            "store_name": str(profile.get("name") or ""),
+            "sku": row["sku"],
+            "quantity": int(row["quantity"]),
+            "total_minor": int(row["total_minor"]),
+            "currency": row["currency"],
+            "status": row["status"],
+            "payment_method": row["payment_method"],
+            "payment_channels": channels,
+            "checkout_url": "/checkout/%s" % row["order_id"],
+            "expires_at_ms": max(
+                [int(c["expires_at_ms"]) for c in channels] or [int(row["created_at_ms"])]),
+        }
+
+    def ensure_gateway_channels(self, order: Dict[str, Any]) -> List[Dict[str, Any]]:
+        order_id = str(order["order_id"])
+        existing = self.gateway_channels(order_id)
+        if existing:
+            return existing
+        if self.gateway is None:
+            raise StoreError(409, "gateway_not_configured",
+                             "the self-hosted crypto gateway adapter is not wired")
+        binding = self.storefront.gateway_binding()
+        if binding is None or not binding.get("api_key"):
+            raise StoreError(409, "gateway_not_configured",
+                             "请先在支付设置中保存内网收款节点地址与访问密钥")
+        profile = self.storefront.profile() or {}
+        base = str(
+            getattr(self.config, "public_base_url", "") or profile.get("public_base_url") or ""
+        ).strip().rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            raise StoreError(409, "public_base_url_missing",
+                             "配置公网/内网访问地址后才能接收收款回调")
+        callback_url = base + CRYPTO_CALLBACK_PATH
+        fiat = str(order["currency"] or "USD").upper()
+        amount_fiat = str(
+            (Decimal(int(order["total_minor"])) / Decimal(100)).quantize(Decimal("0.01"))
+        )
+        assets = binding.get("enabled_assets") or self.storefront.payment_config().get(
+            "gateway_enabled_assets") or list(DEFAULT_GATEWAY_ASSETS)
+        created: List[Dict[str, Any]] = []
+        first_error: Optional[StoreError] = None
+        for asset in assets:
+            if asset not in ASSET_CATALOG:
+                continue
+            external_id = "%s:%s" % (order_id, asset)
+            try:
+                invoice = self.gateway.create_invoice(
+                    asset, order_id=order_id, external_id=external_id,
+                    fiat=fiat, amount=amount_fiat, callback_url=callback_url,
+                )
+            except StoreError as exc:
+                if first_error is None or exc.code == "gateway_auth_failed":
+                    first_error = exc
+                continue
+            created.append(invoice)
+        if not created:
+            if first_error is not None:
+                raise first_error
+            raise StoreError(502, "gateway_unavailable", "链上收款网关暂时不可用，请稍后重试")
+        now = self.clock()
+        inserted = 0
+        with self.db.transaction() as conn:
+            for invoice in created:
+                inserted += conn.execute(
+                    "INSERT OR IGNORE INTO store_crypto_channels ("
+                    " channel_id, order_id, asset, crypto, network, address,"
+                    " payment_uri, amount_crypto, amount_fiat, currency, external_id,"
+                    " status, expires_at_ms, created_at_ms)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                    ("ch_%s" % secrets.token_hex(10), order_id, invoice["asset"],
+                     invoice["coin"], invoice["network"], invoice["address"],
+                     invoice["payment_uri"], invoice["amount_crypto"],
+                     invoice["amount_fiat"], invoice["currency"],
+                     invoice["external_id"], int(invoice["expires_at_ms"]), now),
+                ).rowcount
+        channels = self.gateway_channels(order_id)
+        if inserted > 0:
+            self.booking.notify(
+                str(order["pairwise_uid"]), "order_awaiting_payment", order_id=order_id,
+                payload={"order_id": order_id, "status": "authorized",
+                         "sku": str(order["sku"]),
+                         "total_minor": int(order["total_minor"]),
+                         "currency": str(order["currency"]),
+                         "checkout_url": "/checkout/%s" % order_id,
+                         "payment_channels": channels},
+            )
+        return channels
+
+    def _channels_for(self, row: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if str(row.get("payment_method") or "") != "selfhosted_crypto":
+            return []
+        return self.gateway_channels(str(row["order_id"]))
+
+    def _audit_gateway(self, reason: str, *, order_id: str = "",
+                       external_id: str = "", asset: str = "") -> None:
+        try:
+            with self.db.transaction():
+                self.db.execute(
+                    "INSERT INTO store_crypto_webhook_audit"
+                    " (ts_ms, order_id, external_id, asset, reason) VALUES (?, ?, ?, ?, ?)",
+                    (self.clock(), order_id[:64], external_id[:128], asset[:32], reason[:64]),
+                )
+        except Exception:
+            pass
+
+    def handle_crypto_gateway_callback(
+        self,
+        raw_body: bytes,
+        *,
+        api_key_header: str = "",
+        timestamp_header: str = "",
+        signature_header: str = "",
+    ) -> Dict[str, Any]:
+        """Verify and idempotently settle a self-hosted crypto gateway event.
+
+        The callback must carry the merchant's API key (constant-time compare),
+        a unix-seconds timestamp within five minutes, and HMAC-SHA256 over
+        ``"{ts}." + raw_body`` using the sealed webhook verification key. Only
+        ``paid: true`` with matching asset, fiat currency and a credited amount
+        at least equal to the invoice amount settles; duplicates answer 202
+        ignored without re-fulfilling or re-notifying. Audit rows store only a
+        sanitized reason code and opaque ids.
+        """
+        expected_key = self.storefront.gateway_api_key()
+        provided_key = str(api_key_header or "")
+        if not expected_key or not provided_key or not hmac.compare_digest(
+                expected_key.encode("utf-8"), provided_key.encode("utf-8")):
+            self._audit_gateway("bad_api_key")
+            raise StoreError(401, "invalid_api_key", "callback authentication failed")
+        try:
+            timestamp = int(str(timestamp_header or "").strip())
+        except (TypeError, ValueError):
+            self._audit_gateway("stale_timestamp")
+            raise StoreError(401, "invalid_timestamp", "callback timestamp is missing or invalid") from None
+        now_seconds = int(self.clock()) // 1000
+        if abs(now_seconds - timestamp) > _CALLBACK_TOLERANCE_SECONDS:
+            self._audit_gateway("stale_timestamp")
+            raise StoreError(401, "invalid_timestamp", "callback timestamp is outside the window")
+        secret = self.storefront.gateway_webhook_secret()
+        provided_sig = str(signature_header or "").strip().lower()
+        if not secret or len(provided_sig) != 64:
+            self._audit_gateway("bad_signature")
+            raise StoreError(401, "invalid_signature", "callback signature does not verify")
+        expected_sig = hmac.new(
+            secret.encode("utf-8"),
+            ("%d." % timestamp).encode("ascii") + raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected_sig, provided_sig):
+            self._audit_gateway("bad_signature")
+            raise StoreError(401, "invalid_signature", "callback signature does not verify")
+        try:
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (UnicodeDecodeError, ValueError):
+            self._audit_gateway("invalid_payload")
+            raise StoreError(400, "invalid_json", "the callback body is not JSON") from None
+        if not isinstance(body, dict):
+            self._audit_gateway("invalid_payload")
+            raise StoreError(400, "invalid_json", "the callback body must be an object")
+        external_id = str(body.get("external_id") or "").strip()
+        if str(body.get("status") or "").lower() == "unconfirmed" and "paid" not in body:
+            self._audit_gateway("ignored_unconfirmed", external_id=external_id)
+            return {"accepted": True, "ignored": True, "reason": "unconfirmed", "order": None}
+        if not external_id:
+            self._audit_gateway("invalid_payload")
+            raise StoreError(400, "invalid_payload", "external_id is required")
+        channel = self.db.query_one(
+            "SELECT * FROM store_crypto_channels WHERE external_id = ?", (external_id,))
+        if channel is None:
+            self._audit_gateway("unknown_invoice", external_id=external_id)
+            raise StoreError(404, "unknown_invoice", "callback does not match an active invoice")
+        order_id = str(channel["order_id"])
+        asset = str(channel["asset"])
+        if str(body.get("crypto") or "").strip().upper() != str(channel["crypto"]).strip().upper():
+            self._audit_gateway("asset_mismatch", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(400, "asset_mismatch", "callback asset does not match the invoice")
+        if str(body.get("fiat") or "").strip().upper() != str(channel["currency"]).strip().upper():
+            self._audit_gateway("currency_mismatch", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(400, "currency_mismatch", "callback currency does not match the invoice")
+        status_name = str(body.get("status") or "").upper()
+        if body.get("paid") is not True or status_name not in ("PAID", "OVERPAID"):
+            self._audit_gateway("unpaid", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(409, "payment_not_complete", "payment is not confirmed complete")
+        try:
+            paid_amount = Decimal(str(body.get("balance_crypto")))
+            due_amount = Decimal(str(channel["amount_crypto"]))
+        except (InvalidOperation, ValueError, TypeError):
+            self._audit_gateway("amount_mismatch", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(400, "amount_mismatch", "paid amount is unreadable") from None
+        if paid_amount < due_amount:
+            self._audit_gateway("amount_mismatch", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(400, "amount_mismatch",
+                             "paid amount is below the invoice amount")
+        txid = ""
+        transactions = body.get("transactions") if isinstance(body.get("transactions"), list) else []
+        for item in transactions:
+            if not isinstance(item, dict) or not item.get("txid"):
+                continue
+            if item.get("trigger") or not txid:
+                txid = str(item["txid"])
+        payment_ref = ("selfhosted_crypto:%s" % (txid or external_id))[:200]
+        order_row = self.db.query_one(
+            "SELECT * FROM store_orders WHERE order_id = ?", (order_id,))
+        if order_row is None:
+            self._audit_gateway("unknown_invoice", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(404, "order_not_found", "the invoice order no longer exists")
+        if str(channel["status"]) == "paid":
+            self._audit_gateway("duplicate", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            return {"accepted": True, "ignored": True, "reason": "duplicate",
+                    "order": self._order_view(dict(order_row))}
+        order_status = str(order_row["status"])
+        if order_status in ("paid", "executing", "fulfilled", "refunded"):
+            with self.db.transaction():
+                self.db.execute(
+                    "UPDATE store_crypto_channels SET status = 'paid',"
+                    " paid_amount_crypto = ?, paid_txid = ?, paid_at_ms = ?"
+                    " WHERE order_id = ? AND asset = ? AND status = 'pending'",
+                    (str(paid_amount), txid, self.clock(), order_id, asset),
+                )
+            self._audit_gateway("duplicate", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            return {"accepted": True, "ignored": True, "reason": "duplicate",
+                    "order": self._order_view(dict(order_row))}
+        if order_status != "authorized":
+            self._audit_gateway("invalid_order_state", order_id=order_id,
+                                external_id=external_id, asset=asset)
+            raise StoreError(409, "invalid_order_state", "order is not awaiting payment")
+        try:
+            result = self.record_payment(
+                order_id, payment_ref=payment_ref, provider="selfhosted_crypto")
+        except StoreError as exc:
+            if exc.code == "already_paid":
+                self._audit_gateway("duplicate", order_id=order_id,
+                                    external_id=external_id, asset=asset)
+                fresh = self.db.query_one(
+                    "SELECT * FROM store_orders WHERE order_id = ?", (order_id,))
+                return {"accepted": True, "ignored": True, "reason": "duplicate",
+                        "order": self._order_view(dict(fresh)) if fresh else None}
+            raise
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE store_crypto_channels SET status = 'paid',"
+                " paid_amount_crypto = ?, paid_txid = ?, paid_at_ms = ?"
+                " WHERE order_id = ? AND asset = ? AND status = 'pending'",
+                (str(paid_amount), txid, self.clock(), order_id, asset),
+            )
+        ignored = bool(result.get("idempotent"))
+        self._audit_gateway("duplicate" if ignored else "accepted", order_id=order_id,
+                            external_id=external_id, asset=asset)
+        return {"accepted": True, "ignored": ignored,
+                "reason": "duplicate" if ignored else "", "order": result["order"]}
+
 
     def handle_payment_callback(
         self,
@@ -1221,6 +1560,8 @@ class TradingEngine:
         instructions = None
         if row["payment_method"] == "direct_address":
             instructions = self.storefront.direct_payment_instructions()
+        view_row = _view_row(row)
+        channels = self._channels_for(view_row)
         return {
             "order_id": row["order_id"],
             "quote_id": row["quote_id"],
@@ -1234,6 +1575,9 @@ class TradingEngine:
             "currency": row["currency"],
             "payment_method": row["payment_method"],
             "payment_instructions": instructions,
+            "payment_channels": channels,
+            "checkout_url": ("/checkout/%s" % row["order_id"]
+                             if row["payment_method"] == "selfhosted_crypto" else ""),
             "fulfillment": row["fulfillment"],
             "status": row["status"],
             "payment_ref": row["payment_ref"],
@@ -1244,6 +1588,29 @@ class TradingEngine:
             "created_at_ms": int(row["created_at_ms"]),
             "updated_at_ms": int(row["updated_at_ms"]),
         }
+
+
+def _view_row(row: Any) -> Dict[str, Any]:
+    if isinstance(row, dict):
+        return row
+    return {key: row[key] for key in row.keys()}
+
+
+def _channel_view(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "asset": row["asset"],
+        "coin": row["crypto"],
+        "network": row["network"],
+        "address": row["address"],
+        "amount_crypto": row["amount_crypto"],
+        "paid_amount_crypto": row["paid_amount_crypto"],
+        "amount_fiat": row["amount_fiat"],
+        "currency": row["currency"],
+        "payment_uri": row["payment_uri"],
+        "expires_at_ms": int(row["expires_at_ms"]),
+        "status": row["status"],
+        "paid_at_ms": int(row["paid_at_ms"]) if row["paid_at_ms"] else None,
+    }
 
 
 def _pairwise(value: Any) -> str:

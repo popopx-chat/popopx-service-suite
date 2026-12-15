@@ -57,7 +57,7 @@ proxied request never may. The whole flow is described in
 
 The release-1.x zero-config bootstrap is unchanged and still one flag away: setting
 `POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
-signing seed and the v16 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
+signing seed and the v17 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
 files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
 pinned `v1.2.0` quickstart script does, because that release predates the wizard.
 Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
@@ -283,8 +283,8 @@ popopx-service-suite/
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
-  run 79 of the 82 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4545 checks across 79 groups** figure below is, and it is
+  run 80 of the 83 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **4567 checks across 80 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1230,7 +1230,7 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   same progress line is also pushed into that conversation via the notify hub. Neither the
   queue row nor the pushed text ever carries delivery material — the sealed payload still
   opens only through `pull_delivery` — and an idempotent replay pushes nothing twice.
-- **Payment**: provider configuration (`sandbox` / `btcpay` / `webhook` / `direct_address`)
+- **Payment**: provider configuration (`sandbox` / `btcpay` / `webhook` / `direct_address` / `selfhosted_crypto`)
   is written once through the admin route and secrets are vault-sealed, never echoed.
   `direct_address` is the zero-server option: the merchant saves a wallet or Lightning
   address, optional network/coin label (`BTC-CHAIN` / `LIGHTNING` / `CUSTOM`) and optional
@@ -1254,7 +1254,26 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   or BTCPay's native `BTCPay-Sig: sha256=<hex>`; the `sandbox` provider is an explicitly
   unsigned simulation for local flows. Settlement is `POST …/pay` with the provider
   reference; replaying the same reference is idempotent and a different one is
-  `already_paid`. **No sandbox or internal event here is a fiat bank settlement** — see the
+  `already_paid`. `selfhosted_crypto` is the white-label self-hosted on-chain gateway: the
+  merchant points `gateway_base_url` at an isolated loopback/intranet node (public hosts,
+  userinfo, paths, queries and non-HTTP schemes are refused with
+  `invalid_gateway_base_url`), saves an API key and webhook secret that the Vault seals
+  (`vault2:`, masked in every response and preserved when a later save leaves the fields
+  blank; rotation is a separate admin call), and picks enabled assets from `USDT-TRC20`,
+  `USDT-POLYGON`, `BTC`, `LTC`, `USDT-ERC20`, `ETH`, `TRX`. An order on an enabled method
+  receives `payment_channels` with per-coin `coin`/`network`/`address`/`amount_crypto`/
+  `payment_uri` (`tron:`, `ethereum:`, `bitcoin:`, `litecoin:`), expiry and a suite-hosted
+  `/checkout/{order_id}` page served script-free under `H5_CSP` — no upstream URL ever
+  reaches the buyer. `POST /api/v1/store/payment/crypto-gateway/callback` authenticates the
+  provider key and timestamp and checks `HMAC-SHA256("<timestamp>." + raw body)` against
+  the Vault-decrypted secret (300 s window), validates the `paid` flag plus coin, fiat and
+  amount claims, answers `202` for every acknowledged event, settles the order exactly once
+  across duplicate callbacks and writes only sanitized reason codes to the audit table.
+  Admin doors: `GET /api/v1/store/admin/payment/gateway/status` (per-coin neutral states
+  节点就绪 / 区块同步中 / 节点离线 and recent invoices), `POST …/gateway/test`
+  (connectivity, sync states, test-invoice capability) and `POST …/gateway/rotate`; a
+  cold-wallet sweep policy is saved locally and reported as `manual_node_setup` because the
+  upstream API offers no autopayout write. **No sandbox or internal event here is a fiat bank settlement** — see the
   honest ledger note below.
 - **Ledger (Module 4, opt-in)**: with `POPOPX_COMMERCIAL_BILLING=1` an order also moves the
   caller's quota wallet through the double-entry `PlatformLedger`
@@ -1292,7 +1311,12 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   `PRAGMA table_info` dynamically, `foreign_keys` is restored and `foreign_key_check` must
   be clean before COMMIT. **v16** adds the `biz_video_items` table and two guarded
   `ALTER TABLE` columns on `broadcast_campaigns` (`merchant_id`, `card_json`) for the
-  video channel and dual-frame cards; existing rows kept.
+  video channel and dual-frame cards; existing rows kept. **v17** adds `store_crypto_channels` (per-order coin channels with unique
+  `external_id` and `(order_id, asset)`) and `store_crypto_webhook_audit` (sanitized reason
+  codes only), and widens the `store_payment_config` CHECK to `selfhosted_crypto` plus
+  `gateway_base_url`, `gateway_api_key_sealed`, `gateway_webhook_secret_sealed`,
+  `enabled_assets_json`, `gateway_status_json`, `gateway_checked_at_ms` and
+  `gateway_sweep_json`.
 - **Console**: 开放生态 → 「线上店铺与账本」 is the merchant workbench over all 52 store and
   ledger routes: a top strip answers open/closed plus chat funnelling (a one-click
   「设为营业中」, copyable trigger phrases, and a jump to the connect-card sender — a
@@ -1308,7 +1332,13 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   with the advanced manual endpoint/key fold; once BTCPay is configured, the 「我的 Store 与
   收款钱包（非托管只读）」 card shows the Store ID, masked pubkey, first three derived
   addresses with a verification prompt, a wallet-replacement dialog and the latest 20
-  invoices. The buyer drill, directory and ledger live under a folded developer-tools
+  invoices. The payment form also renders the folded four-step gateway wizard
+  (第 1 步 isolated intranet node and address rules; 第 2 步 API key and callback
+  verification key with masked-after-save fields and one-click copy of the merchant's
+  callback URL; 第 3 步 cold-wallet sweep destination/threshold and enabled-coin toggles;
+  第 4 步 one-click 测试连接 covering connectivity, per-coin 就绪 / 同步中 / 离线 badges
+  and test-invoice capability), plus a dashboard with per-coin status badges, a recent
+  invoice stream and a key-rotation dialog. The buyer drill, directory and ledger live under a folded developer-tools
   section. Every call is declared in the console API table, so the drift gate covers
   them like every other route.
 - **Tests**: `gateway/tests/test_federated_store.py` (15 cases) builds **two independent
@@ -1331,8 +1361,8 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   refusal before any request for `xprv`/`zprv`/WIF/hex/mnemonic, unconfigured-key 503, the
   five-step auto-provision, wallet preview/update, sanitized invoices, admin 401 boundaries,
   native `BTCPay-Sig` callback idempotency and a focused v14→v15 migration that keeps
-  existing payment rows. The eight commerce groups (ed25519 15/12, storefront 30, btcpay 15,
-  trading 41, booking 27, giftcards 18, directory 6, mcp 12) run on both tiers.
+  existing payment rows. The nine commerce groups (ed25519 15/12, storefront 30, btcpay 15,
+  trading 41, booking 27, giftcards 18, directory 6, mcp 12, shkeeper_adapter 22) run on both tiers.
 
 ## Signed release updates
 
@@ -1373,7 +1403,7 @@ command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) li
 
 ## API overview
 
-379 routes. The 309 declared in this file's tree are printed by
+384 routes. The 314 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1447,13 +1477,19 @@ public routes — `GET /api/v1/business/videos/{video_id}` (open one video for a
 entitled customer with a sealed reference, relative player URL and short-lived ticket) and
 `GET /h5/video/{video_id}` (the script-free H5 player shell under `H5_CSP`) — and three
 admin routes, `GET`/`POST /api/v1/admin/business/videos` and `POST
-/api/v1/admin/business/videos/{video_id}`. Sixty-nine routes are public: the two catalog
+/api/v1/admin/business/videos/{video_id}`. The self-hosted crypto gateway batch adds five:
+the script-free public checkout page `GET /checkout/{order_id}`, the public provider-
+authenticated callback `POST /api/v1/store/payment/crypto-gateway/callback`, and three
+admin routes — `GET /api/v1/store/admin/payment/gateway/status`, `POST
+/api/v1/store/admin/payment/gateway/test` and `POST
+/api/v1/store/admin/payment/gateway/rotate`. Seventy-one routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), the two connector webhooks authenticate with the
 provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
 reads — identity card, directory, plans — public subscribe, the payment webhook, and the
-signature-verified entitlement verify, credential verify and credential public key), and the
-other nine are the four pages (`/`, `/setup`, `/h5/{article_id}`, `/h5/video/{video_id}`),
+signature-verified entitlement verify, credential verify and credential public key), the
+signed crypto-gateway callback, and the other ten are the five pages (`/`, `/setup`,
+`/h5/{article_id}`, `/h5/video/{video_id}`, `/checkout/{order_id}`),
 the three health probes, and the device-signed and workflow-token entries. The
 twenty-six business customer routes replace the admin token with the pairwise/session
 header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
@@ -1579,7 +1615,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 82 groups in total, run in one command:
+Every module ships a `self_test()`; 83 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1593,12 +1629,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-15
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4545 checks across 79 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4567 checks across 80 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4827 checks across 82 groups**, and the
+`gateway/requirements.txt` installed measures **4849 checks across 83 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1614,7 +1650,7 @@ e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavaila
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
 `4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
-`4545 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4827`. The Phase 2.5 batch adds the
+`4567 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4849`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1679,11 +1715,15 @@ loopback-proxy batch adds the same 3 checks to both tiers in `app.agent_bridge` 
 advertises the parameter (15+ enables environment/system proxy discovery, and a macOS
 system proxy that does not exempt `127.0.0.1` otherwise hijacks the handshake), remote
 node URLs keep the default, and websockets 12–14 without the parameter still builds the
-legacy options; none need a wheel. The protocol layer is the same 323 checks on both
+legacy options; none need a wheel. The self-hosted crypto gateway batch adds the same 22 checks to both tiers in
+one new stdlib group, `commerce.shkeeper_adapter` 22 (asset catalogue mapping,
+Synced/Syncing/Offline → neutral 节点就绪/区块同步中/节点离线 labels, payment URI
+schemes per asset, sanitized health/quote/invoice shapes that never echo an
+upstream error body); none need a wheel. The protocol layer is the same 323 checks on both
 interpreters: without `cryptography` the new invite assertions verify the named
 `invite_crypto_unavailable` degradation instead of being skipped. Every figure above was
-re-measured on 2026-12-15 in the repository `.venv`'s 3.9.6 (fastapi 0.128.8): **4827
-checks across 82 groups, exit 0** with the wheels installed and **4545 / 79** in
+re-measured on 2026-12-15 in the repository `.venv`'s 3.9.6 (fastapi 0.128.8): **4849
+checks across 83 groups, exit 0** with the wheels installed and **4567 / 79** in
 wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
@@ -1693,10 +1733,10 @@ hash-chained audit log (genesis, tamper detection, refusal to append to a broken
 SQLite hot backup (`integrity_check`, 0600, `O_EXCL`), both layout switches, argv-style
 restart parsing, the `/healthz` version gate, rollback ordering with `rollback_failed`
 reporting and the single-node lock are executable assertions on both tiers.
-The eight store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
+The nine store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
 `commerce.storefront` (30), `commerce.btcpay` (15), `commerce.trading` (41),
 `commerce.booking` (27), `commerce.giftcards` (18), `commerce.directory` (6) and
-`commerce.mcp` (12); manifest signing/verification, atomic reservation, the quote →
+`commerce.mcp` (12) and `commerce.shkeeper_adapter` (22); manifest signing/verification, atomic reservation, the quote →
 approval → order state machine, direct-address instructions and quick confirm, BTCPay
 xpub validation/private-key refusal and the five-step provision pipeline, slot capacity
 under one transaction, the gift-card claim/redeem/restore lifecycle, one-shot
@@ -1880,14 +1920,21 @@ tamper/scope/expiry refusals and entitlement unlock, the ecommerce mixed physica
 order splits settlement and pushes verified fulfillment cards, admin broadcast builds
 signed video/product cards with validation refusals, a real loopback WebSocket fake node
 receives dual-frame text+card deliveries and idempotent `notify_events` rows, and a v15
-database migrates to v16 without losing legacy campaigns.
+database migrates to v16 without losing legacy campaigns. The self-hosted crypto gateway batch adds `test_shkeeper_gateway.py` (5
+cases): safe intranet URL validation, vault sealing/masking and rotation,
+v16→v17 migration, multi-coin quote/order `payment_channels` over an injected
+transport with a script-free CSP checkout shell, the webhook rejection matrix
+(missing/wrong API key, missing/expired timestamp, bad signature, tampered raw
+body, asset/currency/amount mismatch, unpaid, unknown invoice), idempotent
+settlement with sanitized audit rows, admin status/test/rotate auth boundaries,
+and zero upstream-brand leakage in the built console and API responses.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 82 groups green, no SKIPPED (4827 here)
-../.venv/bin/python -m pytest                                # 408 passed across 31 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 82, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 6, store payments 13, video mall 7
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 groups green, no SKIPPED (4849 here)
+../.venv/bin/python -m pytest                                # 414 passed across 32 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 83, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 6, store payments 13, video mall 7, crypto gateway 5
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1897,11 +1944,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 82 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4827 checks passed across 82 groups` with no
-  `group(s) skipped`, and pytest `408 passed`.
+  requires the self-test line `4849 checks passed across 83 groups` with no
+  `group(s) skipped`, and pytest `414 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4545 checks passed across 79 groups` with exactly 3 named SKIPPED groups
+  `4567 checks passed across 80 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).
