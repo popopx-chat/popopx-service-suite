@@ -32,7 +32,7 @@
   fixture 完整性、H5 V1/V2 preimage 与 nonce 形状；
 - `app.database` 129：预迁移备份、integrity、0600、v4/v5 列与表、约束行为；
 - `app.billing_service` 271：并发/幂等/退款钳制；
-- `app.agent_bridge` 145、`app.admin_auth` 53、`security.scoped_acl` 51：协议与权限；
+- `app.agent_bridge` 151、`app.admin_auth` 53、`security.scoped_acl` 51：协议与权限；
 - 连接器/预设/市场/生命周期/算力各组的正向 + 负向断言。
 
 **pytest（`gateway/tests/`）**：

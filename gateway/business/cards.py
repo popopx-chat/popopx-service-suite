@@ -1,6 +1,6 @@
 # Copyright (c) 2026 POPOPX (popopx.chat)
 # SPDX-License-Identifier: AGPL-3.0-only
-"""``popopx.business.card.v1`` — the seven interactive commercial cards.
+"""``popopx.business.card.v1`` — the eight interactive commercial cards.
 
 A card is a signed JSON object, not an image and not a link. It carries the
 merchant identity, the structured fields a client renders, and the closed list
@@ -43,6 +43,7 @@ CARD_TYPES = (
     "quote_approval",
     "ai_task_progress",
     "after_sales_ticket",
+    "video_content",
 )
 FULFILLMENT_TYPES = ("physical_goods", "local_service", "digital_entitlement", "ai_compute")
 DIGITAL_FULFILLMENT_TYPES = ("digital_entitlement", "ai_compute")
@@ -139,7 +140,9 @@ def build_card(
     if not isinstance(fields, dict):
         raise BusinessError(400, "invalid_card_fields", "card fields must be an object")
     fields = _json_safe(fields)
-    if card_type == "catalog_item" and str(fields.get("fulfillment_type")) in DIGITAL_FULFILLMENT_TYPES:
+    if card_type == "video_content" or (
+            card_type == "catalog_item"
+            and str(fields.get("fulfillment_type")) in DIGITAL_FULFILLMENT_TYPES):
         _assert_no_external_payment(fields)
     actions = list(actions or [])
     action_ids = [str(entry.get("action_id") or "") for entry in actions]
@@ -243,6 +246,9 @@ def self_test() -> List[str]:
     refuses("a_digital_goods_card_may_not_carry_an_external_checkout",
             "external_payment_link_forbidden",
             lambda: build_card("catalog_item", signer=signer, merchant=merchant, fields=digital))
+    refuses("a_video_content_card_may_not_carry_an_external_checkout",
+            "external_payment_link_forbidden",
+            lambda: build_card("video_content", signer=signer, merchant=merchant, fields=digital))
     physical = {"fulfillment_type": "physical_goods", "name": "Mug"}
     check("a_physical_card_has_no_digital_gate",
           build_card("catalog_item", signer=signer, merchant=merchant,

@@ -51,11 +51,14 @@ discovered at startup.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import ipaddress
 import json
 import logging
 import socket
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -998,7 +1001,10 @@ class AgentBridge:
         # connection that reconnects is survivable; a silently truncated frame is
         # not, so the limit is raised rather than the payload trimmed.
         ws = await asyncio.wait_for(
-            websockets.connect(self.ws_url, max_size=16 * 1024 * 1024, ping_interval=20, ping_timeout=20),
+            websockets.connect(
+                self.ws_url,
+                **_node_connect_kwargs(websockets.connect, self.ws_url),
+            ),
             timeout=timeout,
         )
         self._ws = ws
@@ -1369,6 +1375,41 @@ class AgentBridge:
 # ─────────────────────────────────────────────────────────────────────────────
 # 7. Self-test (stdlib only; runs on any interpreter)
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _node_connect_kwargs(connect: Any, ws_url: str) -> Dict[str, Any]:
+    """Options for the node WebSocket link; loopback always goes direct.
+
+    websockets 15 enables proxy discovery by default (env and, on macOS, the
+    system proxy configuration). The embedded node is a loopback service, and a
+    system proxy that does not exempt 127.0.0.1 turns the handshake into an
+    invalid HTTP response from the proxy. Older websockets (12-14) has no
+    `proxy` parameter and never proxied, so the option is only passed when the
+    callable advertises it.
+    """
+    options: Dict[str, Any] = {
+        "max_size": 16 * 1024 * 1024,
+        "ping_interval": 20,
+        "ping_timeout": 20,
+    }
+    try:
+        host = (urllib.parse.urlsplit(ws_url).hostname or "").strip("[]").lower()
+    except ValueError:
+        host = ""
+    loopback = host == "localhost"
+    if host and not loopback:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+    if loopback:
+        try:
+            supports_proxy = "proxy" in inspect.signature(connect).parameters
+        except (TypeError, ValueError):
+            supports_proxy = False
+        if supports_proxy:
+            options["proxy"] = None
+    return options
 
 
 def self_test() -> List[str]:
@@ -1993,6 +2034,24 @@ async def _async_checks() -> List[str]:
     except ImportError:  # pragma: no cover - the wheel-less path
         tuple_matches = _node_unavailable_errors() == (NodeError, OSError, asyncio.TimeoutError)
     check("boot_error_tuple_matches_the_installed_websockets", tuple_matches)
+
+    class _ProxyAwareConnect:
+        def __init__(self, uri, *, max_size=None, ping_interval=None,
+                     ping_timeout=None, proxy=True) -> None:
+            self.uri = uri
+
+    class _LegacyConnect:
+        def __init__(self, uri, *, max_size=None, ping_interval=None,
+                     ping_timeout=None) -> None:
+            self.uri = uri
+
+    loopback_options = _node_connect_kwargs(_ProxyAwareConnect, "ws://127.0.0.1:5225")
+    remote_options = _node_connect_kwargs(_ProxyAwareConnect, "wss://node.example.test:9000")
+    legacy_options = _node_connect_kwargs(_LegacyConnect, "ws://127.0.0.1:5225")
+    check("loopback_node_link_disables_proxy", loopback_options.get("proxy", "unset") is None)
+    check("remote_node_link_keeps_default_proxy", "proxy" not in remote_options)
+    check("legacy_websockets_without_proxy_param_still_builds",
+          "proxy" not in legacy_options and legacy_options["max_size"] == 16 * 1024 * 1024)
 
     # A user that has never minted an address answers `/_show_address` with an error
     # frame rather than an empty success — both frames below are the bytes a real

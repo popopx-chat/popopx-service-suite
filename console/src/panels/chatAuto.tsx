@@ -71,6 +71,9 @@ export function ChatAutoPanel() {
   const [bodyText, setBodyText] = useState("");
   const [rate, setRate] = useState("30");
   const [tags, setTags] = useState("");
+  const [frameKind, setFrameKind] = useState("none");
+  const [frameSubject, setFrameSubject] = useState("");
+  const [frameMerchant, setFrameMerchant] = useState("");
 
   const [notify, setNotify] = useState<{ counts: Record<string, number>; events: any[] }>({
     counts: {},
@@ -125,12 +128,18 @@ export function ChatAutoPanel() {
 
   async function createCampaign() {
     const audience = tags.split(/[,，\s]+/).map((t) => t.trim()).filter(Boolean);
+    const withCard = frameKind !== "none" && !!frameSubject.trim();
     const r = await act("创建广播", () => call("broadcastCreate", {
       body: {
         title,
         body_text: bodyText,
         rate_per_minute: Number(rate) || 30,
         ...(audience.length ? { audience_tags: audience } : {}),
+        ...(withCard ? {
+          card_type: frameKind,
+          subject_id: frameSubject.trim(),
+          merchant_id: frameMerchant.trim(),
+        } : {}),
       },
     }));
     if (r) {
@@ -193,11 +202,21 @@ export function ChatAutoPanel() {
 
       {error ? <ErrorNote error={error} /> : null}
 
-      <Section title="通知与广播" note="标题必填；正文将作为一条普通聊天消息发送。速率按每分钟条数平滑释放，暂停后恢复不会补发爆发。">
+      <Section title="通知与广播" note="标题必填；正文将作为一条普通聊天消息发送，可选第二帧已签名的 popopx.business.card.v1 视频/商品卡片。速率按每分钟条数平滑释放，暂停后恢复不会补发爆发。">
         <div className="grid2">
           <Field label="标题"><TInput value={title} onChange={(e) => setTitle(e.target.value)} placeholder="到货通知" /></Field>
           <Field label="受众标签（可选，逗号分隔）"><TInput value={tags} onChange={(e) => setTags(e.target.value)} placeholder="vip, new" /></Field>
           <Field label="速率（条/分钟，1–600）"><TInput value={rate} onChange={(e) => setRate(e.target.value)} placeholder="30" /></Field>
+          <Field label="第二帧卡片（可选）">
+            <TSelect label="第二帧卡片" value={frameKind} onChange={setFrameKind}
+              options={[["none", "仅文本（单帧）"], ["video", "视频号卡片（video_content）"], ["product", "商品卡片（catalog_item）"]]} />
+          </Field>
+          <Field label="卡片对象 ID（video_id / item_id）">
+            <TInput value={frameSubject} onChange={(e) => setFrameSubject(e.target.value)} placeholder="vid_… / item_…" />
+          </Field>
+          <Field label="卡片商家 ID（可选，缺省取对象所属商家）">
+            <TInput value={frameMerchant} onChange={(e) => setFrameMerchant(e.target.value)} placeholder="mch_…" />
+          </Field>
         </div>
         <Field label="正文"><TextArea rows={3} value={bodyText} onChange={(e) => setBodyText(e.target.value)} placeholder="本周五新款到店，欢迎选购。" /></Field>
         <Button size="sm" disabled={!!busy || !title.trim() || !bodyText.trim()} onClick={createCampaign}>
@@ -214,6 +233,7 @@ export function ChatAutoPanel() {
             { label: "已发", num: true, render: (c: any) => fmtInt(c.delivery?.sent ?? 0) },
             { label: "失败", num: true, render: (c: any) => fmtInt(c.delivery?.failed ?? 0) },
             { label: "排队", num: true, render: (c: any) => fmtInt(c.delivery?.queued ?? 0) },
+            { label: "第二帧", render: (c: any) => c.has_card ? <Chip tone="b">{c.card_type || "card"}</Chip> : "—" },
             { label: "创建", render: (c: any) => ago(c.created_at_ms) },
             {
               label: "",

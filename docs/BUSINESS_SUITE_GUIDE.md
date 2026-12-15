@@ -51,7 +51,7 @@ answers `503 setup_required`. The full lifecycle — the one-time code, the perm
 Path 4 (and path 3 with the explicit flag) is the release-1.x zero-config bootstrap
 (`gateway/app/bootstrap.py`): it mints a 32-byte admin token, the vault master key, the
 merchant signing seed and the SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by
-default, directory `0700`, files `0600`), migrates the schema to v15 and prints the admin
+default, directory `0700`, files `0600`), migrates the schema to v16 and prints the admin
 token **once** in the terminal. Re-running reuses the same files and stays quiet. A
 configured deployment (strong token + public base URL in `.env`) always boots exactly as
 before, wizard feature or not.
@@ -85,7 +85,7 @@ Cloudflare 隧道 / 局域网）→ 可选 BTCPay 与节点集成——向导原
 
 也可以继续用 1.x 的零配置引导：`docker compose up -d`、`POPOPX_ZERO_CONFIG=on
 ./scripts/quickstart.sh` 或按不可变钉运行 `curl … | bash`。首次启动自动生成管理员令牌、
-保险库主密钥、商户签名种子与 v15 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
+保险库主密钥、商户签名种子与 v16 SQLite 数据库（`~/.popopx` 或 `POPOPX_DATA_DIR`，目录
 0700、文件 0600），并且只在这一条日志里打印一次管理员令牌。打开
 `http://127.0.0.1:8080/#business`，三步免费开店：选行业模板 → 自动播种商品/预约时段/
 欢迎语 → 完成并签发企业身份卡片与
@@ -148,10 +148,47 @@ cleanly. Every state-changing call appends one hash-chained
 `business_customer_disconnected` event to `biz_audit` (the detail carries
 `prev_hash`/`entry_hash`; see the protocol doc).
 
-Admin routes (`/api/v1/admin/business/*`, 29 of them) require the admin token
-(`X-Admin-Token`); customer routes (25) require the pairwise/session pair, except
+Admin routes (`/api/v1/admin/business/*`, 32 of them) require the admin token
+(`X-Admin-Token`); customer routes (26) require the pairwise/session pair, except
 `POST /api/v1/business/erp/inbound/{merchant_id}`, which authenticates the merchant's
 ERP with HMAC (below).
+
+## Video channel, H5 player and dual-frame pushes
+
+A merchant can publish a video channel on top of the same pairwise connection:
+
+- `POST /api/v1/admin/business/videos` creates an item for a merchant (`title`,
+  `description`, `cover_url`, `duration_ms`, an external opaque `media_ref` such as
+  `xftp://…`, optional `required_item_id` and `listing_state`); the gateway never stores
+  raw media bytes — it seals the reference and serves it only through a signed player
+  context or card field. `GET /api/v1/admin/business/videos` lists items and
+  `POST …/videos/{video_id}` edits or publishes them. Cover URLs are validated as
+  http(s); titles, durations and payable-item links are validated (`required_item_id`
+  must name a `digital_entitlement` catalog item).
+- `GET /api/v1/business/catalog` merges listed videos into `videos` and signed
+  `video_content` cards; `GET /api/v1/business/mine` returns `video_channels` with the
+  merchant's videos, cards and catalog. A free video is unlocked immediately; a paid
+  video stays `locked: true` with no sealed reference or player URL until the customer
+  owns a matching `suite_entitlements` capability (`catalog.<item_id>` or a declared
+  `metadata.capability_id`).
+- `GET /api/v1/business/videos/{video_id}` opens one video for a bound customer
+  (`403 video_locked` until entitled, `404 video_not_found` for hidden drafts) and
+  returns `media_access_ref`, `player_url` and a short-lived `vht1.` player ticket.
+  `GET /h5/video/{video_id}?ticket=…` serves a script-free H5 shell under the suite's
+  strict `H5_CSP` (`script-src 'none'`, `frame-ancestors 'none'`); tickets are
+  HMAC-signed, video-scoped, expire after five minutes and refuse tamper, scope
+  mismatch and expiry with named errors. The raw `xftp://` reference is never rendered
+  in the page or exposed to locked clients.
+- Broadcast campaigns and event pushes are **dual-frame**: the first text frame is the
+  human summary, the second is the canonical signed `popopx.business.card.v1` card.
+  `POST /api/v1/admin/broadcast` accepts optional `merchant_id` + `card_type`
+  (`video`/`video_content` or `product`/`catalog_item`) + `subject_id` (`video_id` or
+  `item_id`); the card is built and signature-verified at enqueue time, must belong to
+  the named merchant and listed catalog/video (`403 card_belongs_to_another_merchant`,
+  `409 video_not_listed`/`item_not_listed`), and rides the same 1–600/min smoothly
+  paced delivery loop. Both `broadcast_deliveries` and the idempotent `notify_events`
+  rows record the card frame outcome; `app.broadcast` self-test (22 checks) and
+  `business.video_channel` (31 checks) pin the contract.
 
 ## The embedded chat node: pushes, broadcasts and auto-replies
 

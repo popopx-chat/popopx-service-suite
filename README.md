@@ -57,7 +57,7 @@ proxied request never may. The whole flow is described in
 
 The release-1.x zero-config bootstrap is unchanged and still one flag away: setting
 `POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
-signing seed and the v15 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
+signing seed and the v16 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
 files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
 pinned `v1.2.0` quickstart script does, because that release predates the wizard.
 Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
@@ -283,8 +283,8 @@ popopx-service-suite/
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
-  run 78 of the 81 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4495 checks across 78 groups** figure below is, and it is
+  run 79 of the 82 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **4545 checks across 79 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -1290,7 +1290,9 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   `direct_instructions`, `btcpay_store_id`, `btcpay_api_key_sealed`, `btcpay_xpub`,
   `btcpay_webhook_id` and `btcpay_public_url`; existing rows are copied through
   `PRAGMA table_info` dynamically, `foreign_keys` is restored and `foreign_key_check` must
-  be clean before COMMIT. Existing rows kept.
+  be clean before COMMIT. **v16** adds the `biz_video_items` table and two guarded
+  `ALTER TABLE` columns on `broadcast_campaigns` (`merchant_id`, `card_json`) for the
+  video channel and dual-frame cards; existing rows kept.
 - **Console**: 开放生态 → 「线上店铺与账本」 is the merchant workbench over all 52 store and
   ledger routes: a top strip answers open/closed plus chat funnelling (a one-click
   「设为营业中」, copyable trigger phrases, and a jump to the connect-card sender — a
@@ -1371,7 +1373,7 @@ command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) li
 
 ## API overview
 
-374 routes. The 304 declared in this file's tree are printed by
+379 routes. The 309 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1440,17 +1442,22 @@ delivery counters, and `POST …/{campaign_id}/cancel|pause|resume`), and the no
 routes: the one-click BTCPay orchestration `POST
 /api/v1/store/admin/payment/btcpay/auto-provision`, the wallet manager pair `GET`/`PUT
 /api/v1/store/admin/payment/btcpay/wallet` and the invoice proxy `GET
-/api/v1/store/admin/payment/btcpay/invoices`; public routes stay at 67. Sixty-seven routes are public: the two catalog
+/api/v1/store/admin/payment/btcpay/invoices`. The video-channel batch adds five: two
+public routes — `GET /api/v1/business/videos/{video_id}` (open one video for a bound,
+entitled customer with a sealed reference, relative player URL and short-lived ticket) and
+`GET /h5/video/{video_id}` (the script-free H5 player shell under `H5_CSP`) — and three
+admin routes, `GET`/`POST /api/v1/admin/business/videos` and `POST
+/api/v1/admin/business/videos/{video_id}`. Sixty-nine routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
-provider HMAC and self-signed manifests), this batch's two connector webhooks authenticate
-with the provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
+provider HMAC and self-signed manifests), the two connector webhooks authenticate with the
+provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
 reads — identity card, directory, plans — public subscribe, the payment webhook, and the
 signature-verified entitlement verify, credential verify and credential public key), and the
-other eight are the three pages (`/`, `/setup`, `/h5/{article_id}`), the three health probes,
-and the device-signed and workflow-token entries. The
-twenty-five business customer routes replace the admin token with the pairwise/session
+other nine are the four pages (`/`, `/setup`, `/h5/{article_id}`, `/h5/video/{video_id}`),
+the three health probes, and the device-signed and workflow-token entries. The
+twenty-six business customer routes replace the admin token with the pairwise/session
 header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
-merchant's HMAC key); the twenty-nine business admin routes follow the usual token rule.
+merchant's HMAC key); the thirty-two business admin routes follow the usual token rule.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
@@ -1572,7 +1579,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 81 groups in total, run in one command:
+Every module ships a `self_test()`; 82 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -1584,14 +1591,14 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-14
+The authoritative count is the last line that command prints. On this machine on 2026-12-15
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4495 checks across 78 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4545 checks across 79 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4777 checks across 81 groups**, and the
+`gateway/requirements.txt` installed measures **4827 checks across 82 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1607,7 +1614,7 @@ e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavaila
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
 `4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
-`4495 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4777`. The Phase 2.5 batch adds the
+`4545 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4827`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1661,13 +1668,23 @@ and echo, refusal checks and the BTCPay binding/save helpers), `commerce.trading
 (direct instructions on quotes/orders, buyer notifications and chat push, quick-confirm
 settlement) and the new `commerce.btcpay` 15 (xpub validation, private-key refusal before
 any request, masking, the five-step provision pipeline, wallet preview/update and
-sanitized invoices); none need a wheel. The protocol
-layer is the same
-319 checks on both interpreters: without `cryptography`
-the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-14 in the repository `.venv`'s
-3.9.6 (fastapi 0.128.8): **4777 checks across 81 groups, exit 0** with the wheels installed
-and **4495 / 78** in wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+sanitized invoices); none need a wheel. The video-channel batch adds the same 47 checks to
+both tiers: the protocol layer 319→323 (four H5 player shell checks), `app.broadcast` 15→22
+(dual-frame card validation at enqueue, per-delivery card state and notify outcome),
+`business.cards` 25→28 (the eighth `video_content` type), `business.engine` 31→33 (video
+feed merge) and the new `business.video_channel` 31 (validation, sealed media references,
+paid gating, player tickets and H5 player context); none need a wheel. The
+loopback-proxy batch adds the same 3 checks to both tiers in `app.agent_bridge` (now
+151): loopback node WebSockets pass `proxy=None` when the installed `websockets`
+advertises the parameter (15+ enables environment/system proxy discovery, and a macOS
+system proxy that does not exempt `127.0.0.1` otherwise hijacks the handshake), remote
+node URLs keep the default, and websockets 12–14 without the parameter still builds the
+legacy options; none need a wheel. The protocol layer is the same 323 checks on both
+interpreters: without `cryptography` the new invite assertions verify the named
+`invite_crypto_unavailable` degradation instead of being skipped. Every figure above was
+re-measured on 2026-12-15 in the repository `.venv`'s 3.9.6 (fastapi 0.128.8): **4827
+checks across 82 groups, exit 0** with the wheels installed and **4545 / 79** in
+wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
 `updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
@@ -1716,7 +1733,7 @@ comparing, and both fastapi versions give the same answer. The falsification con
 there: replace `include_router` with a no-op and both versions immediately report
 `every_declared_route_is_actually_mounted`.
 
-The node group (`app.agent_bridge`, now 145 checks) gained 3 in the same version, because the live
+The node group (`app.agent_bridge`, now 151 checks) gained 3 in the same version, because the live
 install hit a class the degraded boot did not cover: when something on 5225 answers with bytes that
 are not HTTP, `websockets` raises `InvalidMessage` — a `WebSocketException`, **not** an `OSError` —
 which passed straight through the handler in `AgentBridge.start()` and took the gateway down. Every
@@ -1725,6 +1742,13 @@ fully green suite. Those 3 now open a real listener that replies with non-HTTP b
 library pick the exception class; the last one asserts that the classes `start()` catches match
 whether or not `websockets` is installed — on a wheel-less machine it asserts the three-class
 fallback rather than skipping, so it cannot quietly read true on the configuration it cannot test.
+
+A later loopback-proxy batch adds 3 more checks to the same group. `websockets` 15 enables
+proxy discovery by default (environment and, on macOS, the system proxy configuration), and
+a system proxy that does not exempt `127.0.0.1` turned the loopback node handshake into an
+invalid HTTP response from the proxy. The checks pin `proxy=None` for loopback node URLs
+only, keep the default for remote URLs, and keep the legacy option shape when the installed
+library has no `proxy` parameter.
 
 Assertions cover the protocol layer, database, configuration, scoped tokens, encryption at
 rest, billing, cryptography, the node bridge, data lifecycle, compute authorization, the nine
@@ -1848,13 +1872,22 @@ without writing anything, apply lands an atomic `0600` `.env` that the real `loa
 boots, a second apply is permanently locked with the file byte-identical, the public-domain
 mode composes a production env, and a configured deployment's `/setup` / `/api/v1/setup/*`
 remnants answer without widening the normal gate.
+The video-channel batch adds `test_video_mall_e2e.py` (7 cases): the zero-IP middleware
+redacts a concrete client to `0.0.0.0:0` and strips source-IP headers, creator/ecommerce
+onboarding mints the `&gateway=` connect URI, video creation/publication/catalog/mine
+returns sealed references and locked/unlocked cards, the H5 player enforces CSP, ticket
+tamper/scope/expiry refusals and entitlement unlock, the ecommerce mixed physical+digital
+order splits settlement and pushes verified fulfillment cards, admin broadcast builds
+signed video/product cards with validation refusals, a real loopback WebSocket fake node
+receives dual-frame text+card deliveries and idempotent `notify_events` rows, and a v15
+database migrates to v16 without losing legacy campaigns.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 81 groups green, no SKIPPED (4777 here)
-../.venv/bin/python -m pytest                                # 399 passed across 30 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 81, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 5, store payments 13
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 82 groups green, no SKIPPED (4827 here)
+../.venv/bin/python -m pytest                                # 408 passed across 31 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 82, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 6, store payments 13, video mall 7
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1864,11 +1897,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 81 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4777 checks passed across 81 groups` with no
-  `group(s) skipped`, and pytest `399 passed`.
+  requires the self-test line `4827 checks passed across 82 groups` with no
+  `group(s) skipped`, and pytest `408 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4495 checks passed across 78 groups` with exactly 3 named SKIPPED groups
+  `4545 checks passed across 79 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).

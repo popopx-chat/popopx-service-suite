@@ -15,6 +15,7 @@ import {
   Stat,
   Table,
   TextArea,
+  linkTo,
 } from "../ui";
 
 /* Business Commerce & Workflow 控制台：零配置开店向导、行业预置包、签名
@@ -62,7 +63,7 @@ const ORDER_STATES: [string, string][] = [
 ];
 
 type RouteKey =
-  | "bizRedeem" | "bizMerchantInfo" | "bizCatalog" | "bizCart"
+  | "bizRedeem" | "bizMerchantInfo" | "bizCatalog" | "bizVideoGet" | "bizCart"
   | "bizOrderNew" | "bizOrders" | "bizOrderConfirm" | "bizOrderCancel"
   | "bizSlots" | "bizBook" | "bizBookCancel" | "bizBookMove"
   | "bizQuoteNew" | "bizQuoteDecide" | "bizWorkflows" | "bizFile"
@@ -75,6 +76,7 @@ type RouteKey =
 const CUSTOMER_ROUTES: { key: RouteKey; label: string }[] = [
   { key: "bizMerchantInfo", label: "商家身份卡 GET /business/merchant" },
   { key: "bizCatalog", label: "目录卡片 GET /business/catalog" },
+  { key: "bizVideoGet", label: "视频号内容 GET /business/videos/{video_id}" },
   { key: "bizCart", label: "购物车 POST /business/cart" },
   { key: "bizOrderNew", label: "下单 POST /business/orders" },
   { key: "bizOrders", label: "我的订单 GET /business/orders" },
@@ -331,6 +333,23 @@ export function BusinessPanel() {
   }
   useEffect(() => {
     if (tab === "catalog" && merchantId) loadCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, merchantId]);
+
+  /* —— 视频号 —— */
+  const [videos, setVideos] = useState<any[]>([]);
+  const [videoId, setVideoId] = useState("");
+
+  async function loadVideos() {
+    if (!merchantId) return null;
+    const r: any = await act("视频号内容", () => call("bizVideosAdmin", {
+      params: { merchant_id: merchantId },
+    }));
+    if (r) setVideos(r.videos || []);
+    return r;
+  }
+  useEffect(() => {
+    if (tab === "merchant" && merchantId) loadVideos();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, merchantId]);
 
@@ -731,6 +750,38 @@ export function BusinessPanel() {
                 onRun={(t) => act("新增知识库", () => call("bizKbAdd", {
                   params: { merchant_id: merchantId }, body: parseJson(t),
                 }))} />
+            </div>
+          </Section>
+
+          <Section title="视频号内容" note="上架视频号条目：封面、标题、时长与加密媒体访问引用；付费视频绑定 digital_entitlement 商品，购买后自动解锁 /h5/ 签名播放器页面；卡片类型 video_content">
+            <div className="row" style={{ marginBottom: 8 }}>
+              <Button size="sm" onClick={() => loadVideos()}>刷新视频号</Button>
+            </div>
+            <Table rows={videos} cols={[
+              { label: "video_id", render: (v: any) => <span className="mono">{short(v.video_id, 20)}</span> },
+              { label: "标题", render: (v: any) => v.title },
+              { label: "时长(秒)", render: (v: any) => Math.round((v.duration_ms || 0) / 1000) },
+              { label: "付费权益", render: (v: any) => v.required_item_id
+                ? <Chip tone="w">{short(v.required_item_id, 14)}</Chip>
+                : <Chip tone="g">公开</Chip> },
+              { label: "上架", render: (v: any) => <Chip tone={v.listing_state === "listed" ? "g" : "w"}>{v.listing_state}</Chip> },
+              { label: "H5 播放", render: (v: any) => linkTo("videoH5", "打开 H5", { video_id: v.video_id }, { className: "mono" }) },
+            ]} />
+            <div style={{ display: "grid", gap: 12, marginTop: 12 }}>
+              <ActionBlock title="新建并上架视频"
+                hint="media_ref 为原始访问引用，入库即封装（vault 或单向 vref_）；required_item_id 留空表示公开视频"
+                body={'{"title": "创作者手记 01", "description": "幕后花絮",\n "cover_url": "https://cdn.example.test/cover.jpg",\n "duration_ms": 90000, "media_ref": "xftp://media/ep01.mp4",\n "external_video_id": "ep01", "listing_state": "listed"}'}
+                onRun={(t) => act("新建视频", () => call("bizVideoCreate", {
+                  params: { merchant_id: merchantId }, body: parseJson(t),
+                })).then(() => loadVideos())} />
+              <Field label="目标 video_id（更新单个视频）">
+                <TInput value={videoId} onChange={(e: any) => setVideoId(e.target.value)} placeholder="vid_…" />
+              </Field>
+              <ActionBlock title="更新视频（上/下架或替换标题）"
+                body={'{"listing_state": "listed", "title": "创作者手记 01（修订）"}'}
+                onRun={(t) => act("更新视频", () => call("bizVideoUpdate", {
+                  params: { merchant_id: merchantId, video_id: videoId }, body: parseJson(t),
+                })).then(() => loadVideos())} />
             </div>
           </Section>
         </>

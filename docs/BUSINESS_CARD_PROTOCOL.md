@@ -46,7 +46,7 @@ contract as the PAP envelope (`utils.AppSignatures` / `commerce.ed25519`).
 | --- | --- |
 | `schema` | Always `popopx.business.card.v1`. A card with any other schema fails verification. |
 | `card_id` | `bcard_` + 20 hex characters, unique per issue. |
-| `card_type` | One of the seven types below. Unknown types fail verification. |
+| `card_type` | One of the eight types below. Unknown types fail verification. |
 | `merchant` | Signed identity: service id, display name, and the signer key's fingerprint. A card from another key verifies under that key only. |
 | `fields` | Type-specific structured data. JSON scalars, lists and objects only; nesting is capped at 8 levels. |
 | `actions` | Closed list the client may offer. `action_id`s must be unique within a card. |
@@ -81,7 +81,7 @@ different message, not a formatting difference.
 
 A client MUST:
 
-1. Check `schema == "popopx.business.card.v1"` and `card_type` is one of the seven.
+1. Check `schema == "popopx.business.card.v1"` and `card_type` is one of the eight.
 2. Rebuild the canonical body without `signature`.
 3. Verify the Ed25519 signature with the merchant public key it trusts for that
    `service_id` (pinned at connect time via `fp=` in the connection URI).
@@ -92,7 +92,7 @@ A client MUST:
 implementation; the self-test pins tampered fields, a foreign key, and a missing
 schema as refusals.
 
-## The seven card types
+## The eight card types
 
 | `card_type` | Emitted for | Representative fields |
 | --- | --- | --- |
@@ -103,6 +103,7 @@ schema as refusals.
 | `quote_approval` | Quote and approval workflows | workflow id, amount, currency, note, decision state, expiry |
 | `ai_task_progress` | AI support tasks | task id, state (`proposed`…`completed`/`failed`/`cancelled`), progress, result summary |
 | `after_sales_ticket` | Ticket state changes | ticket id, kind, state, order reference, resolution |
+| `video_content` | Video channel listings, catalog feed entries and player cards | video id, title, description, cover URL, duration, entitlement requirement, `locked`, sealed media reference, relative `/h5/video/<id>?ticket=…` player URL |
 
 Fields are additive: a client must ignore unknown keys inside `fields` and continue
 to verify the whole body. Removing or renaming a key is a new card, not an edit.
@@ -178,12 +179,15 @@ merchant's help.
 
 ## Compatibility gates
 
-- `business.cards` self-test: all seven types sign and verify, tamper/foreign
+- `business.cards` self-test: all eight types sign and verify, tamper/foreign
   key/schema refusals, relative-endpoint and duplicate-action refusals, the digital
   external-payment guard.
 - `business.signing` self-test: hex/base64/bytes seed equivalence, signature
   tamper/truncation refusals, domain-separated HMAC derivation for pairwise ids and
   ERP keys.
+- `business.video_channel` self-test: video creation validation, sealed media
+  references, paid-video entitlement gating, H5 player tickets (expiry, scope and
+  tamper refusals) and the catalog/mine feed merges.
 - `gateway/tests/test_business_e2e.py`: every card served to a customer is verified
   with `verify_card` before the test proceeds, and every action endpoint is asserted
   to start with `/api/v1/business/`.
