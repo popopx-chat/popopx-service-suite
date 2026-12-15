@@ -189,6 +189,10 @@ var API = {
   storeBtcpayWallet:["GET", "/api/v1/store/admin/payment/btcpay/wallet"],
   storeBtcpayWalletSet:["PUT", "/api/v1/store/admin/payment/btcpay/wallet"],
   storeBtcpayInvoices:["GET", "/api/v1/store/admin/payment/btcpay/invoices"],
+  storeGatewayStatus:["GET", "/api/v1/store/admin/payment/gateway/status"],
+  storeGatewayTest:["POST", "/api/v1/store/admin/payment/gateway/test"],
+  storeGatewayRotate:["POST", "/api/v1/store/admin/payment/gateway/rotate"],
+  storeCryptoGatewayCallback:["POST", "/api/v1/store/payment/crypto-gateway/callback"],
   storeSummary:   ["GET", "/api/v1/store/admin/summary"],
 
   /* —— 平台账本（内部整数分记账） —— */
@@ -484,7 +488,8 @@ var LINKS = {
   home:     ["GET", "/"],
   setup:    ["GET", "/setup"],
   h5:       ["GET", "/h5/{article_id}"],
-  videoH5:  ["GET", "/h5/video/{video_id}"]
+  videoH5:  ["GET", "/h5/video/{video_id}"],
+  checkout: ["GET", "/checkout/{order_id}"]
 };
 
 window.POPOPX_TABLES = { LIMITS: LIMITS, API: API, LINKS: LINKS };

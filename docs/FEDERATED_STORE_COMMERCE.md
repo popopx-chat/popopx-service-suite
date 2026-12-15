@@ -74,6 +74,8 @@ Public (no credential — see the rationale comment above `PUBLIC_ROUTE_KEYS`):
 | `GET /api/v1/store/gift-cards/{card_id}` | card status for its current holder |
 | `GET /api/v1/store/notifications` | one-shot anonymous notifications (keyed by `pairwise_uid`) |
 | `POST /api/v1/store/payment/callback` | provider HMAC webhook |
+| `POST /api/v1/store/payment/crypto-gateway/callback` | self-hosted crypto gateway webhook (API key + timestamp + HMAC-SHA256) |
+| `GET /checkout/{order_id}` | script-free suite-hosted crypto checkout page (`H5_CSP`) |
 | `POST /api/v1/store/mcp` | JSON-RPC 2.0 tool surface |
 | `GET/POST /api/v1/directory/stores` | list / ingest signed summaries |
 | `GET /api/v1/directory/stores/{store_id}` | one listed store |
@@ -84,7 +86,9 @@ Admin (`admin_required`; root or scoped `pxa_…` with `core:store` /
 `GET/{order_id}`, `GET …/events`, `POST …/pay`, `…/fulfill`, `…/refund`,
 `…/cancel`, `…/address/reveal`; `POST …/checkin` (consume a one-time check-in
 credential); `GET …/gift-cards` (issuance ledger, issuer view); payment config
-`GET/PUT`; `GET …/summary`.
+`GET/PUT`; `GET …/summary`; the self-hosted crypto gateway pair `GET
+…/payment/gateway/status`, `POST …/payment/gateway/test` and `POST
+…/payment/gateway/rotate` (all root/scoped admin).
 Ledger: `GET /api/v1/ledger/summary`, `…/transactions`,
 `…/transactions/{txn_id}/entries`, `…/wallets`; `POST …/wallets`, `…/grants`
 (root-only).
@@ -172,6 +176,51 @@ the API key is vault-sealed and neither it nor the webhook secret is echoed.
 /api/v1/store/admin/payment/btcpay/invoices` proxy the saved store key to show
 the masked pubkey, the first three derived addresses, hot-swap the wallet and
 list the latest 20 sanitized invoices with relative checkout links.
+
+### Self-hosted crypto gateway (`selfhosted_crypto`)
+
+The white-label provider keeps one independent upstream instance per merchant on a
+loopback or isolated intranet address. `gateway_base_url` accepts only `http`/`https`
+URLs whose host is loopback, a private/link-local address, `localhost`,
+`host.docker.internal`, a `.local`/`.internal`/`.lan`/`.intranet`/`.home.arpa` name or a
+single-label intranet host; public addresses, userinfo, paths, queries, fragments and
+whitespace are refused with `invalid_gateway_base_url`, and a trailing slash is stripped.
+The API key and webhook verification key are sealed through the Vault (`vault2:`) and
+never echoed — `payment_config` returns `has_*` flags and masked previews, and a later
+save that leaves the key fields blank preserves the existing ciphertext. Rotation is a
+separate admin call (`POST …/payment/gateway/rotate`) that requires fresh credentials;
+historical paid orders keep their channels and invoices.
+
+Enabled assets come from `USDT-TRC20`, `USDT-POLYGON`, `BTC`, `LTC`, `USDT-ERC20`,
+`ETH`, `TRX` (`enabled_assets_json`); an unsupported or empty entry is
+`invalid_enabled_assets`. A quote for an enabled method returns
+`payment_channels: []` plus `payment_assets`; submitting the order asks the upstream node
+for one invoice per asset (`POST /api/v1/<coin>/payment_request` with the exact fiat
+amount and callback URL) and stores a `store_crypto_channels` row: coin, network,
+receiving address, exact `amount_crypto`, `payment_uri` (`tron:`, `ethereum:`,
+`bitcoin:`, `litecoin:`), expiry and a suite-hosted `/checkout/{order_id}` page served
+script-free under `H5_CSP` containing no upstream origin, key or brand. The order view
+exposes `payment_channels` and `checkout_url`; admin status reports per-coin neutral
+states — 节点就绪 / 区块同步中 / 节点离线 — with the last checked timestamp and recent
+invoices, and `test` returns connectivity, per-coin states and an invoice-capability
+probe. All upstream failures collapse into sanitized codes
+(`gateway_unavailable`, `gateway_auth_failed`, `gateway_request_failed`,
+`asset_unavailable`) and never echo an upstream error body. A cold-wallet sweep policy
+(destination and threshold) is stored locally and reported as `manual_node_setup`, since
+the upstream contract has no autopayout write.
+
+The public callback accepts `X-Shkeeper-Api-Key`, `X-Shkeeper-Timestamp` and
+`X-Shkeeper-Signature` (or the neutral `X-Gateway-*` aliases). It compares the API key in
+constant time against the Vault-decrypted credential, enforces a 300-second timestamp
+window, checks `HMAC-SHA256("<timestamp>." + raw body)` in constant time, and validates
+the coin, fiat currency, `paid` flag and paid amount against the stored channel.
+Duplicate callbacks answer `202` with `ignored: true` and never re-fulfil or re-notify;
+an already-paid order whose second coin channel reports paid is marked paid without a
+second settlement. Every decision appends only a sanitized reason code to
+`store_crypto_webhook_audit` (`bad_api_key`, `stale_timestamp`, `bad_signature`,
+`asset_mismatch`, `currency_mismatch`, `amount_mismatch`, `unpaid`, `unknown_invoice`,
+`ignored_unconfirmed`, `accepted`, `duplicate`) — never a key, signature, raw body or
+upstream traceback.
 
 ## 8. Booking
 
@@ -301,6 +350,15 @@ the ledger append-only triggers) with `PRAGMA foreign_keys=OFF`, and
 hashes cover column values only, so the chain survives the rebuild untouched.
 Existing rows are preserved; `PRAGMA user_version=10`.
 
+Later versions: v11–v14 add the suite, business, consent/revoked-reason and embedded-node
+objects; v15 rebuilds `store_payment_config` for `direct_address` + BTCPay columns; v16
+adds the video channel; **v17** adds `store_crypto_channels` (unique `external_id` and
+`(order_id, asset)`) and `store_crypto_webhook_audit` (sanitized reason codes only), and
+widens the `store_payment_config` provider CHECK to `selfhosted_crypto` with
+`gateway_base_url`, `gateway_api_key_sealed`, `gateway_webhook_secret_sealed`,
+`enabled_assets_json`, `gateway_status_json`, `gateway_checked_at_ms` and
+`gateway_sweep_json`. The v16→v17 migration is idempotent and keeps legacy rows.
+
 ## 13. Refusal table
 
 | Code | HTTP | When |
@@ -339,6 +397,20 @@ Phase 2.5 additions:
 | `gift_card_signature_invalid` / `gift_card_not_claimable` / `gift_card_expired` / `gift_card_revoked` / `gift_card_not_claimed` | 409 | card state refusals |
 | `gift_card_insufficient` / `gift_card_depleted` / `gift_card_balance_overflow` / `gift_card_redeem_required` / `gift_card_amount_mismatch` / `gift_card_order_reused` / `gift_card_balance_outstanding` | 409 | balance and restore invariants |
 | `invalid_amount` | 400 | non-integer or out-of-range minor amount |
+
+Self-hosted crypto gateway additions:
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `invalid_gateway_base_url` | 400 | base URL not a safe loopback/intranet HTTP(S) origin |
+| `weak_gateway_api_key` / `weak_gateway_webhook_secret` | 400 | credential below minimum length |
+| `invalid_enabled_assets` / `invalid_sweep_threshold` | 400 | unsupported asset or bad sweep threshold |
+| `credentials_required` / `gateway_not_configured` | 400 / 409 | rotation without fresh credentials / gateway not set up |
+| `gateway_unavailable` / `gateway_auth_failed` / `gateway_request_failed` / `asset_unavailable` | 502 / 502 / 502 / 409 | sanitized upstream failures |
+| `invalid_api_key` / `invalid_timestamp` / `invalid_signature` | 401 | callback authentication failures |
+| `unknown_invoice` | 404 | callback matches no active channel |
+| `asset_mismatch` / `currency_mismatch` / `amount_mismatch` | 400 | callback claims disagree with the channel |
+| `payment_not_complete` | 409 | callback reports unpaid |
 
 ## 14. Threat notes
 
@@ -390,8 +462,17 @@ Phase 2.5 additions:
   `cryptography` wheel / 12 without), `commerce.storefront` 24,
   `commerce.trading` 35, `commerce.booking` 27, `commerce.giftcards` 18,
   `commerce.directory` 6, `commerce.mcp` 12.
-- The full suite counts live in `README.md` and are re-measured by CI; at
-  delivery: 3951 checks / 53 groups wheeled, 3669 / 50 wheel-less, pytest 293.
+- `gateway/tests/test_shkeeper_gateway.py` (5 cases, 2026-12-15) covers config
+  validation/sealing/masking/rotation, the v16→v17 migration, multi-coin
+  quote/order `payment_channels` over an injected transport with the CSP checkout shell,
+  the webhook rejection matrix and idempotent settlement with sanitized audit rows,
+  admin auth boundaries, and zero upstream-brand leakage in the built console and API.
+- Self-test additions: `commerce.shkeeper_adapter` 22 on both tiers. The full suite
+  counts live in `README.md` and are re-measured by CI; at the 2026-12-15 merge:
+  **4849 checks / 83 groups wheeled, 4567 / 80 wheel-less (3 named SKIPPED), pytest
+  414 passed**, 314 declared routes (384 total, 71 public), schema v17.
 - Not measured here: live provider settlement against a real merchant account,
   and browser-clicked console flows for the store panel (covered by the console
-  drift gate, not by a browser session in this delivery).
+  drift gate, not by a browser session in this delivery). The self-hosted crypto
+  gateway integration is verified over HTTP with an injected upstream transport, not
+  against a live upstream node, and its wizard/dashboard has not had a browser UI pass.

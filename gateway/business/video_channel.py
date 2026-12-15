@@ -666,8 +666,10 @@ def self_test() -> List[str]:
         check("the_player_context_rechecks_consent_and_returns_the_video",
               context["video"]["video_id"] == free["video_id"]
               and context["pairwise_connection_id"] == pair)
+        ticket_head, ticket_sig = ticket.rsplit(".", 1)
+        tampered_ticket = ticket_head + "." + ("A" if ticket_sig[0] != "A" else "B") + ticket_sig[1:]
         refuses("a_tampered_player_ticket_is_refused", "player_ticket_invalid",
-                lambda: service.player_context(free["video_id"], ticket[:-2] + "aa"))
+                lambda: service.player_context(free["video_id"], tampered_ticket))
         refuses("a_ticket_for_another_video_is_refused", "player_ticket_scope_mismatch",
                 lambda: service.player_context(paid["video_id"], ticket))
         clock["now"] += PLAYER_TICKET_TTL_MS + 1

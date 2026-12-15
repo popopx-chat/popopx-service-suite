@@ -203,6 +203,7 @@ from connectors import payment_adapter as payment_connector
 from commerce import btcpay as store_btcpay
 from commerce import directory as store_directory
 from commerce import mcp as store_mcp
+from commerce import shkeeper_adapter as store_shkeeper
 from commerce import storefront as storefront_engine
 from commerce import trading as store_trading
 from commerce.errors import StoreError
@@ -3458,8 +3459,11 @@ class Gateway:
         self.storefront = storefront_engine.Storefront(
             self.db, config, vault=vault_for(config.vault_key, config.vault_keys_old)
         )
+        self.crypto_gateway = store_shkeeper.CryptoGatewayService(
+            self.storefront, config)
         self.trading = store_trading.TradingEngine(
-            self.db, config, self.storefront, ledger=self.platform_ledger
+            self.db, config, self.storefront, ledger=self.platform_ledger,
+            gateway=self.crypto_gateway,
         )
         self.btcpay = store_btcpay.BtcPayService(self.storefront, config)
         self.directory = store_directory.DirectoryService(self.db)
@@ -4271,6 +4275,119 @@ def _h5_video_shell(video_id: str, title: str, *, merchant_name: str = "",
     ) % (html_escape(title), html_escape(title), html_escape(video_id), body_html)
 
 
+def _checkout_shell(view: Optional[Dict[str, Any]], *, order_id: str = "",
+                   error: str = "") -> str:
+    """Suite-hosted settlement page for a self-hosted crypto gateway order.
+
+    Script-free and dependency-free under the same strict CSP as the H5 shells:
+    it renders only the buyer-facing invoice facts (receiving address, exact
+    crypto amount, payment URI and expiry) from the suite's own database. The
+    underlying gateway origin, credentials and callback secret never enter the
+    page, and no external asset is requested.
+    """
+    title = "订单结算"
+    if error or not view:
+        notice = (
+            "<p class=err>无法显示该订单结算信息（%s）。请返回店铺会话查看订单状态。</p>"
+            % html_escape(error or "order_not_found")
+        )
+        body_html = notice
+        meta = "POPOPX 自托管链上收款 · %s" % html_escape(order_id)
+    else:
+        status_labels = {
+            "authorized": "等待付款", "paid": "支付已确认", "executing": "处理中",
+            "fulfilled": "已完成", "refunded": "已退款", "cancelled": "已取消",
+            "pending": "待处理",
+        }
+        channel_labels = {
+            "pending": "待确认", "paid": "已收款", "expired": "已过期",
+            "cancelled": "已取消",
+        }
+        try:
+            total = int(view.get("total_minor") or 0)
+            total_text = "%d.%02d %s" % (
+                total // 100, total % 100, str(view.get("currency") or ""))
+        except (TypeError, ValueError):
+            total_text = str(view.get("currency") or "")
+        parts = []
+        if view.get("store_name"):
+            parts.append("<p>店铺：%s</p>" % html_escape(view["store_name"]))
+        parts.append("<p>订单号：%s</p>" % html_escape(view.get("order_id") or ""))
+        parts.append("<p>商品：%s × %s</p>" % (
+            html_escape(view.get("sku") or ""), html_escape(view.get("quantity") or 0)))
+        parts.append("<p>应付金额：%s</p>" % html_escape(total_text))
+        order_status = str(view.get("status") or "")
+        parts.append("<p>订单状态：%s</p>" % html_escape(
+            status_labels.get(order_status, order_status)))
+        channels = view.get("payment_channels") if isinstance(
+            view.get("payment_channels"), list) else []
+        if channels:
+            parts.append("<h2 style=\"font-size:16px;margin:22px 0 10px\">选择币种并付款</h2>")
+        for channel in channels:
+            if not isinstance(channel, dict):
+                continue
+            cstatus = str(channel.get("status") or "")
+            block = [
+                "<p><strong>%s</strong>（%s）· %s</p>" % (
+                    html_escape(channel.get("asset") or ""),
+                    html_escape(channel.get("network") or ""),
+                    html_escape(channel_labels.get(cstatus, cstatus)),
+                ),
+                "<p>精确金额：%s %s</p>" % (
+                    html_escape(channel.get("amount_crypto") or ""),
+                    html_escape(channel.get("coin") or ""),
+                ),
+                "<p>折合法币：%s %s</p>" % (
+                    html_escape(channel.get("amount_fiat") or ""),
+                    html_escape(channel.get("currency") or ""),
+                ),
+                "<p class=meta>收款地址</p><pre>%s</pre>" % html_escape(
+                    channel.get("address") or ""),
+                "<p class=meta>支付 URI</p><pre>%s</pre>" % html_escape(
+                    channel.get("payment_uri") or ""),
+            ]
+            try:
+                exp = int(channel.get("expires_at_ms") or 0)
+            except (TypeError, ValueError):
+                exp = 0
+            if exp > 0:
+                block.append("<p class=meta>有效期至 %s UTC</p>" % html_escape(
+                    time.strftime("%Y-%m-%d %H:%M", time.gmtime(exp / 1000))))
+            if cstatus == "pending" and channel.get("paid_amount_crypto"):
+                block.append("<p>已收到：%s %s</p>" % (
+                    html_escape(channel.get("paid_amount_crypto")),
+                    html_escape(channel.get("coin") or ""),
+                ))
+            parts.append("<section style=\"padding:12px 0;border-top:1px solid #e4e6eb\">"
+                         + "".join(block) + "</section>")
+        if not channels:
+            parts.append("<p>该订单暂无可用收款渠道。</p>")
+        parts.append(
+            "<footer>请严格按精确金额与对应币种/网络付款；支付完成后请返回店铺会话查看订单状态。"
+            "本页不加载任何外部脚本或资源。</footer>")
+        body_html = "".join(parts)
+        meta = "POPOPX 自托管链上收款 · %s" % html_escape(view.get("order_id") or "")
+    return (
+        "<!doctype html><html lang=zh-Hans><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>%s</title><style>"
+        ":root{color-scheme:light dark}body{margin:0;padding:20px 18px 48px;"
+        "font:16px/1.65 -apple-system,BlinkMacSystemFont,\"PingFang SC\",sans-serif;"
+        "color:#15171a;background:#fbfbfd;max-width:34rem}"
+        "h1{font-size:20px;line-height:1.35;margin:0 0 6px}"
+        ".meta{font-size:12px;color:#8a8f98;letter-spacing:.02em;margin-bottom:8px}"
+        "p{margin:0 0 10px}pre{white-space:pre-wrap;word-break:break-all;"
+        "padding:12px 14px;border-radius:10px;background:#f1f2f5;font-size:12px;margin:0 0 10px}"
+        ".err{padding:12px 14px;border-radius:10px;background:#fff2f0;"
+        "color:#8c1d18;font-size:14px}footer{margin-top:32px;font-size:12px;color:#8a8f98}"
+        "@media(prefers-color-scheme:dark){body{background:#0e0f12;color:#e8e9ec}"
+        "pre{background:#1a1c20}.err{background:#2a1517;color:#ffb4ab}"
+        ".meta,footer{color:#7d828b}}"
+        "</style></head><body><h1>%s</h1><div class=meta>%s</div>%s"
+        "</body></html>"
+    ) % (html_escape(title), html_escape(title), meta, body_html)
+
+
 def qr_svg_for_link(link: str) -> str:
     """Render one opaque invite link as an SVG QR code.
 
@@ -4313,6 +4430,8 @@ def store_progress_text(kind: str, order: Dict[str, Any], *, gift_card: bool = F
     if kind == "paid":
         return ("店铺订单 %s 支付已确认（%s），商家将尽快处理。" % (order_id, formatted)
                 if formatted else "店铺订单 %s 支付已确认，商家将尽快处理。" % order_id)
+    if kind == "crypto_payment":
+        return "店铺订单 %s 已创建，请打开订单结算页完成链上付款。" % order_id
     if kind == "fulfilled":
         if gift_card:
             return ("店铺订单 %s 已交付：礼品卡已发放，兑换密钥请在本店铺的"
@@ -5080,6 +5199,21 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             media_ref=str(context["media_access_ref"]),
             description=str(video["description"]),
             ticket_expires_at_ms=int(context["ticket_expires_at_ms"])))
+
+    @app.get("/checkout/{order_id}", include_in_schema=False)
+    async def checkout_page(order_id: str) -> Any:
+        """Suite-hosted settlement page: script-free HTML, no gateway origin/secrets."""
+        def checkout_response(content: str, status_code: int = 200) -> Any:
+            response = HTMLResponse(content, status_code=status_code)
+            response.headers["Content-Security-Policy"] = H5_CSP
+            return response
+
+        try:
+            view = gw.trading.checkout_view(order_id)
+        except StoreError as exc:
+            return checkout_response(
+                _checkout_shell(None, order_id=order_id, error=exc.code), exc.status)
+        return checkout_response(_checkout_shell(view))
 
     # ── status and node ─────────────────────────────────────────────────────
 
@@ -6677,6 +6811,8 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         result = gw.trading.submit_order(body)
         if result.get("created") and result["order"].get("payment_instructions"):
             await gw.push_store_progress("direct_payment", result["order"])
+        elif result.get("created") and result["order"].get("payment_channels"):
+            await gw.push_store_progress("crypto_payment", result["order"])
         return {"ok": True, **result}
 
     @app.get("/api/v1/store/orders/{order_id}")
@@ -6756,6 +6892,28 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             request.headers.get("X-Popopx-Signature", ""),
             btcpay_signature=request.headers.get("BTCPay-Sig", ""),
         )}
+
+    @app.post("/api/v1/store/payment/crypto-gateway/callback")
+    async def store_crypto_gateway_callback(request: Request) -> JSONResponse:
+        """Self-hosted crypto gateway settlement event: API key + timestamp HMAC.
+
+        The gateway retries until it receives HTTP 202, so accepted and duplicate
+        events both answer 202; only verification failures leave that envelope.
+        """
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        result = gw.trading.handle_crypto_gateway_callback(
+            raw,
+            api_key_header=(request.headers.get("X-Shkeeper-Api-Key")
+                            or request.headers.get("X-Gateway-Api-Key") or ""),
+            timestamp_header=(request.headers.get("X-Shkeeper-Timestamp")
+                              or request.headers.get("X-Gateway-Timestamp") or ""),
+            signature_header=(request.headers.get("X-Shkeeper-Signature")
+                              or request.headers.get("X-Gateway-Signature") or ""),
+        )
+        if (not result.get("ignored") and isinstance(result.get("order"), dict)
+                and result["order"].get("status") == "paid"):
+            await gw.push_store_progress("paid", result["order"])
+        return JSONResponse(status_code=202, content={"ok": True, **result})
 
     @app.post("/api/v1/store/mcp")
     async def store_mcp_endpoint(request: Request) -> Dict[str, Any]:
@@ -6949,6 +7107,42 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def store_admin_btcpay_invoices(request: Request) -> Dict[str, Any]:
         admin_required(request)
         return {"ok": True, "invoices": gw.btcpay.invoices()}
+
+    @app.get("/api/v1/store/admin/payment/gateway/status")
+    async def store_admin_gateway_status(request: Request) -> Dict[str, Any]:
+        """Per-coin node health plus the recent self-hosted crypto invoice stream."""
+        admin_required(request)
+        query = dict(request.query_params)
+        health = gw.crypto_gateway.health()
+        config = gw.storefront.payment_config()
+        return {
+            "ok": True,
+            "gateway": {
+                **health,
+                "api_key_set": bool(config.get("gateway_api_key_set")),
+                "webhook_secret_set": bool(config.get("gateway_webhook_secret_set")),
+                "enabled_assets": config.get("gateway_enabled_assets") or [],
+                "sweep": config.get("gateway_sweep") or {},
+                "webhook_path": store_shkeeper.CRYPTO_CALLBACK_PATH,
+                "sweep_capability": gw.crypto_gateway.sweep_capability(),
+                "checked_at_ms": int(config.get("gateway_checked_at_ms") or 0),
+            },
+            "invoices": gw.trading.crypto_invoices(
+                limit=clamp_limit(query.get("limit"), 20, 100)),
+        }
+
+    @app.post("/api/v1/store/admin/payment/gateway/test")
+    async def store_admin_gateway_test(request: Request) -> Dict[str, Any]:
+        """One-click connectivity, per-coin sync and test-invoice capability check."""
+        admin_required(request)
+        return {"ok": True, "test": gw.crypto_gateway.test_connection()}
+
+    @app.post("/api/v1/store/admin/payment/gateway/rotate")
+    async def store_admin_gateway_rotate(request: Request) -> Dict[str, Any]:
+        """Rotate gateway credentials without touching historical orders/invoices."""
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "payment": gw.storefront.rotate_gateway_credentials(body)}
 
     @app.get("/api/v1/store/admin/summary")
     async def store_admin_summary(request: Request) -> Dict[str, Any]:
@@ -8413,6 +8607,8 @@ PUBLIC_ROUTE_KEYS = frozenset(
         ("POST", "/api/v1/store/orders/{order_id}/pay-gift-card"),
         ("GET", "/api/v1/store/notifications"),
         ("POST", "/api/v1/store/payment/callback"),
+        ("POST", "/api/v1/store/payment/crypto-gateway/callback"),
+        ("GET", "/checkout/{order_id}"),
         ("POST", "/api/v1/store/mcp"),
         ("GET", "/api/v1/directory/stores"),
         ("GET", "/api/v1/directory/stores/{store_id}"),
@@ -8697,7 +8893,8 @@ def plugin_route_paths() -> Dict[str, List[str]]:
 #: agree — an exemption list that can only be widened is not a check.
 CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /setup",
                                             "GET /h5/{article_id}",
-                                            "GET /h5/video/{video_id}")
+                                            "GET /h5/video/{video_id}",
+                                            "GET /checkout/{order_id}")
 
 #: Two decorators, one handler: the alert list is registered at both
 #: `/api/v1/plugins/alerts` and `/api/v1/plugins/alerts/` (see
@@ -11292,6 +11489,7 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "connectors.docs_adapter",
     "commerce.ed25519",
     "commerce.storefront",
+    "commerce.shkeeper_adapter",
     "commerce.btcpay",
     "commerce.trading",
     "commerce.booking",

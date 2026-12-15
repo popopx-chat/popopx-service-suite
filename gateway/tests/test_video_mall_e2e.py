@@ -417,7 +417,8 @@ def test_video_channel_create_feed_paid_unlock_and_h5_player(video_gateway):
     assert "xftp://" not in h5.text
 
     ticket = parse_qs(urlsplit(opened["player_url"]).query)["ticket"][0]
-    tampered = ticket[:-1] + ("A" if ticket[-1] != "A" else "B")
+    ticket_head, ticket_sig = ticket.rsplit(".", 1)
+    tampered = ticket_head + "." + ("A" if ticket_sig[0] != "A" else "B") + ticket_sig[1:]
     bad = client.get("/h5/video/%s" % free["video_id"],
                      params={"ticket": tampered})
     assert bad.status_code == 401 and "player_ticket_invalid" in bad.text
@@ -897,9 +898,9 @@ def test_schema_v16_migrates_a_v15_database_without_loss(tmp_path):
 
     migrated = Database(path)
     try:
-        assert SCHEMA_VERSION == 16
+        assert SCHEMA_VERSION == 17
         assert migrated.connection().execute(
-            "PRAGMA user_version").fetchone()[0] == 16
+            "PRAGMA user_version").fetchone()[0] == 17
         row = migrated.query_one(
             "SELECT * FROM broadcast_campaigns WHERE campaign_id = 'bc_legacy'")
         assert row["title"] == "旧活动" and row["body_text"] == "旧文案"
