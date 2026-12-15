@@ -133,13 +133,23 @@ class CommerceAdapter:
         *,
         service_id: str = "",
         webhook_secret: str = "",
+        secret_provider: Optional[Callable[[], str]] = None,
         now_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self.db = db
         self.gate = gate
         self.service_id = clean_text(service_id, 64)
-        self.webhook_secret = str(webhook_secret or "")
+        self._webhook_secret_static = str(webhook_secret or "")
+        self._secret_provider = secret_provider
         self.now_fn = now_fn or (lambda: int(time.time() * 1000))
+
+    @property
+    def webhook_secret(self) -> str:
+        """The effective provider secret: vault-backed when wired, otherwise the
+        mount-time value. An unreadable vault row yields "", failing closed."""
+        if self._secret_provider is not None:
+            return str(self._secret_provider() or "")
+        return self._webhook_secret_static
 
     # ── SKUs ────────────────────────────────────────────────────────────────
     def upsert_sku(self, raw: Mapping[str, Any], *, now_ms_value: Optional[int] = None) -> Dict[str, Any]:

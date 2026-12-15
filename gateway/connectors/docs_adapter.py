@@ -173,17 +173,29 @@ class DocsAdapter:
         db: Any,
         *,
         allowed_domains: Sequence[str] = (),
+        domains_provider: Optional[Callable[[], Sequence[str]]] = None,
         vault: Optional[SecretBox] = None,
         fetcher: Optional[Fetcher] = None,
         menu_sink: Optional[Callable[[Sequence[Mapping[str, Any]]], Any]] = None,
         now_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self.db = db
-        self.allowed_domains = tuple(str(host).strip().lower() for host in allowed_domains if str(host).strip())
+        self._static_domains = tuple(str(host).strip().lower() for host in allowed_domains if str(host).strip())
+        self._domains_provider = domains_provider
         self.vault = vault if vault is not None else vault_for("")
         self.fetcher: Fetcher = fetcher or _default_fetch
         self.menu_sink = menu_sink
         self.now_fn = now_fn or (lambda: int(time.time() * 1000))
+
+    @property
+    def allowed_domains(self) -> Tuple[str, ...]:
+        """The effective exact-host allowlist: vault-backed when wired. An empty
+        result refuses every receiver instead of allowing every host."""
+        if self._domains_provider is not None:
+            return tuple(
+                str(host).strip().lower() for host in (self._domains_provider() or ()) if str(host).strip()
+            )
+        return self._static_domains
 
     # ── receivers ───────────────────────────────────────────────────────────
     def register(

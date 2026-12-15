@@ -1,5 +1,10 @@
 # 最终发布就绪审查报告
 
+> **2026-12-08 状态补注：D1 已由项目所有者签署（`SIGNED_BY_OWNER` @ `5aa8308`），
+> PR #3/#2 已合并。** 本报告的 `BLOCKED_PENDING_D1_SIGNATURE` 是签署前历史结论；
+> 当前发布门禁见 `docs/audit/V1.2.0_RELEASE_GATE_INVENTORY.md`，签署一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
+
 - 日期：2026-12-08
 - 仓库：`popopx-chat/popopx-service-suite`
 - 本轮范围：PR #3 治理审查、严格分支保护、RC 合并、PR #2 真实 PR CI、正式审查、获批预发执行前置核验

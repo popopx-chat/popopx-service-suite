@@ -1,0 +1,158 @@
+# Copyright (c) 2026 POPOPX (popopx.chat)
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Attach the signed update metadata to a release that already exists.
+#
+# This workflow never creates a tag or a release — it runs *after* publication
+# (or on manual dispatch for an existing tag) and uploads:
+#
+#   release-manifest.json       what `popopx-suite update` fetches and verifies
+#   release-manifest.json.sig   detached Ed25519 signature over those raw bytes
+#   SHA256SUMS                  the same digests, for eyeball-and-shasum checks
+#   popopx-service-suite-<v>.tar.gz   the update artifact itself
+#
+# The signing key is the POPOPX_RELEASE_SIGNING_KEY secret (the one-line key
+# file produced by `python3 official_tools/sign_release_manifest.py keygen`).
+# When the secret is absent the job does not pretend: it marks the release
+# SIGNED=false in the summary and uploads the manifest without a .sig, so
+# updating nodes verify-fail (fail closed) instead of trusting bytes.
+name: Release manifest
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to attach the manifest to (e.g. v1.3.0)"
+        required: true
+        type: string
+      security_patch:
+        description: "Mark this release as a security patch (auto-applied by security_only nodes)"
+        required: false
+        default: false
+        type: boolean
+      min_schema_version:
+        description: "Database schema floor ('auto' reads SCHEMA_VERSION at the tag)"
+        required: false
+        default: "auto"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-manifest-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  manifest:
+    name: sign and attach release-manifest.json
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      SECURITY_PATCH: ${{ inputs.security_patch || false }}
+      MIN_SCHEMA: ${{ inputs.min_schema_version || 'auto' }}
+    steps:
+      - name: Validate the tag and prove the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH; refusing to sign anything"
+            exit 1
+          fi
+          # This workflow attaches assets to an existing release; it must never
+          # be the thing that creates one.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null || {
+            echo "::error::release '$TAG' does not exist; publish it first (this workflow never creates releases)"
+            exit 1
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build the update artifact (tree layout the updater installs)
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          ASSET="popopx-service-suite-${VERSION}.tar.gz"
+          mkdir -p dist
+          # The archive root is the install tree itself: gateway/ ends up at the
+          # top so the updater can read gateway/app/__init__.py and rename the
+          # tree into place. Excludes match what an install must never contain.
+          tar --exclude=.git --exclude=.github --exclude=node_modules \
+              --exclude=__pycache__ --exclude='*.pyc' --exclude=.venv \
+              --exclude=.env --exclude=1207upprompt.md --exclude=dist \
+              -czf "dist/${ASSET}" .
+          echo "ASSET=${ASSET}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          ls -l "dist/${ASSET}"
+
+      - name: Build the unsigned manifest
+        run: |
+          set -euo pipefail
+          ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET}"
+          EXTRA=()
+          if [ "${SECURITY_PATCH}" = "true" ]; then EXTRA+=(--security-patch); fi
+          python3 official_tools/sign_release_manifest.py build \
+            --version "$VERSION" --tag "$TAG" \
+            --commit-sha "$(git rev-parse HEAD)" \
+            --min-schema-version "$MIN_SCHEMA" \
+            --artifact "dist/${ASSET}" --url "$ASSET_URL" \
+            --out release-manifest.json "${EXTRA[@]}"
+
+      - name: Sign with POPOPX_RELEASE_SIGNING_KEY
+        env:
+          SIGNING_KEY: ${{ secrets.POPOPX_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "SIGNED=false" >> "$GITHUB_ENV"
+            echo "::warning::POPOPX_RELEASE_SIGNING_KEY is not set — uploading an UNSIGNED manifest; updating nodes will refuse it (signature_invalid is the fail-closed outcome)"
+          else
+            printf '%s\n' "$SIGNING_KEY" | python3 official_tools/sign_release_manifest.py sign \
+              --key-stdin --manifest release-manifest.json
+            # Verify against the key the updater itself ships (built-in default).
+            python3 official_tools/sign_release_manifest.py verify \
+              --manifest release-manifest.json \
+              --signature release-manifest.json.sig
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          sha256sum "dist/${ASSET}" release-manifest.json > SHA256SUMS
+          if [ -f release-manifest.json.sig ]; then
+            sha256sum release-manifest.json.sig >> SHA256SUMS
+          fi
+          cat SHA256SUMS
+
+      - name: Attach the assets to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FILES=("dist/${ASSET}" release-manifest.json SHA256SUMS)
+          if [ -f release-manifest.json.sig ]; then FILES+=(release-manifest.json.sig); fi
+          gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Release manifest for ${TAG}"
+            echo ""
+            echo "- SIGNED: ${SIGNED:-false}"
+            echo "- artifact: ${ASSET} ($(stat -c%s "dist/${ASSET}") bytes)"
+            echo "- manifest: $(sha256sum release-manifest.json | cut -d' ' -f1)"
+            if [ "${SIGNED:-false}" != "true" ]; then
+              echo ""
+              echo "> **UNSIGNED** — the signing secret was absent. Updating nodes refuse"
+              echo "> unsigned manifests by design. Re-run this workflow with the secret"
+              echo "> present to attach a valid signature."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

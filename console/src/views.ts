@@ -22,7 +22,13 @@ import { OutboxPanel } from "./panels/outbox";
 import { CallbacksPanel } from "./panels/callbacks";
 import { TokensPanel } from "./panels/tokens";
 import { SettingsPanel } from "./panels/settings";
+import { RuntimeConfigPanel } from "./panels/runtimeConfig";
 import { DiagnosticsPanel } from "./panels/diagnostics";
+import { PapPanel } from "./panels/pap";
+import { StorePanel } from "./panels/storeNode";
+import { SuitePanel } from "./panels/suite";
+import { BusinessPanel } from "./panels/business";
+import { ChatAutoPanel } from "./panels/chatAuto";
 
 export const VIEWS: Record<string, PanelComponent> = {
   overview: Overview,
@@ -47,5 +53,11 @@ export const VIEWS: Record<string, PanelComponent> = {
   callbacks: CallbacksPanel,
   tokens: TokensPanel,
   settings: SettingsPanel,
+  runtimeConfig: RuntimeConfigPanel,
   diagnostics: DiagnosticsPanel,
+  pap: PapPanel,
+  store: StorePanel,
+  suite: SuitePanel,
+  business: BusinessPanel,
+  chatAuto: ChatAutoPanel,
 };

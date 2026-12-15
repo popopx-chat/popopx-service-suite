@@ -27,7 +27,9 @@ import stat
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
+
+from app.bootstrap import ZeroConfigError, resolve_zero_config
 
 __all__ = [
     "Config",
@@ -37,6 +39,13 @@ __all__ = [
 ]
 
 _ENV_PREFIX = "POPOPX_"
+
+#: Bare node-environment names the gateway also reads, so an operator's existing
+#: ``/etc/default/popopx-node`` spelling works unchanged.  They deliberately do
+#: not take the ``POPOPX_`` prefix: an explicitly empty value tells the gateway
+#: to leave that protocol alone instead of letting the encrypted vault override
+#: an operator's decision.
+_NODE_POOL_ENV_KEYS = ("NODE_SMP_SERVERS", "NODE_XFTP_SERVERS")
 
 #: Shortest :envvar:`POPOPX_H5_SERVER_SECRET` that is worth booting with.
 #: The SSO plugin refuses to mint a credential from its pairwise-session fallback
@@ -430,6 +439,52 @@ def _as_ed25519_public_key(source: Dict[str, str], key: str) -> Optional[bytes]:
     )
 
 
+def _as_ed25519_public_key_text(source: Dict[str, str], key: str) -> str:
+    """A 32-byte Ed25519 public key kept as text for the updater to parse.
+
+    Unlike :func:`_as_ed25519_public_key` this accepts the URL-safe, unpadded
+    spelling that ``commerce.ed25519.b64encode`` (and therefore the release
+    tooling) emits, because the operator copies the key out of that tool's
+    output. The value is validated here so a typo refuses boot instead of
+    surfacing on the first update check.
+    """
+    raw = _as_str(source, key)
+    if not raw:
+        return ""
+    candidate = "".join(raw.split())
+    padded = candidate + "=" * (-len(candidate) % 4)
+    readings: List[bytes] = []
+    for decoder in (
+        lambda text: base64.b64decode(text, validate=True),
+        lambda text: base64.b64decode(text, altchars=b"-_", validate=True),
+    ):
+        try:
+            readings.append(decoder(padded.encode("ascii")))
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            pass
+    if len(candidate) % 2 == 0:
+        try:
+            readings.append(bytes.fromhex(candidate))
+        except ValueError:
+            pass
+    if any(len(decoded) == 32 for decoded in readings):
+        return raw
+    raise ConfigError(
+        "%s must decode to a 32-byte Ed25519 public key "
+        "(44 base64 or 64 hex characters)" % key
+    )
+
+
+_UPDATE_MODES = ("manual", "security_only", "auto")
+
+
+def _as_update_mode(source: Dict[str, str], key: str, default: str) -> str:
+    value = _as_str(source, key, default).lower()
+    if value not in _UPDATE_MODES:
+        raise ConfigError("%s must be one of %s" % (key, "|".join(_UPDATE_MODES)))
+    return value
+
+
 def _as_port(source: Dict[str, str], key: str, default: int) -> int:
     return _as_int(source, key, default, minimum=1, maximum=65535)
 
@@ -601,6 +656,10 @@ class Config:
     gateway_host: str
     gateway_port: int
     public_base_url: str
+    #: Origin published as ``&gateway=`` on merchant connect URIs. Missing
+    #: follows ``public_base_url``; ``off``/``none`` switches the parameter
+    #: off; an http(s) URL overrides it (trailing slashes trimmed).
+    business_gateway_url: Optional[str]
     admin_token: str
     h5_server_secret: str
     #: V2 anti-replay rollout lever: when true, `/h5` refuses a signature with
@@ -640,8 +699,122 @@ class Config:
     connector_allowed_domains: List[str]
     payment_webhook_secret: str
     commerce_webhook_secret: str
+    #: Bare ``NODE_SMP_SERVERS`` / ``NODE_XFTP_SERVERS``. An explicit non-empty
+    #: value overrides the encrypted vault; an explicit empty value means "the
+    #: gateway does not manage this protocol"; an invalid value refuses boot.
+    node_smp_servers: str
+    node_xftp_servers: str
+    #: PAP delivery may dial loopback/RFC1918 endpoints (a self-hosted LAN
+    #: agent). Metadata/link-local stays refused either way; off by default.
+    pap_allow_private_endpoints: bool
+    #: HMAC key for ``pxca1.`` compute approval tokens. Empty derives the key
+    #: from the admin token, so approvals survive restarts and multiple workers.
+    compute_approval_key: str
+    #: Store-node billing. When true, store orders move the caller's quota
+    #: wallet through the double-entry ledger (reserve → capture → refund).
+    #: Off is the shipped voucher-compatible mode: orders settle on the
+    #: configured payment adapter and no ledger row is written.
+    commercial_billing: bool
+    #: Lifetime of a signed store quote. After it passes, order submission is
+    #: refused with ``quote_expired`` and the quote can never be redeemed.
+    store_quote_ttl_seconds: int
+    #: HMAC key for ``pxst1.`` store approval tokens. Empty derives the key
+    #: from the admin token, like ``compute_approval_key``.
+    store_approval_key: str
+    #: How long a booking slot hold stays valid before lazy recycling frees it.
+    store_booking_hold_seconds: int
+    #: Default lifetime of an issued gift card, in days.
+    store_gift_card_ttl_days: int
+    #: Service Suite 2.0 channel master secret. Identity, session and epoch
+    #: keys are HKDF-derived from it; empty derives it from the admin token so
+    #: channels survive a restart without a new env key being minted.
+    suite_channel_secret: str
+    #: Seed material for the ``popopx.service.credential.v1`` signer. The
+    #: Ed25519 seed is sha256 of this value; empty derives it from the admin
+    #: token, so issued credentials stay verifiable across restarts.
+    suite_credential_secret: str
+    #: Platform fee withheld from metered settlement, in basis points.
+    suite_platform_fee_bps: int
+    #: How long a failed payment keeps a subscription recoverable before it is
+    #: suspended: past_due -> grace_period -> suspended each wait this long.
+    suite_subscription_grace_hours: int
+    #: HMAC-SHA256 key for ``POST /api/v1/suite/webhooks/payment``. Empty means
+    #: the webhook refuses with 503 ``webhook_unconfigured`` — a payment door
+    #: with no key cannot tell a merchant callback from a forgery.
+    suite_payment_webhook_secret: str
+    #: Signed-update channel (``gateway/updater``, docs/UPDATE_PROTOCOL.md).
+    #: Empty ``update_manifest_url`` disables the updater: every action refuses
+    #: with ``update_disabled`` instead of guessing a release source. The
+    #: manifest and its detached signature are fetched from this URL; the
+    #: artifact URL inside must be reachable from this host too (self-hosted
+    #: mirrors may be plain http — integrity comes from the signature, and the
+    #: monotonic version floor refuses replays).
+    update_manifest_url: str
+    #: Verifying key for the manifest, raw text (base64 — URL-safe accepted —
+    #: or hex). Empty selects the built-in official key.
+    update_public_key: str
+    #: ``manual`` (default): automatic runs only report; ``security_only``:
+    #: auto-apply only manifests with ``security_patch: true``; ``auto``:
+    #: auto-apply any newer release. Manual CLI/console triggers are never
+    #: refused by the mode — it governs unattended runs only.
+    auto_update_mode: str
+    #: Seconds between checks in ``popopx-suite update daemon``. 300 is the
+    #: floor; a release channel polled faster than that only annoys mirrors.
+    update_check_interval_seconds: int
+    #: Install root that owns ``src/`` (or the checkout) and ``releases/``.
+    #: Empty derives it from this file's location; set it when the updater is
+    #: run from somewhere other than the installed tree.
+    update_install_root: str
+    #: Restart command, argv-style (``shlex.split``), no shell. Empty
+    #: auto-detects the systemd unit / LaunchDaemon; if neither exists the
+    #: apply refuses with ``restart_unconfigured`` rather than swap a tree it
+    #: cannot prove runs.
+    update_restart_command: str
+    #: ``/healthz`` probe after the restart. Empty derives
+    #: ``http://127.0.0.1:<POPOPX_GATEWAY_PORT>/healthz``.
+    update_health_url: str
+    #: Total seconds the probe may take before the update rolls itself back.
+    update_health_timeout_seconds: int
+    #: Hash-chained audit log path. Empty puts ``update-audit.jsonl`` next to
+    #: the database.
+    update_audit_log: str
+    #: Ed25519 seed for ``popopx.business.card.v1`` signing. Empty derives a
+    #: stable seed from the admin token, so cards verify across restarts even on
+    #: a gateway that never ran zero-config. Zero-config writes a 0600 file.
+    business_signing_key: str
+    #: What ``app.bootstrap`` did at load time: empty when the deployment was
+    #: already configured (the normal state), otherwise the data directory,
+    #: generated item names and the one-time admin-token flag. Never a secret.
+    zero_config: Dict[str, Any]
     log_level: str
+    #: Every key present in the merged env source (file plus process). The
+    #: runtime-config layer needs presence separately from value: an explicitly
+    #: empty ``NODE_*`` key must block the vault, not fall through to it.
+    explicit_keys: FrozenSet[str] = field(default_factory=frozenset)
     warnings: List[str] = field(default_factory=list)
+    #: Zero-IP-Retention privacy mode. On (the default), the outermost ASGI
+    #: layer overwrites ``scope["client"]`` with ``("0.0.0.0", 0)`` and strips
+    #: every source-address request header before a route, logger, rate
+    #: limiter or audit write can observe them; off keeps the historical
+    #: peer-address behavior byte-for-byte.
+    privacy_no_ip_log: bool = True
+    #: Recorded by the browser setup wizard (``/setup``). The gateway itself
+    #: does not dial cloudflared or BTCPay from these; they exist so one
+    #: wizard run leaves a complete, auditable ``.env`` and the access layer
+    #: (nginx / cloudflared / the payment panel) can read its own settings
+    #: from the deployment file like every other component.
+    cloudflared_token: str = ""
+    cloudflared_mode: str = ""
+    btcpay_store_url: str = ""
+    btcpay_store_id: str = ""
+    btcpay_api_key: str = ""
+    #: Public BTCPay instance the one-click auto-provision pipeline and the
+    #: embedded Store & Watch-Only Wallet manager talk to. Operator-owned, so
+    #: a self-hosted instance can be named without touching per-merchant state.
+    btcpay_public_url: str = "https://bpay.popopx.im"
+    #: Orchestration admin key for `btcpay_public_url`. Empty disables
+    #: auto-provision with an explicit message; never echoed in responses.
+    btcpay_provision_admin_key: str = ""
 
     @property
     def h5_origin(self) -> str:
@@ -651,7 +824,7 @@ class Config:
     def redacted_summary(self) -> str:
         """One line for the boot banner. No secret appears in it, ever."""
         return (
-            "env=%s node=%s listen=%s:%d public=%s db=%s plugins=%s billing=%s proxied=%s"
+            "env=%s node=%s listen=%s:%d public=%s db=%s plugins=%s billing=%s proxied=%s privacy=%s"
             % (
                 self.environment,
                 self.node.ws_url,
@@ -662,6 +835,7 @@ class Config:
                 ",".join(self.plugins.enabled) or "(none)",
                 "voucher-required" if self.billing.require_voucher else "open",
                 str(len(self.trusted_proxies)),
+                "no-ip" if self.privacy_no_ip_log else "legacy-ip",
             )
         )
 
@@ -697,6 +871,31 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     for key, value in os.environ.items():
         if key.startswith(_ENV_PREFIX):
             source[key] = value
+    for key in _NODE_POOL_ENV_KEYS:
+        if key in os.environ:
+            source[key] = os.environ[key]
+    # The public BTCPay settings are also accepted under their short names so
+    # an orchestrator can pass BTCPAY_PUBLIC_URL / BTCPAY_PROVISION_ADMIN_KEY
+    # directly; the POPOPX_ spelling in the template always wins.
+    for bare, prefixed in (
+        ("BTCPAY_PUBLIC_URL", _ENV_PREFIX + "BTCPAY_PUBLIC_URL"),
+        ("BTCPAY_PROVISION_ADMIN_KEY", _ENV_PREFIX + "BTCPAY_PROVISION_ADMIN_KEY"),
+    ):
+        if bare in os.environ:
+            source[bare] = os.environ[bare]
+        if prefixed not in source and source.get(bare):
+            source[prefixed] = source[bare]
+
+    try:
+        zero_config = resolve_zero_config(source, root=root)
+    except ZeroConfigError as exc:
+        raise ConfigError(str(exc)) from None
+    if zero_config:
+        warnings.append(
+            "zero-config bootstrap in %s generated: %s (admin token printed once "
+            "in the boot log; secrets are 0600 files)"
+            % (zero_config["data_dir"],
+               ", ".join(zero_config["generated"]) or "nothing"))
 
     # ── required: authentication ────────────────────────────────────────────
     admin_token = _as_str(source, _ENV_PREFIX + "ADMIN_TOKEN")
@@ -712,6 +911,19 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             "POPOPX_PUBLIC_BASE_URL is required: PopopxH5Launcher signs the URL it is about to open, "
             "so an unset origin means every signed H5 link points at a host that does not exist."
         )
+    # The base baked into merchant connect URIs as ``&gateway=`` so a scanning
+    # client knows which gateway to redeem against. Unset or empty follows the
+    # public origin; ``off``/``none`` publishes URIs without the parameter; any
+    # other value must be an http(s) URL.
+    business_gateway_raw = _as_str(source, _ENV_PREFIX + "BUSINESS_GATEWAY_URL", "")
+    if not business_gateway_raw:
+        business_gateway_url: Optional[str] = public_base_url.rstrip("/")
+    elif business_gateway_raw.lower() in ("off", "none"):
+        business_gateway_url = ""
+    else:
+        business_gateway_url = _as_url(
+            source, _ENV_PREFIX + "BUSINESS_GATEWAY_URL", "", ["http", "https"]
+        ).rstrip("/")
 
     # There is deliberately no keyring *file* setting. Channel identity keys and
     # epoch keys are rows in the same SQLite database as the ledger and the
@@ -778,12 +990,24 @@ def load_config(env_path: Optional[Path] = None) -> Config:
 
     vault_key = _as_str(source, _ENV_PREFIX + "VAULT_KEY")
     if vault_key:
-        from app.vault import parse_vault_key
+        from app.vault import parse_vault_key, weak_key_reason
 
         try:
-            parse_vault_key(vault_key)
+            raw_vault_key = parse_vault_key(vault_key)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
+        weak_reason = weak_key_reason(raw_vault_key)
+        if weak_reason:
+            if production:
+                raise ConfigError(
+                    "POPOPX_VAULT_KEY is a placeholder (%s): every secret sealed under it "
+                    "is recoverable from the template alone. Generate one with: openssl rand -hex 32"
+                    % weak_reason
+                )
+            warnings.append(
+                "POPOPX_VAULT_KEY is a placeholder (%s); accepted for development, refused "
+                "when POPOPX_ENV=production" % weak_reason
+            )
     vault_keys_old = _as_vault_keys_old(source, vault_key)
     if vault_keys_old and not vault_key:
         raise ConfigError(
@@ -791,6 +1015,22 @@ def load_config(env_path: Optional[Path] = None) -> Config:
             "only readable through an active vault key. Set the active key, or remove "
             "the old entries"
         )
+
+    node_pools: Dict[str, str] = {}
+    if _NODE_POOL_ENV_KEYS[0] in source or _NODE_POOL_ENV_KEYS[1] in source:
+        from app.node_pool import NodePoolError, parse_pool
+
+        for key, protocol in ((_NODE_POOL_ENV_KEYS[0], "smp"), (_NODE_POOL_ENV_KEYS[1], "xftp")):
+            value = _as_str(source, key)
+            if value:
+                try:
+                    parse_pool(value, protocol)
+                except NodePoolError as exc:
+                    raise ConfigError(
+                        "%s is set but is not a valid %s pool: %s. Fix it or leave it empty; "
+                        "an invalid explicit value never falls back to the encrypted vault" % (key, protocol, exc)
+                    ) from None
+            node_pools[key] = value
 
     node_ws_url = _as_url(source, _ENV_PREFIX + "NODE_WS_URL", "ws://127.0.0.1:5225", ["ws", "wss"])
     node_allow_remote = _as_bool(source, _ENV_PREFIX + "NODE_ALLOW_REMOTE", False)
@@ -811,6 +1051,7 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         gateway_host=_as_str(source, _ENV_PREFIX + "GATEWAY_HOST", "0.0.0.0"),
         gateway_port=_as_port(source, _ENV_PREFIX + "GATEWAY_PORT", 8080),
         public_base_url=public_base_url,
+        business_gateway_url=business_gateway_url,
         admin_token=admin_token,
         h5_server_secret=_as_str(source, _ENV_PREFIX + "H5_SERVER_SECRET"),
         h5_require_nonce=_as_bool(source, _ENV_PREFIX + "H5_REQUIRE_NONCE", False),
@@ -844,13 +1085,72 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         web3_solana_rpc_url=_as_url(source, _ENV_PREFIX + "WEB3_SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com", ["http", "https"]),
         web3_poll_interval_seconds=_as_int(source, _ENV_PREFIX + "WEB3_POLL_INTERVAL_SECONDS", 30, minimum=5),
         catalog_local_writes=_as_bool(source, _ENV_PREFIX + "CATALOG_LOCAL_WRITES", True),
+        privacy_no_ip_log=_as_bool(source, _ENV_PREFIX + "PRIVACY_NO_IP_LOG", True),
         booking_webhook_url=_as_url(source, _ENV_PREFIX + "BOOKING_WEBHOOK_URL", "", ["http", "https"]),
         booking_webhook_secret=_as_str(source, _ENV_PREFIX + "BOOKING_WEBHOOK_SECRET"),
         connector_allowed_domains=_as_host_list(source, _ENV_PREFIX + "CONNECTOR_ALLOWED_DOMAINS"),
         payment_webhook_secret=_as_str(source, _ENV_PREFIX + "PAYMENT_WEBHOOK_SECRET"),
         commerce_webhook_secret=_as_str(source, _ENV_PREFIX + "COMMERCE_WEBHOOK_SECRET"),
+        node_smp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[0], ""),
+        node_xftp_servers=node_pools.get(_NODE_POOL_ENV_KEYS[1], ""),
+        pap_allow_private_endpoints=_as_bool(source, _ENV_PREFIX + "PAP_ALLOW_PRIVATE_ENDPOINTS", False),
+        compute_approval_key=_as_str(source, _ENV_PREFIX + "COMPUTE_APPROVAL_KEY"),
+        commercial_billing=_as_bool(source, _ENV_PREFIX + "COMMERCIAL_BILLING", False),
+        store_quote_ttl_seconds=_as_int(
+            source, _ENV_PREFIX + "STORE_QUOTE_TTL_SECONDS", 900, minimum=30, maximum=86400
+        ),
+        store_approval_key=_as_str(source, _ENV_PREFIX + "STORE_APPROVAL_KEY"),
+        store_booking_hold_seconds=_as_int(
+            source, _ENV_PREFIX + "STORE_BOOKING_HOLD_SECONDS", 600, minimum=30, maximum=86400
+        ),
+        store_gift_card_ttl_days=_as_int(
+            source, _ENV_PREFIX + "STORE_GIFT_CARD_TTL_DAYS", 365, minimum=1, maximum=3650
+        ),
+        suite_channel_secret=_as_str(source, _ENV_PREFIX + "SUITE_CHANNEL_SECRET"),
+        suite_credential_secret=_as_str(source, _ENV_PREFIX + "SUITE_CREDENTIAL_SECRET"),
+        suite_platform_fee_bps=_as_int(
+            source, _ENV_PREFIX + "SUITE_PLATFORM_FEE_BPS", 500, minimum=0, maximum=10000
+        ),
+        suite_subscription_grace_hours=_as_int(
+            source, _ENV_PREFIX + "SUITE_SUBSCRIPTION_GRACE_HOURS", 72, minimum=1, maximum=720
+        ),
+        suite_payment_webhook_secret=_as_str(
+            source, _ENV_PREFIX + "SUITE_PAYMENT_WEBHOOK_SECRET"
+        ),
+        update_manifest_url=_as_url(
+            source, _ENV_PREFIX + "UPDATE_MANIFEST_URL", "", ["http", "https"]
+        ),
+        update_public_key=_as_ed25519_public_key_text(source, _ENV_PREFIX + "UPDATE_PUBLIC_KEY"),
+        auto_update_mode=_as_update_mode(source, _ENV_PREFIX + "AUTO_UPDATE_MODE", "manual"),
+        update_check_interval_seconds=_as_int(
+            source, _ENV_PREFIX + "UPDATE_CHECK_INTERVAL_SECONDS", 21600, minimum=300
+        ),
+        update_install_root=_as_str(source, _ENV_PREFIX + "UPDATE_INSTALL_ROOT"),
+        update_restart_command=_as_str(source, _ENV_PREFIX + "UPDATE_RESTART_COMMAND"),
+        update_health_url=_as_url(
+            source, _ENV_PREFIX + "UPDATE_HEALTH_URL", "", ["http", "https"]
+        ),
+        update_health_timeout_seconds=_as_int(
+            source, _ENV_PREFIX + "UPDATE_HEALTH_TIMEOUT_SECONDS", 30, minimum=5, maximum=3600
+        ),
+        update_audit_log=_as_str(source, _ENV_PREFIX + "UPDATE_AUDIT_LOG"),
+        business_signing_key=_as_str(source, _ENV_PREFIX + "BUSINESS_SIGNING_KEY"),
+        zero_config=zero_config,
         log_level=_as_str(source, _ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
+        explicit_keys=frozenset(source),
         warnings=warnings,
+        cloudflared_token=_as_str(source, _ENV_PREFIX + "CLOUDFLARED_TOKEN"),
+        cloudflared_mode=_as_str(source, _ENV_PREFIX + "CLOUDFLARED_MODE"),
+        btcpay_store_url=_as_str(source, _ENV_PREFIX + "BTCPAY_STORE_URL"),
+        btcpay_store_id=_as_str(source, _ENV_PREFIX + "BTCPAY_STORE_ID"),
+        btcpay_api_key=_as_str(source, _ENV_PREFIX + "BTCPAY_API_KEY"),
+        btcpay_public_url=_as_url(
+            source, _ENV_PREFIX + "BTCPAY_PUBLIC_URL",
+            "https://bpay.popopx.im", ["http", "https"],
+        ).rstrip("/"),
+        btcpay_provision_admin_key=_as_str(
+            source, _ENV_PREFIX + "BTCPAY_PROVISION_ADMIN_KEY"
+        ),
     )
 
     _validate_rpc_endpoint(config.web3_evm_rpc_url, "POPOPX_WEB3_EVM_RPC_URL", production)
@@ -905,6 +1205,9 @@ def load_config(env_path: Optional[Path] = None) -> Config:
     for label, secret in (
         ("POPOPX_PAYMENT_WEBHOOK_SECRET", config.payment_webhook_secret),
         ("POPOPX_COMMERCE_WEBHOOK_SECRET", config.commerce_webhook_secret),
+        ("POPOPX_SUITE_CHANNEL_SECRET", config.suite_channel_secret),
+        ("POPOPX_SUITE_CREDENTIAL_SECRET", config.suite_credential_secret),
+        ("POPOPX_SUITE_PAYMENT_WEBHOOK_SECRET", config.suite_payment_webhook_secret),
     ):
         if secret and len(secret.encode("utf-8")) < 16:
             raise ConfigError(
@@ -1031,14 +1334,19 @@ def self_test() -> List[str]:
         path.chmod(mode)
         return path
 
+    def is_gateway_env(name: str) -> bool:
+        return name.startswith(_ENV_PREFIX) or name in _NODE_POOL_ENV_KEYS
+
     def isolate(path: Optional[Path], process: Optional[Dict[str, str]], explicit: bool):
         """Run :func:`load_config` with only the variables this case names.
 
         The save/restore in the ``finally`` is what makes the suite re-runnable
         and re-entrant from a gateway that is itself configured from the real
-        environment.
+        environment.  The bare node-pool names are cleared too: they are read
+        from the process environment exactly like ``POPOPX_*``, so a developer's
+        shell must not satisfy an assertion this suite is not making.
         """
-        saved = {key: value for key, value in os.environ.items() if key.startswith(_ENV_PREFIX)}
+        saved = {key: value for key, value in os.environ.items() if is_gateway_env(key)}
         for key in saved:
             del os.environ[key]
         for key, value in (process or {}).items():
@@ -1046,7 +1354,7 @@ def self_test() -> List[str]:
         try:
             return load_config(path if explicit else None)
         finally:
-            for key in [k for k in os.environ if k.startswith(_ENV_PREFIX)]:
+            for key in [k for k in os.environ if is_gateway_env(k)]:
                 del os.environ[key]
             os.environ.update(saved)
 
@@ -1116,19 +1424,52 @@ def self_test() -> List[str]:
     check("a_clean_deployment_loads", clean.service_id == "popopx.official")
     check("a_clean_deployment_produces_no_warnings", clean.warnings == [])
     check("the_admin_token_is_taken_verbatim", load({"POPOPX_ADMIN_TOKEN": " " + "u" * 30 + " "}).admin_token == "u" * 30)
-    check("a_missing_admin_token_refuses_to_load", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: load({"POPOPX_ADMIN_TOKEN": None})))
+    check("a_missing_admin_token_refuses_to_load", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: load({"POPOPX_ADMIN_TOKEN": None, "POPOPX_ZERO_CONFIG": "off"})))
     check("a_short_admin_token_names_the_length_rule", "<24 chars" in refusal("<24 chars", lambda: load({"POPOPX_ADMIN_TOKEN": "x" * 23})))
-    check("the_token_refusal_hands_over_the_generator", "openssl rand -hex 32" in refusal("openssl rand -hex 32", lambda: load({"POPOPX_ADMIN_TOKEN": ""})))
+    check("the_token_refusal_hands_over_the_generator", "openssl rand -hex 32" in refusal("openssl rand -hex 32", lambda: load({"POPOPX_ADMIN_TOKEN": "", "POPOPX_ZERO_CONFIG": "off"})))
     check("a_random_twenty_four_character_token_is_enough", load({"POPOPX_ADMIN_TOKEN": "a" * 24}).admin_token == "a" * 24)
     for placeholder in ("change-me", "ChangeMe", "SECRET", "popopx", "Admin", "password", "example"):
         name = "the_template_token_%s_is_refused" % placeholder.lower()
         check(name, "example value" in refusal("example value", lambda placeholder=placeholder: load({"POPOPX_ADMIN_TOKEN": placeholder})))
-    check("a_blank_public_base_url_names_the_launcher_that_needs_it", "PopopxH5Launcher" in refusal("PopopxH5Launcher", lambda: load({"POPOPX_PUBLIC_BASE_URL": None})))
+    check("a_blank_public_base_url_names_the_launcher_that_needs_it", "PopopxH5Launcher" in refusal("PopopxH5Launcher", lambda: load({"POPOPX_PUBLIC_BASE_URL": None, "POPOPX_ZERO_CONFIG": "off"})))
+    zero_dir = tmp / "zero-config-boot"
+    bootstrapped = load({"POPOPX_ADMIN_TOKEN": None, "POPOPX_PUBLIC_BASE_URL": None,
+                         "POPOPX_DATA_DIR": str(zero_dir)})
+    check("an_unconfigured_development_gateway_bootstraps_instead_of_refusing",
+          len(bootstrapped.admin_token) == 64
+          and bootstrapped.public_base_url == "http://127.0.0.1:8080"
+          and Path(bootstrapped.db_path) == zero_dir / "gateway.db")
+    check("the_bootstrap_only_writes_inside_the_named_data_dir",
+          bootstrapped.zero_config != {}
+          and all(Path(path).parent == zero_dir
+                  for path in bootstrapped.zero_config["files"].values()))
+    prod_dir = tmp / "production-zero-config"
+    check("production_never_bootstraps_implicitly",
+          "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: load({
+              "POPOPX_ADMIN_TOKEN": None, "POPOPX_ENV": "production",
+              "POPOPX_DATA_DIR": str(prod_dir)}))
+          and not prod_dir.exists())
+    refuses("zero_config_on_in_production_is_refused_even_before_auth",
+            "POPOPX_ZERO_CONFIG=on is refused",
+            lambda: load({"POPOPX_ADMIN_TOKEN": None, "POPOPX_ENV": "production",
+                          "POPOPX_ZERO_CONFIG": "on",
+                          "POPOPX_DATA_DIR": str(tmp / "production-zero-on")}))
     check("a_schemeless_origin_is_refused_as_a_url_not_as_a_missing_one", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "eco.example.test"})))
     check("an_ftp_origin_is_refused", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "ftp://eco.example.test"})))
     check("an_origin_with_a_space_inside_is_refused", "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test /x"})))
     check("an_http_origin_is_allowed_for_loopback_pairing", load({"POPOPX_PUBLIC_BASE_URL": "http://127.0.0.1:8080"}).public_base_url == "http://127.0.0.1:8080")
     check("the_h5_origin_never_keeps_a_trailing_slash", load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test/"}).h5_origin == "https://eco.example.test")
+    check("the_connect_gateway_defaults_to_the_trimmed_public_origin",
+          load({"POPOPX_PUBLIC_BASE_URL": "https://eco.example.test/"}).business_gateway_url == "https://eco.example.test")
+    check("an_explicit_connect_gateway_overrides_the_public_origin",
+          load({"POPOPX_BUSINESS_GATEWAY_URL": "https://gw.example.test/"}).business_gateway_url == "https://gw.example.test")
+    check("the_connect_gateway_can_be_switched_off",
+          load({"POPOPX_BUSINESS_GATEWAY_URL": "off"}).business_gateway_url == ""
+          and load({"POPOPX_BUSINESS_GATEWAY_URL": "NONE"}).business_gateway_url == "")
+    check("an_empty_connect_gateway_follows_the_public_origin",
+          load({"POPOPX_BUSINESS_GATEWAY_URL": ""}).business_gateway_url == "https://eco.example.test")
+    check("a_non_url_connect_gateway_is_refused",
+          "not a valid http/https URL" in refusal("not a valid http/https URL", lambda: load({"POPOPX_BUSINESS_GATEWAY_URL": "ftp://gw.example.test"})))
     check("the_h5_server_secret_is_stripped_not_resized", load({"POPOPX_H5_SERVER_SECRET": "  s3cret  "}).h5_server_secret == "s3cret")
     check("h5_require_nonce_defaults_off", load({}).h5_require_nonce is False)
     check("h5_require_nonce_reads_the_flag", load({"POPOPX_H5_REQUIRE_NONCE": "1"}).h5_require_nonce is True)
@@ -1278,6 +1619,24 @@ def self_test() -> List[str]:
 
     floored("web3_poll", "POPOPX_WEB3_POLL_INTERVAL_SECONDS", "web3_poll_interval_seconds", "4", "15")
     floored("ai_rate_limit", "POPOPX_AI_RATE_LIMIT_MESSAGES", "ai_rate_limit_messages", "0", "5")
+    floored("update_interval", "POPOPX_UPDATE_CHECK_INTERVAL_SECONDS",
+            "update_check_interval_seconds", "299", "3600")
+
+    # Signed-update channel: a closed mode vocabulary, and the verifying key is
+    # validated at boot because a typo would otherwise surface on the first
+    # update check instead of while the operator is still holding the terminal.
+    updater_defaults = load({})
+    check("the_update_mode_defaults_to_manual", updater_defaults.auto_update_mode == "manual")
+    refuses("an_unknown_update_mode_is_refused", "POPOPX_AUTO_UPDATE_MODE",
+            lambda: load({"POPOPX_AUTO_UPDATE_MODE": "sometimes"}))
+    check("an_update_public_key_in_urlsafe_base64_loads",
+          load({"POPOPX_UPDATE_PUBLIC_KEY": "DMlQ-dVtkVd4qs3-NQCe3pmshKqKeNSvNQVmb3NDzoo"}).update_public_key
+          == "DMlQ-dVtkVd4qs3-NQCe3pmshKqKeNSvNQVmb3NDzoo")
+    refuses("a_mistyped_update_public_key_is_refused", "POPOPX_UPDATE_PUBLIC_KEY",
+            lambda: load({"POPOPX_UPDATE_PUBLIC_KEY": "AAAA"}))
+    check("the_update_channel_defaults_to_off",
+          updater_defaults.update_manifest_url == "" and updater_defaults.update_health_url == ""
+          and updater_defaults.update_audit_log == "")
 
     # ── 9. defaults that a one-click run depends on ─────────────────────────
     check("the_node_defaults_are_loopback_with_files_off", three_lines.node.ws_url == "ws://127.0.0.1:5225" and three_lines.node.send_files is False and three_lines.node.service_requests is True and three_lines.node.reconnect_seconds == 3.0 and three_lines.node.command_timeout_seconds == 30.0)
@@ -1290,6 +1649,16 @@ def self_test() -> List[str]:
     # ── 9b. the catalog and the booking adapter ─────────────────────────────
     check("catalog_registration_writes_default_to_local_only", three_lines.catalog_local_writes is True)
     check("the_catalog_local_write_rule_can_be_relaxed_explicitly", load({"POPOPX_CATALOG_LOCAL_WRITES": "0"}).catalog_local_writes is False)
+
+    # ── 9c. zero-IP-retention privacy mode ──────────────────────────────────
+    check("the_privacy_mode_is_on_by_default", three_lines.privacy_no_ip_log is True)
+    check("the_privacy_mode_reads_an_explicit_off", load({"POPOPX_PRIVACY_NO_IP_LOG": "0"}).privacy_no_ip_log is False)
+    check("the_privacy_mode_reads_an_explicit_on", load({"POPOPX_PRIVACY_NO_IP_LOG": "yes"}).privacy_no_ip_log is True)
+    check("an_unreadable_privacy_flag_is_refused",
+          "POPOPX_PRIVACY_NO_IP_LOG" in refusal("POPOPX_PRIVACY_NO_IP_LOG", lambda: load({"POPOPX_PRIVACY_NO_IP_LOG": "banana"})))
+    check("the_boot_banner_names_the_privacy_posture",
+          "privacy=no-ip" in banner
+          and "privacy=legacy-ip" in load({"POPOPX_PRIVACY_NO_IP_LOG": "0"}).redacted_summary())
     check("the_booking_webhook_is_disabled_by_default",
           three_lines.booking_webhook_url == "" and three_lines.booking_webhook_secret == "")
     check("a_booking_webhook_url_without_its_secret_is_refused",
@@ -1336,6 +1705,27 @@ def self_test() -> List[str]:
     check("an_empty_h5_server_secret_is_a_choice_not_a_mistake", not any("H5_SERVER_SECRET" in w for w in load({"POPOPX_H5_SERVER_SECRET": None}).warnings))
     check("a_multibyte_secret_is_measured_in_bytes_not_characters", any("15 bytes" in w for w in load({"POPOPX_H5_SERVER_SECRET": "字" * 5}).warnings))
 
+    # ── 10b. the bare node-pool keys ────────────────────────────────────────
+    pool_key = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii").rstrip("=")
+    pool_value = "smp://%s@relay.example.com" % pool_key
+    explicit_pool = load({"NODE_SMP_SERVERS": pool_value})
+    check(
+        "a_valid_node_pool_env_is_loaded",
+        explicit_pool.node_smp_servers == pool_value and explicit_pool.node_xftp_servers == "",
+    )
+    check("the_node_pool_env_key_is_marked_explicit", "NODE_SMP_SERVERS" in explicit_pool.explicit_keys)
+    process_pool = load({}, process={"NODE_SMP_SERVERS": pool_value})
+    check("a_bare_node_pool_process_variable_reaches_the_config", process_pool.node_smp_servers == pool_value)
+    check(
+        "an_explicitly_empty_node_pool_key_is_still_explicit",
+        "NODE_SMP_SERVERS" in load({"NODE_SMP_SERVERS": ""}).explicit_keys,
+    )
+    refuses(
+        "an_invalid_node_pool_env_is_refused",
+        "NODE_SMP_SERVERS",
+        lambda: load({"NODE_SMP_SERVERS": "smp://nope"}),
+    )
+
     # ── 11. the shipped template, and the contract between the two files ────
     example = root / ".env.example"
     if not example.is_file():
@@ -1345,10 +1735,20 @@ def self_test() -> List[str]:
 
     check("the_fallback_key_minimum_agrees_with_the_plugin_that_enforces_it", plugin_minimum == _MIN_FALLBACK_KEY_BYTES)
     read_keys = {"POPOPX_" + name for name in re.findall(r'_ENV_PREFIX \+ "([A-Z0-9_]+)"', Path(__file__).read_text(encoding="utf-8"))} | {"POPOPX_ENV_FILE"}
+    # The bootstrap path reads settings too (POPOPX_ZERO_CONFIG, POPOPX_DATA_DIR
+    # and the key-file overrides); a template that omits them turns the
+    # zero-config switch into folklore, so they join the same census.
+    read_keys |= {"POPOPX_" + name for name in re.findall(
+        r'_ENV_PREFIX \+ "([A-Z0-9_]+)"',
+        Path(__file__).with_name("bootstrap.py").read_text(encoding="utf-8"))}
     check("every_meter_env_key_is_documented", all("POPOPX_CP_" + attr.upper() in example_keys for _action, attr in METER_ACTIONS))
     check("every_setting_this_module_reads_is_documented", read_keys - example_keys == {"POPOPX_ENV_FILE"})
     check("env_example_documents_no_setting_this_module_ignores", example_keys - read_keys == {"POPOPX_NODE_IMAGE"})
-    check("the_example_file_cannot_be_loaded_as_a_config", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: isolate(example, None, True)))
+    # The template is allowed to boot a *development* gateway through
+    # zero-config (that is the point of `POPOPX_ZERO_CONFIG=auto`), but it must
+    # never be able to serve production: with `POPOPX_ENV=production` the
+    # bootstrap is a no-op and the empty admin token is still a refusal.
+    check("the_example_file_cannot_be_loaded_in_production", "POPOPX_ADMIN_TOKEN" in refusal("POPOPX_ADMIN_TOKEN", lambda: isolate(example, {"POPOPX_ENV": "production"}, True)))
     # The example file promises "values shown are the defaults". That is a
     # machine-checkable claim for every numeric setting: a config loaded with
     # the key *absent* must be indistinguishable from one loaded with the key
@@ -1360,7 +1760,14 @@ def self_test() -> List[str]:
         name = "the_documented_default_for_%s_is_the_real_default" % key[len(_ENV_PREFIX) :].lower()
         with_key = isolate(write(dict(base_env, **{key: value})), None, True)
         without_key = isolate(write({k: v for k, v in dict(base_env).items() if k != key}), None, True)
-        if dataclasses.asdict(with_key) != dataclasses.asdict(without_key):
+        with_key_dict = dataclasses.asdict(with_key)
+        without_key_dict = dataclasses.asdict(without_key)
+        # Presence itself is the one thing a documented value is allowed to
+        # change: the runtime-config layer uses it to decide whether an
+        # explicitly empty NODE_* key blocks the encrypted vault.
+        with_key_dict.pop("explicit_keys", None)
+        without_key_dict.pop("explicit_keys", None)
+        if with_key_dict != without_key_dict:
             raise AssertionError("config self_test: %s is documented as %r in .env.example but omitting it changes the config" % (key, value))
         credit(name)
 

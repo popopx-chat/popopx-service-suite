@@ -57,7 +57,25 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: drain claims it, and without a claim timestamp an `in_flight` row left by a
 #: crashed process could never be told apart from one being worked on, so it
 #: stayed orphaned forever. A v3 file gets the column added in place.
-SCHEMA_VERSION = 5
+#: v6 adds ``runtime_config``: the sealed rows the admin console writes for
+#: connector, alert and node-pool settings, plus a value-free audit trail. The
+#: table is additive; no existing row is rewritten.
+#: v7 adds the PAP v1 scheduler tables: ``pap_agents`` (the capability
+#: registry), ``pap_tasks`` (one row per dispatched envelope) and
+#: ``pap_replays`` (accepted nonces). All additive; no existing row changes.
+#: v8 adds agent identity (``organizations``, ``agent_credentials``,
+#: ``agent_grants``, ``agent_credential_audit``), the pull queue
+#: (``pap_leases`` plus a ``leased`` state in ``pap_tasks``) and signed compute
+#: approvals (``compute_approvals``). ``pap_agents`` gains transport, org,
+#: display name and status columns; existing rows read as push/active.
+#: v13 adds ``biz_customer_consents.revoked_reason``: a customer self-service
+#: disconnect records on the consent row itself why it was revoked. Additive;
+#: rows revoked before v13 read as ''.
+#: v15 widens ``store_payment_config.provider`` to admit the zero-server
+#: ``direct_address`` provider and adds the three plaintext fields it needs
+#: (receiving address, network label, static instructions). The singleton row
+#: is copied verbatim; a sealed webhook secret on any provider survives.
+SCHEMA_VERSION = 16
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -520,6 +538,34 @@ CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
 -- Anything the console can toggle at runtime, as JSON. A key/value table
 -- rather than one column per knob so a plugin can store its own settings
 -- without a migration.
+-- Runtime configuration written from the admin console. `sealed` is always an
+-- `rc1:` AES-256-GCM envelope; plaintext is never stored here. `meta_json`
+-- carries counts and masked fingerprints only (never a secret or a node URI).
+CREATE TABLE IF NOT EXISTS runtime_config (
+    scope               TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    sealed              TEXT NOT NULL,
+    meta_json           TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms       INTEGER NOT NULL,
+    updated_by          TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (scope, name)
+);
+
+-- One row per admin mutation or node-pool apply. `detail_json` may carry a
+-- state name, counts and masked fingerprints, never a value or URI.
+CREATE TABLE IF NOT EXISTS runtime_config_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    actor               TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    scope               TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_runtime_config_audit_ts
+    ON runtime_config_audit(ts_ms DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
     key                 TEXT PRIMARY KEY,
     value_json          TEXT NOT NULL,
@@ -1062,6 +1108,1307 @@ CREATE TABLE IF NOT EXISTS h5_auth_nonces (
 );
 CREATE INDEX IF NOT EXISTS idx_h5_auth_nonces_created
     ON h5_auth_nonces (created_at_ms);
+
+-- ───────────────────────── PAP v1 scheduler ──────────────────────────────
+-- One row per registered agent. `capabilities_json` is the closed list the
+-- agent published; the endpoint is where signed envelopes are POSTed. Health
+-- is derived from `last_heartbeat_ms`, never stored. `consecutive_failures`
+-- is the delivery circuit: it opens at the threshold and is reset by a
+-- success or a fresh registration (a heartbeat is evidence of recovery).
+CREATE TABLE IF NOT EXISTS pap_agents (
+    agent_id            TEXT PRIMARY KEY,
+    product             TEXT NOT NULL
+                        CHECK (product IN ('bot-studio','service-suite','mac-node','client')),
+    public_key          TEXT NOT NULL,
+    capabilities_json   TEXT NOT NULL,
+    endpoint            TEXT NOT NULL,
+    transport           TEXT NOT NULL DEFAULT 'push'
+                        CHECK (transport IN ('push','pull')),
+    org_id              TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','disabled')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_ms   INTEGER NOT NULL,
+    last_failure_ms     INTEGER,
+    registered_at_ms    INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pap_agents_product ON pap_agents(product);
+
+-- One row per accepted dispatch, keyed by the envelope's `task_id`. The full
+-- signed envelope is kept (`envelope_json`) so a retry can be compared, but
+-- the GET response never returns it: only metadata, the result and a delivery
+-- error summary leave the scheduler. `status` is the task lifecycle:
+-- queued → dispatched → succeeded/failed, with leased (a pull agent took the
+-- task under a lease), delivery_failed (retryable by a fresh envelope, bounded
+-- by MAX_TASK_ATTEMPTS) and timed_out (the envelope's own expires_at passed)
+-- as the failure states.
+CREATE TABLE IF NOT EXISTS pap_tasks (
+    task_id             TEXT PRIMARY KEY,
+    source_product      TEXT NOT NULL,
+    source_agent_id     TEXT NOT NULL,
+    target_capability   TEXT NOT NULL,
+    target_agent_id     TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued','leased','dispatched','succeeded',
+                                          'failed','timed_out','delivery_failed')),
+    request_sha256      TEXT NOT NULL,
+    envelope_json       TEXT NOT NULL,
+    result_json         TEXT,
+    error_json          TEXT,
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    dispatched_at_ms    INTEGER,
+    completed_at_ms     INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pap_tasks_target ON pap_tasks(target_agent_id, status);
+CREATE INDEX IF NOT EXISTS pap_tasks_browse ON pap_tasks(status, updated_at_ms DESC);
+
+-- Accepted nonces, one per (signing agent, nonce). The composite primary key
+-- *is* the replay guard: a second INSERT of the same nonce fails, and the
+-- envelope hash stored here decides "identical bytes = idempotent" versus
+-- "different envelope = replayed_nonce". Rows are pruned past retention.
+CREATE TABLE IF NOT EXISTS pap_replays (
+    source_agent_id     TEXT NOT NULL,
+    nonce               TEXT NOT NULL,
+    task_id             TEXT NOT NULL,
+    envelope_sha256     TEXT NOT NULL,
+    seen_at_ms          INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (source_agent_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS pap_replays_expiry ON pap_replays(expires_at_ms);
+
+-- ───────────────────────── agent identity (v8) ───────────────────────────
+-- The organisation an agent belongs to. The suite never becomes a user
+-- identity server: this row is a tenant label for grants and ledger scoping,
+-- not an account a person logs into.
+CREATE TABLE IF NOT EXISTS organizations (
+    org_id              TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- One token per agent client. Only the SHA-256 hash and a short display
+-- prefix are stored, exactly like `pxa_`/`pxs_` credentials. `scopes_json`
+-- holds the closed `pap:*` vocabulary; revoking flips `status` and keeps the
+-- row so the audit trail still names the credential.
+CREATE TABLE IF NOT EXISTS agent_credentials (
+    credential_id       TEXT PRIMARY KEY,
+    agent_id            TEXT NOT NULL,
+    org_id              TEXT NOT NULL DEFAULT '',
+    token_hash          TEXT NOT NULL UNIQUE,
+    token_prefix        TEXT NOT NULL,
+    label               TEXT NOT NULL DEFAULT '',
+    scopes_json         TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    last_used_ms        INTEGER,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS agent_credentials_agent ON agent_credentials(agent_id);
+
+-- The capability allowlist an operator grants an agent. Registration states
+-- what an agent can do; a grant states what the organisation permits it to be
+-- asked. Dispatch routing does not consult grants (the signed envelope already
+-- names the capability); a deployment that needs hard allowlisting reads this
+-- table from the lease and dispatch handlers it adds.
+CREATE TABLE IF NOT EXISTS agent_grants (
+    grant_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id            TEXT NOT NULL,
+    capability          TEXT NOT NULL,
+    granted_by          TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    UNIQUE (agent_id, capability)
+);
+
+-- Credential lifecycle decisions. No token material is stored here.
+CREATE TABLE IF NOT EXISTS agent_credential_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    credential_id       TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    actor               TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS agent_credential_audit_ts
+    ON agent_credential_audit(ts_ms DESC);
+
+-- The pull queue's leases. One row per task: leasing again replaces the lease
+-- id, so an acknowledgement of a superseded lease is refused by value rather
+-- than by a timestamp guess. Expiry is derived from `expires_at_ms`; a lease
+-- left behind by a crashed agent is reclaimed lazily on the next lease,
+-- acknowledgement or task read.
+CREATE TABLE IF NOT EXISTS pap_leases (
+    task_id             TEXT PRIMARY KEY,
+    lease_id            TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','acked','expired')),
+    leased_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pap_leases_agent ON pap_leases(agent_id, status);
+
+-- Signed compute approvals. The row is the single-use record; the token is an
+-- HMAC over this row's terms, so "approved: true" cannot stand in for it.
+CREATE TABLE IF NOT EXISTS compute_approvals (
+    approval_id         TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL,
+    capability          TEXT NOT NULL,
+    workspace_id        TEXT NOT NULL,
+    node_id             TEXT NOT NULL DEFAULT '',
+    org_id              TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','consumed','revoked')),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    created_by          TEXT NOT NULL DEFAULT '',
+    consumed_at_ms      INTEGER,
+    consumed_by         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS compute_approvals_status
+    ON compute_approvals(status, expires_at_ms);
+
+-- ── v9: self-hosted independent store node ─────────────────────────────────
+-- One merchant, one instance, one database: the store tables below describe
+-- *this* node's own store only. There is no tenant column and no consumer
+-- table anywhere; a buyer is an opaque `pairwise_uid` string supplied by the
+-- caller and checked against the row it was quoted for.
+
+-- The merchant identity. The private key is sealed through the vault
+-- (`vault2:` when a key is configured); the public half signs manifests,
+-- quote snapshots, and every order-submission verification reads it back.
+CREATE TABLE IF NOT EXISTS store_identity (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    key_id              TEXT NOT NULL UNIQUE,
+    public_key          TEXT NOT NULL,
+    private_key_sealed  TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_profile (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    store_id            TEXT NOT NULL UNIQUE,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    logo_url            TEXT NOT NULL DEFAULT '',
+    public_base_url     TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    fulfillment_methods TEXT NOT NULL DEFAULT 'digital',
+    payment_methods     TEXT NOT NULL DEFAULT 'sandbox',
+    status              TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft','open','closed')),
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_products (
+    product_id          TEXT PRIMARY KEY,
+    sku                 TEXT NOT NULL UNIQUE,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    price_minor         INTEGER NOT NULL CHECK (price_minor >= 0),
+    currency            TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'digital'
+                        CHECK (kind IN ('digital','physical','booking','gift_card')),
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','archived')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- `reserved <= on_hand` is the anti-oversell invariant at the storage layer:
+-- a reservation that would push it over is a constraint violation, not a
+-- number a later report has to notice.
+CREATE TABLE IF NOT EXISTS store_inventory (
+    product_id          TEXT PRIMARY KEY REFERENCES store_products(product_id) ON DELETE CASCADE,
+    on_hand             INTEGER NOT NULL DEFAULT 0 CHECK (on_hand >= 0),
+    reserved            INTEGER NOT NULL DEFAULT 0 CHECK (reserved >= 0 AND reserved <= on_hand),
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_inventory_movements (
+    movement_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id          TEXT NOT NULL,
+    delta               INTEGER NOT NULL,
+    reason              TEXT NOT NULL CHECK (reason IN ('stock','reserve','release','capture')),
+    order_id            TEXT NOT NULL DEFAULT '',
+    on_hand_after       INTEGER NOT NULL,
+    reserved_after      INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_inventory_movements_product
+    ON store_inventory_movements(product_id, movement_id);
+
+-- An immutable signed snapshot: `payload_b64` is the exact canonical JSON
+-- that was signed, and order submission must echo those bytes back. Equality
+-- with the stored column is the anti-tamper check; re-serialising a decoded
+-- dict would accept a payload whose bytes changed but whose fields did not.
+CREATE TABLE IF NOT EXISTS store_quotes (
+    quote_id            TEXT PRIMARY KEY,
+    store_id            TEXT NOT NULL,
+    pairwise_uid        TEXT NOT NULL,
+    sku                 TEXT NOT NULL,
+    product_id          TEXT NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    total_minor         INTEGER NOT NULL CHECK (total_minor >= 0),
+    currency            TEXT NOT NULL,
+    payment_method      TEXT NOT NULL,
+    fulfillment         TEXT NOT NULL
+                        CHECK (fulfillment IN ('digital','physical','booking','gift_card')),
+    status              TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open','consumed','expired')),
+    payload_b64         TEXT NOT NULL,
+    signature_b64       TEXT NOT NULL,
+    approval_hash       TEXT NOT NULL,
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_quotes_expiry ON store_quotes(status, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS store_orders (
+    order_id            TEXT PRIMARY KEY,
+    quote_id            TEXT NOT NULL UNIQUE REFERENCES store_quotes(quote_id),
+    store_id            TEXT NOT NULL,
+    pairwise_uid        TEXT NOT NULL,
+    sku                 TEXT NOT NULL,
+    product_id          TEXT NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    total_minor         INTEGER NOT NULL CHECK (total_minor >= 0),
+    currency            TEXT NOT NULL,
+    payment_method      TEXT NOT NULL,
+    fulfillment         TEXT NOT NULL
+                        CHECK (fulfillment IN ('digital','physical','booking','gift_card')),
+    status              TEXT NOT NULL DEFAULT 'pending_approval'
+                        CHECK (status IN ('pending_approval','authorized','paid',
+                                          'executing','fulfilled','refunded','cancelled')),
+    payment_ref         TEXT NOT NULL DEFAULT '',
+    delivery_sha256     TEXT NOT NULL DEFAULT '',
+    delivery_state      TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (delivery_state IN ('pending','ready','delivered','address_pending')),
+    delivery_sealed     TEXT NOT NULL DEFAULT '',
+    address_sealed      TEXT NOT NULL DEFAULT '',
+    address_revealed    INTEGER NOT NULL DEFAULT 0 CHECK (address_revealed IN (0,1)),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    paid_at_ms          INTEGER,
+    fulfilled_at_ms     INTEGER,
+    refunded_at_ms      INTEGER,
+    cancelled_at_ms     INTEGER
+);
+CREATE INDEX IF NOT EXISTS store_orders_pairwise
+    ON store_orders(pairwise_uid, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS store_orders_status ON store_orders(status, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS store_order_events (
+    event_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            TEXT NOT NULL,
+    from_status         TEXT NOT NULL,
+    to_status           TEXT NOT NULL,
+    detail              TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_order_events_order ON store_order_events(order_id, event_id);
+
+-- The reversal record. One refund per order: the UNIQUE on order_id is what
+-- makes a second refund attempt answer the first record instead of writing a
+-- second reversal.
+CREATE TABLE IF NOT EXISTS store_refunds (
+    refund_id           TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL UNIQUE,
+    amount_minor        INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    reason              TEXT NOT NULL DEFAULT '',
+    ledger_txn_id       TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+
+-- The merchant's payment provider settings, sealed through the vault. The
+-- provider is named in the clear because the console must render it; the
+-- secret never leaves the box.
+CREATE TABLE IF NOT EXISTS store_payment_config (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    provider            TEXT NOT NULL DEFAULT 'sandbox'
+                        CHECK (provider IN ('sandbox','btcpay','webhook','direct_address')),
+    endpoint_url        TEXT NOT NULL DEFAULT '',
+    webhook_secret_sealed TEXT NOT NULL DEFAULT '',
+    direct_address      TEXT NOT NULL DEFAULT '',
+    direct_network      TEXT NOT NULL DEFAULT '',
+    direct_instructions TEXT NOT NULL DEFAULT '',
+    btcpay_store_id     TEXT NOT NULL DEFAULT '',
+    btcpay_api_key_sealed TEXT NOT NULL DEFAULT '',
+    btcpay_xpub         TEXT NOT NULL DEFAULT '',
+    btcpay_webhook_id   TEXT NOT NULL DEFAULT '',
+    btcpay_public_url   TEXT NOT NULL DEFAULT '',
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- The federation directory: only public signed manifest summaries from other
+-- self-hosted instances. `public_key` is pinned on first ingest and a later
+-- manifest claiming the same store_id under a different key is refused —
+-- first registration owns the id.
+CREATE TABLE IF NOT EXISTS directory_stores (
+    store_id            TEXT PRIMARY KEY,
+    key_id              TEXT NOT NULL,
+    public_key          TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    public_base_url     TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    product_count       INTEGER NOT NULL DEFAULT 0,
+    manifest_b64        TEXT NOT NULL,
+    signature_b64       TEXT NOT NULL,
+    manifest_sha256     TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- No plaintext audit: a tool name, the caller's opaque uid, and an outcome.
+CREATE TABLE IF NOT EXISTS store_mcp_audit (
+    audit_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool                TEXT NOT NULL,
+    pairwise_uid        TEXT NOT NULL DEFAULT '',
+    ok                  INTEGER NOT NULL CHECK (ok IN (0,1)),
+    error_code          TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+
+-- ── v10: booking slots, bearer gift cards, notifications, check-in ───────
+-- A booking product owns one schedule; its slots are derived from the weekly
+-- windows. A hold is the atomic capacity reservation: `held` while its quote
+-- is open, `confirmed` once an order owns it, `expired` when the hold clock
+-- passes (lazily recycled by the engine), `released` when the slot is given
+-- up. Capacity is always checked under `BEGIN IMMEDIATE`, so two buyers can
+-- never both win the last seat.
+CREATE TABLE IF NOT EXISTS store_booking_schedules (
+    product_id          TEXT PRIMARY KEY REFERENCES store_products(product_id) ON DELETE CASCADE,
+    timezone            TEXT NOT NULL DEFAULT 'UTC',
+    weekly_json         TEXT NOT NULL DEFAULT '[]',
+    duration_minutes    INTEGER NOT NULL CHECK (duration_minutes > 0),
+    buffer_minutes      INTEGER NOT NULL DEFAULT 0 CHECK (buffer_minutes >= 0),
+    capacity            INTEGER NOT NULL DEFAULT 1 CHECK (capacity > 0),
+    cancel_cutoff_minutes INTEGER NOT NULL DEFAULT 0 CHECK (cancel_cutoff_minutes >= 0),
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_booking_holds (
+    hold_id             TEXT PRIMARY KEY,
+    quote_id            TEXT NOT NULL DEFAULT '',
+    order_id            TEXT NOT NULL DEFAULT '',
+    product_id          TEXT NOT NULL,
+    slot_id             TEXT NOT NULL,
+    start_at_ms         INTEGER NOT NULL,
+    end_at_ms           INTEGER NOT NULL,
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    status              TEXT NOT NULL DEFAULT 'held'
+                        CHECK (status IN ('held','confirmed','released','expired')),
+    expires_at_ms       INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS store_booking_holds_quote
+    ON store_booking_holds(quote_id) WHERE quote_id != '';
+CREATE INDEX IF NOT EXISTS store_booking_holds_slot
+    ON store_booking_holds(product_id, start_at_ms, status);
+CREATE INDEX IF NOT EXISTS store_booking_holds_order
+    ON store_booking_holds(order_id);
+CREATE INDEX IF NOT EXISTS store_booking_holds_expiry
+    ON store_booking_holds(status, expires_at_ms);
+
+-- A bearer gift card is single-merchant store credit: the card row is the
+-- spendable promise, its balance is mirrored in the ledger wallet
+-- `giftcard:<card_id>`, and every movement is recorded in both. Only the
+-- SHA-256 of the claim secret is stored; the plaintext leaves the box once,
+-- inside the order's sealed one-shot delivery. `signature_b64` is the
+-- merchant's Ed25519 signature over the card record, so a holder can prove
+-- the card is authentic without calling the node.
+CREATE TABLE IF NOT EXISTS store_gift_cards (
+    card_id             TEXT PRIMARY KEY,
+    store_id            TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    denomination_minor  INTEGER NOT NULL CHECK (denomination_minor > 0),
+    initial_minor       INTEGER NOT NULL CHECK (initial_minor > 0),
+    balance_minor       INTEGER NOT NULL CHECK (balance_minor >= 0),
+    currency            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'issued'
+                        CHECK (status IN ('issued','claimed','partially_redeemed',
+                                          'depleted','expired','revoked')),
+    claim_hash          TEXT NOT NULL DEFAULT '',
+    holder_uid          TEXT NOT NULL DEFAULT '',
+    signature_b64       TEXT NOT NULL DEFAULT '',
+    issued_at_ms        INTEGER NOT NULL,
+    claimed_at_ms       INTEGER,
+    expires_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_gift_cards_holder
+    ON store_gift_cards(holder_uid, issued_at_ms DESC);
+CREATE INDEX IF NOT EXISTS store_gift_cards_order ON store_gift_cards(order_id);
+
+CREATE TABLE IF NOT EXISTS store_gift_card_movements (
+    movement_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id             TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    kind                TEXT NOT NULL CHECK (kind IN ('issue','redeem','refund')),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    balance_after_minor INTEGER NOT NULL CHECK (balance_after_minor >= 0),
+    ledger_txn_id       TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_gift_card_movements_card
+    ON store_gift_card_movements(card_id, movement_id);
+
+-- The anonymous notification outbox: one row per event, pulled by the
+-- caller's own pairwise_uid, delivered exactly once (the payload is wiped on
+-- read). No phone number, address or email exists anywhere in this table.
+CREATE TABLE IF NOT EXISTS store_notifications (
+    notification_id     TEXT PRIMARY KEY,
+    pairwise_uid        TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    payload_json        TEXT NOT NULL DEFAULT '{}',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','delivered')),
+    created_at_ms       INTEGER NOT NULL,
+    delivered_at_ms     INTEGER
+);
+CREATE INDEX IF NOT EXISTS store_notifications_uid
+    ON store_notifications(pairwise_uid, status, created_at_ms);
+
+-- One-time check-in credentials: only the hash is stored, and consuming one
+-- is the merchant's side of "the appointment actually happened".
+CREATE TABLE IF NOT EXISTS store_checkin_tokens (
+    token_hash          TEXT PRIMARY KEY,
+    order_id            TEXT NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    consumed_at_ms      INTEGER,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_checkin_tokens_order
+    ON store_checkin_tokens(order_id);
+
+-- ── v11: Service Suite 2.0 — identity, registry, subscriptions, entitlements ──
+-- Six identity subjects, kept in separate tables on purpose: a `pairwise_uid`
+-- (user) never fills a service slot, an operator is not a client, a session is
+-- not a credential, and an entitlement is a right, not an identity. Money-like
+-- fields are INTEGER minor units throughout; quotas are integers; nothing in
+-- this block is a currency.
+
+CREATE TABLE IF NOT EXISTS suite_service_identities (
+    service_id          TEXT PRIMARY KEY,
+    issuer_id           TEXT NOT NULL,
+    operator_id         TEXT NOT NULL DEFAULT '',
+    service_name        TEXT NOT NULL,
+    service_version     TEXT NOT NULL DEFAULT '1.0.0',
+    trust_level         TEXT NOT NULL DEFAULT 'self_hosted'
+                        CHECK (trust_level IN ('official','self_hosted','community','third_party')),
+    lifecycle_state     TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (lifecycle_state IN ('draft','active','suspended','revoked','retired')),
+    endpoint            TEXT NOT NULL DEFAULT '',
+    capabilities_json   TEXT NOT NULL DEFAULT '[]',
+    protocol_versions_json TEXT NOT NULL DEFAULT '[]',
+    public_key          TEXT NOT NULL DEFAULT '',
+    key_version         INTEGER NOT NULL DEFAULT 1 CHECK (key_version >= 1),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- Key history: rotation keeps the old key usable inside an explicit overlap
+-- window (`retiring` + valid_until_ms) and revocation cuts it immediately.
+CREATE TABLE IF NOT EXISTS suite_identity_keys (
+    service_id          TEXT NOT NULL,
+    key_version         INTEGER NOT NULL CHECK (key_version >= 1),
+    public_key          TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','retiring','revoked')),
+    valid_from_ms       INTEGER NOT NULL,
+    valid_until_ms      INTEGER,
+    revoked_at_ms       INTEGER,
+    reason              TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (service_id, key_version)
+);
+
+CREATE TABLE IF NOT EXISTS suite_operators (
+    operator_id         TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    public_key          TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_clients (
+    client_id           TEXT PRIMARY KEY,
+    operator_id         TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL,
+    public_key          TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_sessions (
+    session_id          TEXT PRIMARY KEY,
+    client_id           TEXT NOT NULL,
+    service_id          TEXT NOT NULL DEFAULT '',
+    granted_scopes_json TEXT NOT NULL DEFAULT '[]',
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked','expired')),
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS suite_sessions_client
+    ON suite_sessions(client_id, issued_at_ms DESC);
+
+-- One audit stream for every subject kind: rotation, revocation, migration,
+-- grant. `detail_json` holds the before/after without secrets.
+CREATE TABLE IF NOT EXISTS suite_identity_events (
+    event_id            TEXT PRIMARY KEY,
+    subject_kind        TEXT NOT NULL
+                        CHECK (subject_kind IN ('user','service','operator','client','session','entitlement')),
+    subject_id          TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_identity_events_subject
+    ON suite_identity_events(subject_kind, subject_id, created_at_ms DESC);
+
+-- ServicePackage 2.0. `status` is the review/publication lifecycle; the
+-- runtime truth lives in `health_status` and is updated by probes only — a
+-- `published` row with `health_status='unknown'` is exactly what it says.
+CREATE TABLE IF NOT EXISTS suite_packages (
+    package_id          TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL,
+    version             TEXT NOT NULL,
+    manifest_hash       TEXT NOT NULL,
+    package_json        TEXT NOT NULL,
+    signature           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft','pending_review','approved','published',
+                                          'suspended','deprecated','retired')),
+    health_status       TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (health_status IN ('unknown','healthy','degraded','unhealthy')),
+    last_health_at_ms   INTEGER,
+    review_note         TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    UNIQUE (service_id, version)
+);
+CREATE INDEX IF NOT EXISTS suite_packages_status
+    ON suite_packages(status, service_id);
+
+-- The publication pointer per service: rollback moves it, history stays.
+CREATE TABLE IF NOT EXISTS suite_registry (
+    service_id          TEXT PRIMARY KEY,
+    current_package_id  TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_package_events (
+    event_id            TEXT PRIMARY KEY,
+    package_id          TEXT NOT NULL,
+    from_status         TEXT NOT NULL DEFAULT '',
+    to_status           TEXT NOT NULL,
+    note                TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_package_events_pkg
+    ON suite_package_events(package_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS suite_plans (
+    plan_id             TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('free','trial','monthly','annual','usage_based',
+                                        'prepaid','enterprise','custom')),
+    price_minor         INTEGER NOT NULL DEFAULT 0 CHECK (price_minor >= 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    period_days         INTEGER NOT NULL DEFAULT 0 CHECK (period_days >= 0),
+    quota_json          TEXT NOT NULL DEFAULT '{}',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','retired')),
+    created_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS suite_subscriptions (
+    subscription_id     TEXT PRIMARY KEY,
+    plan_id             TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    state               TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('pending','active','past_due','grace_period',
+                                         'suspended','cancelled','expired')),
+    current_period_start_ms INTEGER NOT NULL DEFAULT 0,
+    current_period_end_ms   INTEGER NOT NULL DEFAULT 0,
+    state_deadline_ms   INTEGER,
+    payment_ref         TEXT NOT NULL DEFAULT '',
+    idempotency_key     TEXT UNIQUE,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_subscriptions_subject
+    ON suite_subscriptions(subject_id, service_id);
+
+-- Payment webhook events are the idempotency ledger for state transitions:
+-- event_id is UNIQUE, so a replayed callback answers the first transition.
+CREATE TABLE IF NOT EXISTS suite_subscription_events (
+    event_id            TEXT PRIMARY KEY,
+    subscription_id     TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    from_state          TEXT NOT NULL DEFAULT '',
+    to_state            TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_subscription_events_sub
+    ON suite_subscription_events(subscription_id, created_at_ms DESC);
+
+-- Entitlements are rights, not balances: quota_total/quota_used are integer
+-- counters; `signature` is a detached signature over the canonical body, so a
+-- stored row can be verified offline without trusting this database.
+CREATE TABLE IF NOT EXISTS suite_entitlements (
+    entitlement_id      TEXT PRIMARY KEY,
+    subject_id          TEXT NOT NULL,
+    issuer_id           TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    capability_id       TEXT NOT NULL,
+    scope               TEXT NOT NULL DEFAULT '*',
+    quota_total         INTEGER NOT NULL DEFAULT 0 CHECK (quota_total >= 0),
+    quota_used          INTEGER NOT NULL DEFAULT 0 CHECK (quota_used >= 0),
+    valid_from_ms       INTEGER NOT NULL,
+    expires_at_ms       INTEGER,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','suspended','revoked','expired','superseded')),
+    source              TEXT NOT NULL DEFAULT 'operator_grant'
+                        CHECK (source IN ('subscription','operator_grant',
+                                          'offline_credential','delegation')),
+    source_ref          TEXT NOT NULL DEFAULT '',
+    delegation_json     TEXT NOT NULL DEFAULT '{}',
+    signature           TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_entitlements_subject
+    ON suite_entitlements(subject_id, service_id, status);
+
+-- Server-side meter prices: the caller reports a quantity, never an amount.
+CREATE TABLE IF NOT EXISTS suite_meter_prices (
+    service_id          TEXT NOT NULL,
+    meter               TEXT NOT NULL
+                        CHECK (meter IN ('requests','tokens','compute_ms','storage_mb','media')),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    updated_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (service_id, meter)
+);
+
+CREATE TABLE IF NOT EXISTS suite_usage_events (
+    event_id            TEXT PRIMARY KEY,
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    service_id          TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    entitlement_id      TEXT NOT NULL DEFAULT '',
+    meter               TEXT NOT NULL
+                        CHECK (meter IN ('requests','tokens','compute_ms','storage_mb','media')),
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_minor    INTEGER NOT NULL CHECK (unit_price_minor >= 0),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor >= 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    occurred_at_ms      INTEGER NOT NULL,
+    received_at_ms      INTEGER NOT NULL,
+    reservation_id      TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS suite_usage_events_service
+    ON suite_usage_events(service_id, occurred_at_ms);
+
+CREATE TABLE IF NOT EXISTS suite_usage_reservations (
+    reservation_id      TEXT PRIMARY KEY,
+    subject_id          TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    meter               TEXT NOT NULL,
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT NOT NULL DEFAULT 'POPX-CP',
+    wallet_id           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'reserved'
+                        CHECK (status IN ('reserved','captured','released','refunded')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_usage_reservations_subject
+    ON suite_usage_reservations(subject_id, status);
+
+CREATE TABLE IF NOT EXISTS suite_settlement_runs (
+    run_id              TEXT PRIMARY KEY,
+    period_start_ms     INTEGER NOT NULL,
+    period_end_ms       INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    platform_fee_bps    INTEGER NOT NULL DEFAULT 0 CHECK (platform_fee_bps >= 0),
+    totals_json         TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+
+-- Layered channel key management (identity -> session -> epoch). Only
+-- fingerprints are stored; the derived keys live in the caller's process.
+-- This table tracks epochs and revocation — it never carries message bytes,
+-- and the shipped `popopx.channel.enc.v1` envelope is unchanged.
+CREATE TABLE IF NOT EXISTS suite_channel_epochs (
+    channel_id          TEXT NOT NULL,
+    epoch               INTEGER NOT NULL CHECK (epoch >= 1),
+    session_id          TEXT NOT NULL DEFAULT '',
+    identity_fingerprint TEXT NOT NULL,
+    session_fingerprint TEXT NOT NULL,
+    epoch_fingerprint   TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','retired','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    retired_at_ms       INTEGER,
+    PRIMARY KEY (channel_id, epoch)
+);
+
+CREATE TABLE IF NOT EXISTS suite_channel_sessions (
+    channel_session_id  TEXT PRIMARY KEY,
+    channel_kind        TEXT NOT NULL
+                        CHECK (channel_kind IN ('user_service','service_service','private')),
+    initiator_id        TEXT NOT NULL,
+    responder_id        TEXT NOT NULL,
+    channel_id          TEXT NOT NULL,
+    epoch               INTEGER NOT NULL DEFAULT 1,
+    state               TEXT NOT NULL DEFAULT 'active'
+                        CHECK (state IN ('active','closed','revoked','expired')),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS suite_channel_sessions_channel
+    ON suite_channel_sessions(channel_id, state);
+
+-- The three optional external adapters. Each row is independent: enabling or
+-- breaking one says nothing about the others or about the core gateway.
+CREATE TABLE IF NOT EXISTS suite_adapters (
+    adapter_id          TEXT PRIMARY KEY
+                        CHECK (adapter_id IN ('chat','bot_studio','mac_node')),
+    endpoint            TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'disabled'
+                        CHECK (status IN ('enabled','disabled','revoked')),
+    health_status       TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (health_status IN ('unknown','healthy','degraded','disconnected')),
+    failure_count       INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+    next_retry_ms       INTEGER NOT NULL DEFAULT 0,
+    last_ok_ms          INTEGER,
+    last_error          TEXT NOT NULL DEFAULT '',
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- SignedServiceCredential issuance registry; verification is stateless once
+-- the signature checks out, but revocation must be immediate, so every issued
+-- credential keeps a row that verification consults.
+CREATE TABLE IF NOT EXISTS suite_service_credentials (
+    credential_id       TEXT PRIMARY KEY,
+    client_id           TEXT NOT NULL,
+    service_id          TEXT NOT NULL,
+    capability_id       TEXT NOT NULL,
+    scope               TEXT NOT NULL DEFAULT '*',
+    audience            TEXT NOT NULL,
+    quota               INTEGER NOT NULL DEFAULT 0 CHECK (quota >= 0),
+    issued_at_ms        INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    signature           TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS suite_service_credentials_service
+    ON suite_service_credentials(service_id, status);
+
+-- ── v9: the double-entry platform ledger (POPX-CP, integer minor units) ───
+-- `ledger_wallets` is the only balance; every change is a transaction whose
+-- two entries balance, and the transaction row is chained to the previous
+-- one by hash. The append-only triggers below make "correct the history"
+-- impossible by UPDATE or DELETE — a correction is a new transaction.
+CREATE TABLE IF NOT EXISTS ledger_wallets (
+    wallet_id           TEXT PRIMARY KEY,
+    owner               TEXT NOT NULL,
+    currency            TEXT NOT NULL,
+    available_minor     INTEGER NOT NULL DEFAULT 0 CHECK (available_minor >= 0),
+    reserved_minor      INTEGER NOT NULL DEFAULT 0 CHECK (reserved_minor >= 0),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_transactions (
+    txn_id              TEXT PRIMARY KEY,
+    wallet_id           TEXT NOT NULL,
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('grant','reserve','capture','release','refund',
+                                        'gift_card_issue','gift_card_redeem','gift_card_refund',
+                                        'usage_reserve','usage_capture','usage_release','usage_refund')),
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    prev_hash           TEXT NOT NULL,
+    entry_hash          TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_transactions_wallet
+    ON ledger_transactions(wallet_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    entry_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    txn_id              TEXT NOT NULL REFERENCES ledger_transactions(txn_id),
+    account             TEXT NOT NULL,
+    direction           TEXT NOT NULL CHECK (direction IN ('debit','credit')),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_entries_txn ON ledger_entries(txn_id);
+
+CREATE TABLE IF NOT EXISTS ledger_pricing_snapshots (
+    snapshot_id         TEXT PRIMARY KEY,
+    sku                 TEXT NOT NULL DEFAULT '',
+    order_id            TEXT NOT NULL DEFAULT '',
+    unit_price_minor    INTEGER NOT NULL,
+    quantity            INTEGER NOT NULL,
+    total_minor         INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    captured_at_ms      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_refund_records (
+    refund_id           TEXT PRIMARY KEY,
+    txn_id              TEXT NOT NULL,
+    order_id            TEXT NOT NULL,
+    amount_minor        INTEGER NOT NULL,
+    currency            TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ledger_refund_records_order
+    ON ledger_refund_records(order_id);
+
+CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_update
+BEFORE UPDATE ON ledger_transactions
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_transactions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_delete
+BEFORE DELETE ON ledger_transactions
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_transactions is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_entries_no_update
+BEFORE UPDATE ON ledger_entries
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_entries is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_entries_no_delete
+BEFORE DELETE ON ledger_entries
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_entries is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_refund_records_no_update
+BEFORE UPDATE ON ledger_refund_records
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_refund_records is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_refund_records_no_delete
+BEFORE DELETE ON ledger_refund_records
+BEGIN
+    SELECT RAISE(ABORT, 'ledger_refund_records is append-only');
+END;
+
+-- ── Business Commerce & Workflow (schema v12) ──────────────────────────────
+-- One merchant row per storefront; `service_id` is the public identity the
+-- connection URI names. Customers never get a row: every customer-facing fact
+-- hangs off an opaque pairwise_connection_id.
+CREATE TABLE IF NOT EXISTS biz_merchants (
+    merchant_id         TEXT PRIMARY KEY,
+    service_id          TEXT NOT NULL UNIQUE,
+    display_name        TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    industry            TEXT NOT NULL,
+    routing_mode        TEXT NOT NULL DEFAULT 'bot_first'
+                        CHECK (routing_mode IN ('bot_first','human_only','hybrid')),
+    availability        TEXT NOT NULL DEFAULT 'online'
+                        CHECK (availability IN ('online','offline')),
+    onboarding_state    TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (onboarding_state IN ('draft','ready')),
+    certification_status TEXT NOT NULL DEFAULT 'self_declared'
+                        CHECK (certification_status IN ('self_declared','verified')),
+    service_public_key  TEXT NOT NULL DEFAULT '',
+    welcome_message     TEXT NOT NULL DEFAULT '',
+    erp_webhook_url     TEXT NOT NULL DEFAULT '',
+    erp_key_id          TEXT NOT NULL DEFAULT '',
+    erp_enabled         INTEGER NOT NULL DEFAULT 0,
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_merchants_industry ON biz_merchants(industry);
+
+CREATE TABLE IF NOT EXISTS biz_connection_tokens (
+    token_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    token_hash          TEXT NOT NULL UNIQUE,
+    token_prefix        TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'channel'
+                        CHECK (kind IN ('channel','session')),
+    pairwise_connection_id TEXT NOT NULL DEFAULT '',
+    scopes_json         TEXT NOT NULL DEFAULT '[]',
+    state               TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS biz_connection_tokens_merchant
+    ON biz_connection_tokens(merchant_id, state);
+CREATE INDEX IF NOT EXISTS biz_connection_tokens_pair
+    ON biz_connection_tokens(pairwise_connection_id, state);
+
+CREATE TABLE IF NOT EXISTS biz_catalog_items (
+    item_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    external_item_id    TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    fulfillment_type    TEXT NOT NULL
+                        CHECK (fulfillment_type IN ('physical_goods','local_service','digital_entitlement','ai_compute')),
+    price_minor         INTEGER NOT NULL DEFAULT 0,
+    currency            TEXT NOT NULL DEFAULT 'CNY',
+    credit_unit         TEXT NOT NULL DEFAULT '',
+    inventory           INTEGER NOT NULL DEFAULT 0,
+    sku                 TEXT NOT NULL DEFAULT '',
+    listing_state       TEXT NOT NULL DEFAULT 'listed'
+                        CHECK (listing_state IN ('listed','unlisted','archived')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    UNIQUE (merchant_id, external_item_id)
+);
+CREATE INDEX IF NOT EXISTS biz_catalog_items_merchant
+    ON biz_catalog_items(merchant_id, listing_state);
+
+-- Video channel items (schema v16). A video is a listed content item owned by
+-- one merchant; `required_item_id` optionally gates playback on a
+-- digital_entitlement catalog line (paid video). `media_ref_sealed` holds the
+-- encrypted media access reference (vault) or a one-way opaque token.
+CREATE TABLE IF NOT EXISTS biz_video_items (
+    video_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    external_video_id   TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    cover_url           TEXT NOT NULL DEFAULT '',
+    duration_ms         INTEGER NOT NULL DEFAULT 0,
+    media_ref_sealed    TEXT NOT NULL DEFAULT '',
+    required_item_id    TEXT NOT NULL DEFAULT '',
+    listing_state       TEXT NOT NULL DEFAULT 'listed'
+                        CHECK (listing_state IN ('draft','listed','unlisted','archived')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    published_at_ms     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (merchant_id, external_video_id)
+);
+CREATE INDEX IF NOT EXISTS biz_video_items_merchant
+    ON biz_video_items(merchant_id, listing_state);
+
+CREATE TABLE IF NOT EXISTS biz_carts (
+    cart_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    items_json          TEXT NOT NULL DEFAULT '[]',
+    status              TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open','ordered','abandoned')),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_carts_pair
+    ON biz_carts(pairwise_connection_id, merchant_id);
+
+CREATE TABLE IF NOT EXISTS biz_orders (
+    order_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    cart_id             TEXT NOT NULL DEFAULT '',
+    external_order_id   TEXT NOT NULL DEFAULT '',
+    state               TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (state IN ('draft','pending_confirmation','confirmed','processing','fulfilled','completed','cancelled','refund_requested','refunded')),
+    items_json          TEXT NOT NULL DEFAULT '[]',
+    total_minor         INTEGER NOT NULL DEFAULT 0,
+    currency            TEXT NOT NULL DEFAULT 'CNY',
+    delivery_address_sealed TEXT NOT NULL DEFAULT '',
+    consent_id          TEXT NOT NULL DEFAULT '',
+    erp_synced          INTEGER NOT NULL DEFAULT 0,
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_orders_pair
+    ON biz_orders(pairwise_connection_id, state);
+CREATE INDEX IF NOT EXISTS biz_orders_merchant
+    ON biz_orders(merchant_id, created_at_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS biz_orders_external
+    ON biz_orders(merchant_id, external_order_id) WHERE external_order_id <> '';
+
+CREATE TABLE IF NOT EXISTS biz_order_events (
+    event_pk            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            TEXT NOT NULL REFERENCES biz_orders(order_id) ON DELETE CASCADE,
+    from_state          TEXT NOT NULL,
+    to_state            TEXT NOT NULL,
+    actor               TEXT NOT NULL DEFAULT 'merchant',
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    ts_ms               INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS biz_booking_slots (
+    slot_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    item_id             TEXT NOT NULL DEFAULT '',
+    starts_at_ms        INTEGER NOT NULL,
+    ends_at_ms          INTEGER NOT NULL,
+    capacity            INTEGER NOT NULL DEFAULT 1,
+    booked              INTEGER NOT NULL DEFAULT 0,
+    state               TEXT NOT NULL DEFAULT 'open'
+                        CHECK (state IN ('open','full','cancelled')),
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_booking_slots_window
+    ON biz_booking_slots(merchant_id, starts_at_ms);
+
+CREATE TABLE IF NOT EXISTS biz_workflows (
+    workflow_id         TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('booking','quote','approval','file_submission')),
+    state               TEXT NOT NULL
+                        CHECK (state IN ('open','pending','approved','rejected','expired','cancelled','completed')),
+    subject_id          TEXT NOT NULL DEFAULT '',
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    attachments_json    TEXT NOT NULL DEFAULT '[]',
+    receipt_signature   TEXT NOT NULL DEFAULT '',
+    expires_at_ms       INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_workflows_pair
+    ON biz_workflows(pairwise_connection_id, kind);
+
+CREATE TABLE IF NOT EXISTS biz_after_sales (
+    ticket_id           TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    order_id            TEXT NOT NULL DEFAULT '',
+    kind                TEXT NOT NULL
+                        CHECK (kind IN ('refund','exchange','repair','dispute')),
+    state               TEXT NOT NULL DEFAULT 'open'
+                        CHECK (state IN ('open','approved','rejected','resolved','cancelled')),
+    reason              TEXT NOT NULL DEFAULT '',
+    resolution_json     TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_after_sales_pair
+    ON biz_after_sales(pairwise_connection_id, state);
+
+CREATE TABLE IF NOT EXISTS biz_customer_consents (
+    consent_id          TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    scopes_json         TEXT NOT NULL DEFAULT '[]',
+    refs_json           TEXT NOT NULL DEFAULT '{}',
+    status              TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','revoked')),
+    created_at_ms       INTEGER NOT NULL,
+    revoked_at_ms       INTEGER,
+    revoked_reason      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS biz_customer_consents_pair
+    ON biz_customer_consents(pairwise_connection_id, status);
+CREATE INDEX IF NOT EXISTS biz_customer_consents_merchant
+    ON biz_customer_consents(merchant_id, pairwise_connection_id, status);
+
+CREATE TABLE IF NOT EXISTS biz_webhook_deliveries (
+    delivery_id         TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    direction           TEXT NOT NULL CHECK (direction IN ('outbound','inbound')),
+    event_type          TEXT NOT NULL,
+    event_id            TEXT NOT NULL,
+    payload_json        TEXT NOT NULL DEFAULT '{}',
+    signature           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','delivering','delivered','failed','dead_letter','received','rejected')),
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    next_attempt_ms     INTEGER,
+    last_error          TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    UNIQUE (merchant_id, direction, event_id)
+);
+CREATE INDEX IF NOT EXISTS biz_webhook_deliveries_due
+    ON biz_webhook_deliveries(status, next_attempt_ms);
+
+CREATE TABLE IF NOT EXISTS biz_audit (
+    audit_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms               INTEGER NOT NULL,
+    merchant_id         TEXT NOT NULL,
+    subject_kind        TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    detail_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS biz_audit_merchant
+    ON biz_audit(merchant_id, audit_id DESC);
+
+CREATE TABLE IF NOT EXISTS biz_kb_docs (
+    doc_id              TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    title               TEXT NOT NULL,
+    body                TEXT NOT NULL,
+    digest              TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_kb_docs_merchant ON biz_kb_docs(merchant_id);
+
+CREATE TABLE IF NOT EXISTS biz_ai_tasks (
+    task_id             TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL REFERENCES biz_merchants(merchant_id) ON DELETE CASCADE,
+    pairwise_connection_id TEXT NOT NULL,
+    adapter_id          TEXT NOT NULL DEFAULT 'bot_studio',
+    kind                TEXT NOT NULL DEFAULT 'support_reply',
+    prompt              TEXT NOT NULL DEFAULT '',
+    state               TEXT NOT NULL DEFAULT 'proposed'
+                        CHECK (state IN ('proposed','approved','dispatched','completed','failed','cancelled')),
+    approval_token_hash TEXT NOT NULL DEFAULT '',
+    progress_json       TEXT NOT NULL DEFAULT '{}',
+    result_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS biz_ai_tasks_merchant ON biz_ai_tasks(merchant_id, state);
+
+CREATE TRIGGER IF NOT EXISTS biz_audit_no_update
+BEFORE UPDATE ON biz_audit
+BEGIN
+    SELECT RAISE(ABORT, 'biz_audit is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS biz_audit_no_delete
+BEFORE DELETE ON biz_audit
+BEGIN
+    SELECT RAISE(ABORT, 'biz_audit is append-only');
+END;
+
+-- ───────────────── chat node: pushes, broadcast, auto-reply (schema v14) ──
+-- A business connection is created by redeeming a `bct_` channel token, and
+-- nothing in that handshake names the chat contact who did the redeeming. A
+-- connect card sent to a follower is minted *per contact* here, so the
+-- follow-up chat pushes (order paid, booking reminder, redemption) have a
+-- real chat window to land in instead of an anonymous pairwise id.
+CREATE TABLE IF NOT EXISTS biz_connect_contacts (
+    token_id            TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL,
+    contact_id          INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS biz_contact_bindings (
+    pairwise_connection_id TEXT PRIMARY KEY,
+    merchant_id         TEXT NOT NULL,
+    contact_id          INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    revoked_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS biz_contact_bindings_contact
+    ON biz_contact_bindings(contact_id, revoked_at_ms);
+CREATE INDEX IF NOT EXISTS biz_contact_bindings_merchant
+    ON biz_contact_bindings(merchant_id, revoked_at_ms);
+
+-- One row per push attempted, keyed by the event that caused it. The primary
+-- key is the dedupe guard: a retried business hook, a gateway restart and the
+-- booking-reminder sweep can all see the same transition, and the follower
+-- must be told once.
+CREATE TABLE IF NOT EXISTS notify_events (
+    event_key           TEXT PRIMARY KEY,
+    kind                TEXT NOT NULL,
+    merchant_id         TEXT NOT NULL DEFAULT '',
+    subject_id          TEXT NOT NULL DEFAULT '',
+    contact_id          INTEGER,
+    status              TEXT NOT NULL DEFAULT 'recorded'
+                        CHECK (status IN ('recorded','sent','queued','failed','skipped')),
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notify_events_contact
+    ON notify_events(contact_id, created_at_ms DESC);
+
+-- Broadcast campaigns. `pacing_anchor_ms`/`pacing_sent` are the rate smoother:
+-- at time t the campaign may have released floor((t-anchor)*rate/60000)+1
+-- messages, so a bulk notice goes out evenly instead of as a burst and the
+-- pacing survives a restart because it is persisted, not held in memory.
+CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+    campaign_id         TEXT PRIMARY KEY,
+    title               TEXT NOT NULL,
+    body_text           TEXT NOT NULL,
+    audience_tags_json  TEXT NOT NULL DEFAULT '[]',
+    rate_per_minute     INTEGER NOT NULL DEFAULT 30
+                        CHECK (rate_per_minute BETWEEN 1 AND 600),
+    status              TEXT NOT NULL DEFAULT 'running'
+                        CHECK (status IN ('draft','running','paused','done','cancelled')),
+    pacing_anchor_ms    INTEGER NOT NULL,
+    pacing_sent         INTEGER NOT NULL DEFAULT 0,
+    total               INTEGER NOT NULL DEFAULT 0,
+    merchant_id         TEXT NOT NULL DEFAULT '',
+    card_json           TEXT NOT NULL DEFAULT '',
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS broadcast_deliveries (
+    campaign_id         TEXT NOT NULL,
+    contact_id          INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued','sent','failed','skipped')),
+    error               TEXT NOT NULL DEFAULT '',
+    ts_ms               INTEGER NOT NULL,
+    PRIMARY KEY (campaign_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS broadcast_deliveries_queue
+    ON broadcast_deliveries(campaign_id, status, contact_id);
+
+-- Keyword auto-reply rules. `business_target` rows answer 商城/预约/订单 with
+-- the customer's own signed business cards; plain rows send `reply_text`.
+-- Disabled rules stay stored so the console toggle is not a delete.
+CREATE TABLE IF NOT EXISTS auto_reply_rules (
+    rule_id             TEXT PRIMARY KEY,
+    priority            INTEGER NOT NULL DEFAULT 100,
+    match_mode          TEXT NOT NULL DEFAULT 'exact'
+                        CHECK (match_mode IN ('exact','contains')),
+    keywords_json       TEXT NOT NULL,
+    reply_text          TEXT NOT NULL DEFAULT '',
+    business_target     TEXT NOT NULL DEFAULT ''
+                        CHECK (business_target IN ('','store','booking','orders')),
+    enabled             INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
 """
 
 # The v2 shape of `callbacks`, rebuilt by `Database._migrate`; the column list
@@ -1337,6 +2684,725 @@ class Database:
                     " ON h5_auth_nonces (created_at_ms)"
                 )
                 conn.execute("PRAGMA user_version=5")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 6:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` created the v6 tables; this step is the
+                # honest bookmark for a file that only reached v5.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS runtime_config ("
+                    " scope TEXT NOT NULL,"
+                    " name TEXT NOT NULL,"
+                    " sealed TEXT NOT NULL,"
+                    " meta_json TEXT NOT NULL DEFAULT '{}',"
+                    " updated_at_ms INTEGER NOT NULL,"
+                    " updated_by TEXT NOT NULL DEFAULT '',"
+                    " PRIMARY KEY (scope, name))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS runtime_config_audit ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " ts_ms INTEGER NOT NULL,"
+                    " actor TEXT NOT NULL,"
+                    " action TEXT NOT NULL,"
+                    " scope TEXT NOT NULL,"
+                    " name TEXT NOT NULL,"
+                    " detail_json TEXT NOT NULL DEFAULT '{}')"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runtime_config_audit_ts"
+                    " ON runtime_config_audit(ts_ms DESC)"
+                )
+                conn.execute("PRAGMA user_version=6")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 7:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` already created the v7 tables; this
+                # step is the honest bookmark for a file that only reached v6.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_agents ("
+                    " agent_id TEXT PRIMARY KEY,"
+                    " product TEXT NOT NULL"
+                    "  CHECK (product IN ('bot-studio','service-suite','mac-node','client')),"
+                    " public_key TEXT NOT NULL,"
+                    " capabilities_json TEXT NOT NULL,"
+                    " endpoint TEXT NOT NULL,"
+                    " consecutive_failures INTEGER NOT NULL DEFAULT 0,"
+                    " last_heartbeat_ms INTEGER NOT NULL,"
+                    " last_failure_ms INTEGER,"
+                    " registered_at_ms INTEGER NOT NULL,"
+                    " updated_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_tasks ("
+                    " task_id TEXT PRIMARY KEY,"
+                    " source_product TEXT NOT NULL,"
+                    " source_agent_id TEXT NOT NULL,"
+                    " target_capability TEXT NOT NULL,"
+                    " target_agent_id TEXT NOT NULL DEFAULT '',"
+                    " status TEXT NOT NULL DEFAULT 'queued'"
+                    "  CHECK (status IN ('queued','dispatched','succeeded','failed',"
+                    "                    'timed_out','delivery_failed')),"
+                    " request_sha256 TEXT NOT NULL,"
+                    " envelope_json TEXT NOT NULL,"
+                    " result_json TEXT,"
+                    " error_json TEXT,"
+                    " attempts INTEGER NOT NULL DEFAULT 0,"
+                    " issued_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL,"
+                    " dispatched_at_ms INTEGER,"
+                    " completed_at_ms INTEGER,"
+                    " updated_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_replays ("
+                    " source_agent_id TEXT NOT NULL,"
+                    " nonce TEXT NOT NULL,"
+                    " task_id TEXT NOT NULL,"
+                    " envelope_sha256 TEXT NOT NULL,"
+                    " seen_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL,"
+                    " PRIMARY KEY (source_agent_id, nonce))"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS pap_agents_product ON pap_agents(product)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_tasks_target ON pap_tasks(target_agent_id, status)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_tasks_browse"
+                    " ON pap_tasks(status, updated_at_ms DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_replays_expiry ON pap_replays(expires_at_ms)"
+                )
+                conn.execute("PRAGMA user_version=7")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 8:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # `executescript(_DDL)` already created the v8 tables; the
+                # columns on `pap_agents` need ALTER because the table exists,
+                # and `pap_tasks` needs a rebuild because SQLite cannot widen a
+                # CHECK constraint in place. The rebuild copies every row and
+                # recreates the indexes the DROP took with it.
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(pap_agents)").fetchall()
+                }
+                for name, ddl in (
+                    ("transport",
+                     "ALTER TABLE pap_agents ADD COLUMN transport TEXT NOT NULL DEFAULT 'push'"
+                     " CHECK (transport IN ('push','pull'))"),
+                    ("org_id",
+                     "ALTER TABLE pap_agents ADD COLUMN org_id TEXT NOT NULL DEFAULT ''"),
+                    ("display_name",
+                     "ALTER TABLE pap_agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"),
+                    ("status",
+                     "ALTER TABLE pap_agents ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+                     " CHECK (status IN ('active','disabled'))"),
+                ):
+                    if name not in columns:
+                        conn.execute(ddl)
+                task_sql = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pap_tasks'"
+                ).fetchone()
+                if task_sql is None:
+                    raise RuntimeError("pap_tasks is missing; cannot apply schema v8")
+                if "'leased'" not in str(task_sql[0] or ""):
+                    conn.execute(
+                        "CREATE TABLE pap_tasks_v8 ("
+                        " task_id TEXT PRIMARY KEY,"
+                        " source_product TEXT NOT NULL,"
+                        " source_agent_id TEXT NOT NULL,"
+                        " target_capability TEXT NOT NULL,"
+                        " target_agent_id TEXT NOT NULL DEFAULT '',"
+                        " status TEXT NOT NULL DEFAULT 'queued'"
+                        "  CHECK (status IN ('queued','leased','dispatched','succeeded',"
+                        "                    'failed','timed_out','delivery_failed')),"
+                        " request_sha256 TEXT NOT NULL,"
+                        " envelope_json TEXT NOT NULL,"
+                        " result_json TEXT,"
+                        " error_json TEXT,"
+                        " attempts INTEGER NOT NULL DEFAULT 0,"
+                        " issued_at_ms INTEGER NOT NULL,"
+                        " expires_at_ms INTEGER NOT NULL,"
+                        " dispatched_at_ms INTEGER,"
+                        " completed_at_ms INTEGER,"
+                        " updated_at_ms INTEGER NOT NULL)"
+                    )
+                    conn.execute(
+                        "INSERT INTO pap_tasks_v8 (task_id, source_product, source_agent_id,"
+                        " target_capability, target_agent_id, status, request_sha256,"
+                        " envelope_json, result_json, error_json, attempts, issued_at_ms,"
+                        " expires_at_ms, dispatched_at_ms, completed_at_ms, updated_at_ms)"
+                        " SELECT task_id, source_product, source_agent_id, target_capability,"
+                        " target_agent_id, status, request_sha256, envelope_json, result_json,"
+                        " error_json, attempts, issued_at_ms, expires_at_ms, dispatched_at_ms,"
+                        " completed_at_ms, updated_at_ms FROM pap_tasks"
+                    )
+                    conn.execute("DROP TABLE pap_tasks")
+                    conn.execute("ALTER TABLE pap_tasks_v8 RENAME TO pap_tasks")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS pap_tasks_target"
+                        " ON pap_tasks(target_agent_id, status)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS pap_tasks_browse"
+                        " ON pap_tasks(status, updated_at_ms DESC)"
+                    )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS organizations ("
+                    " org_id TEXT PRIMARY KEY,"
+                    " display_name TEXT NOT NULL,"
+                    " status TEXT NOT NULL DEFAULT 'active'"
+                    "  CHECK (status IN ('active','suspended')),"
+                    " created_at_ms INTEGER NOT NULL,"
+                    " updated_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_credentials ("
+                    " credential_id TEXT PRIMARY KEY,"
+                    " agent_id TEXT NOT NULL,"
+                    " org_id TEXT NOT NULL DEFAULT '',"
+                    " token_hash TEXT NOT NULL UNIQUE,"
+                    " token_prefix TEXT NOT NULL,"
+                    " label TEXT NOT NULL DEFAULT '',"
+                    " scopes_json TEXT NOT NULL,"
+                    " status TEXT NOT NULL DEFAULT 'active'"
+                    "  CHECK (status IN ('active','revoked')),"
+                    " created_at_ms INTEGER NOT NULL,"
+                    " last_used_ms INTEGER,"
+                    " revoked_at_ms INTEGER)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS agent_credentials_agent"
+                    " ON agent_credentials(agent_id)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_grants ("
+                    " grant_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " agent_id TEXT NOT NULL,"
+                    " capability TEXT NOT NULL,"
+                    " granted_by TEXT NOT NULL DEFAULT '',"
+                    " created_at_ms INTEGER NOT NULL,"
+                    " UNIQUE (agent_id, capability))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_credential_audit ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " ts_ms INTEGER NOT NULL,"
+                    " credential_id TEXT NOT NULL,"
+                    " agent_id TEXT NOT NULL,"
+                    " action TEXT NOT NULL,"
+                    " actor TEXT NOT NULL DEFAULT '',"
+                    " detail_json TEXT NOT NULL DEFAULT '{}')"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS agent_credential_audit_ts"
+                    " ON agent_credential_audit(ts_ms DESC)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pap_leases ("
+                    " task_id TEXT PRIMARY KEY,"
+                    " lease_id TEXT NOT NULL,"
+                    " agent_id TEXT NOT NULL,"
+                    " status TEXT NOT NULL DEFAULT 'active'"
+                    "  CHECK (status IN ('active','acked','expired')),"
+                    " leased_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS pap_leases_agent"
+                    " ON pap_leases(agent_id, status)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS compute_approvals ("
+                    " approval_id TEXT PRIMARY KEY,"
+                    " task_id TEXT NOT NULL,"
+                    " capability TEXT NOT NULL,"
+                    " workspace_id TEXT NOT NULL,"
+                    " node_id TEXT NOT NULL DEFAULT '',"
+                    " org_id TEXT NOT NULL DEFAULT '',"
+                    " status TEXT NOT NULL DEFAULT 'pending'"
+                    "  CHECK (status IN ('pending','consumed','revoked')),"
+                    " issued_at_ms INTEGER NOT NULL,"
+                    " expires_at_ms INTEGER NOT NULL,"
+                    " created_by TEXT NOT NULL DEFAULT '',"
+                    " consumed_at_ms INTEGER,"
+                    " consumed_by TEXT NOT NULL DEFAULT '')"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS compute_approvals_status"
+                    " ON compute_approvals(status, expires_at_ms)"
+                )
+                conn.execute("PRAGMA user_version=8")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 9:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Every v9 object is a new table, index or trigger that
+                # `executescript(_DDL)` has already created (all CREATE IF NOT
+                # EXISTS), so this step records the bookmark and nothing else.
+                conn.execute("PRAGMA user_version=9")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 10:
+            # Four CHECK vocabularies widened (product kinds, quote and order
+            # fulfilment, ledger kinds), and SQLite cannot alter a CHECK in
+            # place. Each affected table is rebuilt with the new shape under a
+            # `_v10` name, copied row-for-row, dropped and renamed back, using
+            # SQLite's documented table-rebuild procedure: enforcement is off
+            # *outside* the transaction (the pragma is a no-op mid-txn), so the
+            # DROP of `store_products` cannot fire its ON DELETE CASCADE into
+            # `store_inventory` and the same holds for the other referencing
+            # tables. `foreign_key_check` re-verifies the copied rows before
+            # COMMIT, and enforcement returns in the `finally` either way.
+            # Ledger hashes are computed over column values only, so the chain
+            # survives a rebuild untouched.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    def _needs_rebuild(name: str, marker: str) -> bool:
+                        row = conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                            (name,),
+                        ).fetchone()
+                        return row is not None and marker not in str(row[0] or "")
+
+                    if _needs_rebuild("store_products", "'booking'"):
+                        conn.execute(
+                            "CREATE TABLE store_products_v10 ("
+                            " product_id TEXT PRIMARY KEY,"
+                            " sku TEXT NOT NULL UNIQUE,"
+                            " name TEXT NOT NULL,"
+                            " description TEXT NOT NULL DEFAULT '',"
+                            " price_minor INTEGER NOT NULL CHECK (price_minor >= 0),"
+                            " currency TEXT NOT NULL,"
+                            " kind TEXT NOT NULL DEFAULT 'digital'"
+                            "  CHECK (kind IN ('digital','physical','booking','gift_card')),"
+                            " status TEXT NOT NULL DEFAULT 'active'"
+                            "  CHECK (status IN ('active','archived')),"
+                            " metadata_json TEXT NOT NULL DEFAULT '{}',"
+                            " created_at_ms INTEGER NOT NULL,"
+                            " updated_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO store_products_v10 SELECT product_id, sku, name,"
+                            " description, price_minor, currency, kind, status, metadata_json,"
+                            " created_at_ms, updated_at_ms FROM store_products"
+                        )
+                        conn.execute("DROP TABLE store_products")
+                        conn.execute(
+                            "ALTER TABLE store_products_v10 RENAME TO store_products"
+                        )
+
+                    if _needs_rebuild("store_quotes", "'booking'"):
+                        conn.execute(
+                            "CREATE TABLE store_quotes_v10 ("
+                            " quote_id TEXT PRIMARY KEY,"
+                            " store_id TEXT NOT NULL,"
+                            " pairwise_uid TEXT NOT NULL,"
+                            " sku TEXT NOT NULL,"
+                            " product_id TEXT NOT NULL,"
+                            " quantity INTEGER NOT NULL CHECK (quantity > 0),"
+                            " unit_price_minor INTEGER NOT NULL CHECK (unit_price_minor >= 0),"
+                            " total_minor INTEGER NOT NULL CHECK (total_minor >= 0),"
+                            " currency TEXT NOT NULL,"
+                            " payment_method TEXT NOT NULL,"
+                            " fulfillment TEXT NOT NULL"
+                            "  CHECK (fulfillment IN ('digital','physical','booking','gift_card')),"
+                            " status TEXT NOT NULL DEFAULT 'open'"
+                            "  CHECK (status IN ('open','consumed','expired')),"
+                            " payload_b64 TEXT NOT NULL,"
+                            " signature_b64 TEXT NOT NULL,"
+                            " approval_hash TEXT NOT NULL,"
+                            " issued_at_ms INTEGER NOT NULL,"
+                            " expires_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO store_quotes_v10 SELECT quote_id, store_id,"
+                            " pairwise_uid, sku, product_id, quantity, unit_price_minor,"
+                            " total_minor, currency, payment_method, fulfillment, status,"
+                            " payload_b64, signature_b64, approval_hash, issued_at_ms,"
+                            " expires_at_ms FROM store_quotes"
+                        )
+                        conn.execute("DROP TABLE store_quotes")
+                        conn.execute("ALTER TABLE store_quotes_v10 RENAME TO store_quotes")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS store_quotes_expiry"
+                            " ON store_quotes(status, expires_at_ms)"
+                        )
+
+                    if _needs_rebuild("store_orders", "'booking'"):
+                        conn.execute(
+                            "CREATE TABLE store_orders_v10 ("
+                            " order_id TEXT PRIMARY KEY,"
+                            " quote_id TEXT NOT NULL UNIQUE REFERENCES store_quotes(quote_id),"
+                            " store_id TEXT NOT NULL,"
+                            " pairwise_uid TEXT NOT NULL,"
+                            " sku TEXT NOT NULL,"
+                            " product_id TEXT NOT NULL,"
+                            " quantity INTEGER NOT NULL CHECK (quantity > 0),"
+                            " unit_price_minor INTEGER NOT NULL CHECK (unit_price_minor >= 0),"
+                            " total_minor INTEGER NOT NULL CHECK (total_minor >= 0),"
+                            " currency TEXT NOT NULL,"
+                            " payment_method TEXT NOT NULL,"
+                            " fulfillment TEXT NOT NULL"
+                            "  CHECK (fulfillment IN ('digital','physical','booking','gift_card')),"
+                            " status TEXT NOT NULL DEFAULT 'pending_approval'"
+                            "  CHECK (status IN ('pending_approval','authorized','paid',"
+                            "                    'executing','fulfilled','refunded','cancelled')),"
+                            " payment_ref TEXT NOT NULL DEFAULT '',"
+                            " delivery_sha256 TEXT NOT NULL DEFAULT '',"
+                            " delivery_state TEXT NOT NULL DEFAULT 'pending'"
+                            "  CHECK (delivery_state IN ('pending','ready','delivered','address_pending')),"
+                            " delivery_sealed TEXT NOT NULL DEFAULT '',"
+                            " address_sealed TEXT NOT NULL DEFAULT '',"
+                            " address_revealed INTEGER NOT NULL DEFAULT 0"
+                            "  CHECK (address_revealed IN (0,1)),"
+                            " created_at_ms INTEGER NOT NULL,"
+                            " updated_at_ms INTEGER NOT NULL,"
+                            " paid_at_ms INTEGER,"
+                            " fulfilled_at_ms INTEGER,"
+                            " refunded_at_ms INTEGER,"
+                            " cancelled_at_ms INTEGER)"
+                        )
+                        conn.execute(
+                            "INSERT INTO store_orders_v10 SELECT order_id, quote_id, store_id,"
+                            " pairwise_uid, sku, product_id, quantity, unit_price_minor,"
+                            " total_minor, currency, payment_method, fulfillment, status,"
+                            " payment_ref, delivery_sha256, delivery_state, delivery_sealed,"
+                            " address_sealed, address_revealed, created_at_ms, updated_at_ms,"
+                            " paid_at_ms, fulfilled_at_ms, refunded_at_ms, cancelled_at_ms"
+                            " FROM store_orders"
+                        )
+                        conn.execute("DROP TABLE store_orders")
+                        conn.execute("ALTER TABLE store_orders_v10 RENAME TO store_orders")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS store_orders_pairwise"
+                            " ON store_orders(pairwise_uid, created_at_ms DESC)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS store_orders_status"
+                            " ON store_orders(status, updated_at_ms DESC)"
+                        )
+
+                    if _needs_rebuild("ledger_transactions", "'gift_card_issue'"):
+                        conn.execute(
+                            "CREATE TABLE ledger_transactions_v10 ("
+                            " txn_id TEXT PRIMARY KEY,"
+                            " wallet_id TEXT NOT NULL,"
+                            " kind TEXT NOT NULL"
+                            "  CHECK (kind IN ('grant','reserve','capture','release','refund',"
+                            "                  'gift_card_issue','gift_card_redeem','gift_card_refund')),"
+                            " idempotency_key TEXT NOT NULL UNIQUE,"
+                            " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),"
+                            " currency TEXT NOT NULL,"
+                            " order_id TEXT NOT NULL DEFAULT '',"
+                            " prev_hash TEXT NOT NULL,"
+                            " entry_hash TEXT NOT NULL,"
+                            " detail_json TEXT NOT NULL DEFAULT '{}',"
+                            " created_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO ledger_transactions_v10 SELECT txn_id, wallet_id,"
+                            " kind, idempotency_key, amount_minor, currency, order_id,"
+                            " prev_hash, entry_hash, detail_json, created_at_ms"
+                            " FROM ledger_transactions"
+                        )
+                        conn.execute("DROP TABLE ledger_transactions")
+                        conn.execute(
+                            "ALTER TABLE ledger_transactions_v10 RENAME TO ledger_transactions"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS ledger_transactions_wallet"
+                            " ON ledger_transactions(wallet_id, created_at_ms DESC)"
+                        )
+                        # Dropping the table dropped its append-only triggers;
+                        # recreate them so "correct the history" stays impossible.
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_update"
+                            " BEFORE UPDATE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_delete"
+                            " BEFORE DELETE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v10 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=10")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 11:
+            # Every v11 object is a new `CREATE IF NOT EXISTS` table that
+            # `executescript(_DDL)` already created; the only in-place change is
+            # the ledger kind CHECK, which grows by the four metering kinds.
+            # A v10 file was rebuilt with the gift-card vocabulary, so the
+            # marker below tells "already widened" from "needs widening"; a
+            # fresh file matches `_DDL` and skips the rebuild entirely.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                        " AND name = 'ledger_transactions'"
+                    ).fetchone()
+                    ledger_sql = (row[0] or "") if row is not None else ""
+                    if "'usage_reserve'" not in ledger_sql:
+                        conn.execute(
+                            "CREATE TABLE ledger_transactions_v11 ("
+                            " txn_id TEXT PRIMARY KEY,"
+                            " wallet_id TEXT NOT NULL,"
+                            " kind TEXT NOT NULL"
+                            "  CHECK (kind IN ('grant','reserve','capture','release','refund',"
+                            "                  'gift_card_issue','gift_card_redeem','gift_card_refund',"
+                            "                  'usage_reserve','usage_capture','usage_release',"
+                            "                  'usage_refund')),"
+                            " idempotency_key TEXT NOT NULL UNIQUE,"
+                            " amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),"
+                            " currency TEXT NOT NULL,"
+                            " order_id TEXT NOT NULL DEFAULT '',"
+                            " prev_hash TEXT NOT NULL,"
+                            " entry_hash TEXT NOT NULL,"
+                            " detail_json TEXT NOT NULL DEFAULT '{}',"
+                            " created_at_ms INTEGER NOT NULL)"
+                        )
+                        conn.execute(
+                            "INSERT INTO ledger_transactions_v11 SELECT txn_id, wallet_id,"
+                            " kind, idempotency_key, amount_minor, currency, order_id,"
+                            " prev_hash, entry_hash, detail_json, created_at_ms"
+                            " FROM ledger_transactions"
+                        )
+                        conn.execute("DROP TABLE ledger_transactions")
+                        conn.execute(
+                            "ALTER TABLE ledger_transactions_v11 RENAME TO ledger_transactions"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS ledger_transactions_wallet"
+                            " ON ledger_transactions(wallet_id, created_at_ms DESC)"
+                        )
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_update"
+                            " BEFORE UPDATE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+                        conn.execute(
+                            "CREATE TRIGGER IF NOT EXISTS ledger_transactions_no_delete"
+                            " BEFORE DELETE ON ledger_transactions"
+                            " BEGIN SELECT RAISE(ABORT, 'ledger_transactions is append-only'); END"
+                        )
+
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v11 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=11")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 12:
+            # v12 is additive: `executescript(_DDL)` above already created the
+            # `biz_*` tables and triggers, so the step verifies the upgrade
+            # left every existing reference intact and records the version.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        "schema v12 migration left %d foreign key violation(s)"
+                        % len(violations)
+                    )
+                conn.execute("PRAGMA user_version=12")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 13:
+            # v13 is one additive column: ``executescript(_DDL)`` above already
+            # created it on a table this bootstrap made, while a v12 file still
+            # has the old shape. ADD COLUMN with a constant default rewrites no
+            # row, so the rebuild dance the CHECK-widening steps need is not
+            # needed here.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(biz_customer_consents)").fetchall()
+                }
+                if "revoked_reason" not in columns:
+                    conn.execute(
+                        "ALTER TABLE biz_customer_consents"
+                        " ADD COLUMN revoked_reason TEXT NOT NULL DEFAULT ''"
+                    )
+                conn.execute("PRAGMA user_version=13")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 14:
+            # v14 is additive tables only (chat-node pushes, broadcast, keyword
+            # auto-reply). The `executescript(_DDL)` above already created them
+            # on every path — CREATE IF NOT EXISTS is the migration — so the
+            # step only records the version bump.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("PRAGMA user_version=14")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        if from_version < 15:
+            # v15 widens `store_payment_config.provider` to admit
+            # `direct_address`, adds its three plaintext fields and the public
+            # BTCPay store binding (store id, sealed API key, watch-only xpub,
+            # webhook id and base URL). The CHECK cannot be altered in place, so
+            # the singleton row is copied into a rebuilt table; the column list
+            # is read first so a partially-migrated dev file keeps its values.
+            # A fresh file matches `_DDL` and skips the rebuild.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                        " AND name = 'store_payment_config'"
+                    ).fetchone()
+                    table_sql = (row[0] or "") if row is not None else ""
+                    v15_columns = (
+                        "id", "provider", "endpoint_url", "webhook_secret_sealed",
+                        "direct_address", "direct_network", "direct_instructions",
+                        "btcpay_store_id", "btcpay_api_key_sealed", "btcpay_xpub",
+                        "btcpay_webhook_id", "btcpay_public_url", "updated_at_ms",
+                    )
+                    present = set()
+                    if row is not None:
+                        present = {
+                            str(info[1])
+                            for info in conn.execute(
+                                "PRAGMA table_info(store_payment_config)"
+                            ).fetchall()
+                        }
+                    if (
+                        "'direct_address'" not in table_sql
+                        or "btcpay_store_id" not in present
+                        or "btcpay_api_key_sealed" not in present
+                    ):
+                        conn.execute(
+                            "CREATE TABLE store_payment_config_v15 ("
+                            " id INTEGER PRIMARY KEY CHECK (id = 1),"
+                            " provider TEXT NOT NULL DEFAULT 'sandbox'"
+                            "  CHECK (provider IN ('sandbox','btcpay','webhook','direct_address')),"
+                            " endpoint_url TEXT NOT NULL DEFAULT '',"
+                            " webhook_secret_sealed TEXT NOT NULL DEFAULT '',"
+                            " direct_address TEXT NOT NULL DEFAULT '',"
+                            " direct_network TEXT NOT NULL DEFAULT '',"
+                            " direct_instructions TEXT NOT NULL DEFAULT '',"
+                            " btcpay_store_id TEXT NOT NULL DEFAULT '',"
+                            " btcpay_api_key_sealed TEXT NOT NULL DEFAULT '',"
+                            " btcpay_xpub TEXT NOT NULL DEFAULT '',"
+                            " btcpay_webhook_id TEXT NOT NULL DEFAULT '',"
+                            " btcpay_public_url TEXT NOT NULL DEFAULT '',"
+                            " updated_at_ms INTEGER NOT NULL)"
+                        )
+                        if present:
+                            copy_cols = [name for name in v15_columns if name in present]
+                            conn.execute(
+                                "INSERT INTO store_payment_config_v15 (%s)"
+                                " SELECT %s FROM store_payment_config"
+                                % (", ".join(copy_cols), ", ".join(copy_cols))
+                            )
+                        conn.execute("DROP TABLE store_payment_config")
+                        conn.execute(
+                            "ALTER TABLE store_payment_config_v15 RENAME TO store_payment_config"
+                        )
+
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v15 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=15")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 16:
+            # v16 is additive: `biz_video_items` comes from `executescript(_DDL)`,
+            # and `broadcast_campaigns` gains `merchant_id`/`card_json` for the
+            # optional signed-card second frame of a broadcast. SQLite ADD COLUMN
+            # with a constant default rewrites no row, so an existing campaign
+            # keeps its text-only shape.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(broadcast_campaigns)").fetchall()
+                }
+                if "merchant_id" not in columns:
+                    conn.execute(
+                        "ALTER TABLE broadcast_campaigns"
+                        " ADD COLUMN merchant_id TEXT NOT NULL DEFAULT ''"
+                    )
+                if "card_json" not in columns:
+                    conn.execute(
+                        "ALTER TABLE broadcast_campaigns"
+                        " ADD COLUMN card_json TEXT NOT NULL DEFAULT ''"
+                    )
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        "schema v16 migration left %d foreign key violation(s)"
+                        % len(violations)
+                    )
+                conn.execute("PRAGMA user_version=16")
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

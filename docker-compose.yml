@@ -29,6 +29,20 @@
 #   docker compose up -d                              # gateway only
 #   docker compose --profile node up -d               # gateway + managed node
 #   docker compose --profile node --profile console up -d
+#
+# ─── Zero-config first boot ──────────────────────────────────────────────────
+# `docker compose up -d` with no .env already works: the gateway's zero-config
+# bootstrap mints the admin token, the vault master key, the business signing
+# seed and the SQLite database under the suite-data volume (0600 files, 0700
+# dir) and prints the admin token exactly once. Retrieve it before the log
+# rotates:
+#
+#   docker compose logs gateway | grep 'admin token'
+#
+# Set POPOPX_ZERO_CONFIG=off (or POPOPX_ENV=production) to require an explicit
+# .env instead. Sealed secrets live on the volume; changing keys after real
+# data exists makes the sealed rows unreadable, so back the volume up as one
+# unit.
 
 name: popopx-service-suite
 
@@ -46,17 +60,19 @@ services:
       - path: .env
         required: false
     environment:
+      POPOPX_DATA_DIR: /var/lib/popopx-service-suite
       POPOPX_DB_PATH: /var/lib/popopx-service-suite/gateway.db
       POPOPX_NODE_WS_URL: ${POPOPX_NODE_WS_URL:-ws://127.0.0.1:5225}
       POPOPX_GATEWAY_HOST: ${POPOPX_GATEWAY_HOST:-0.0.0.0}
       POPOPX_GATEWAY_PORT: ${POPOPX_GATEWAY_PORT:-8080}
     volumes:
       - suite-data:/var/lib/popopx-service-suite
-    # Compose-level liveness: an HTTP GET against /healthz, which reports the
-    # node link state without failing the container while a reconnect is in
-    # progress (start_period absorbs the first SMP handshake).
+    # Compose-level liveness: an HTTP GET against /health/live, the probe that
+    # asserts only "the process answers". Readiness (SQLite + schema version)
+    # lives at /health/ready for a load balancer; making it the restart gate
+    # would restart a container over a database problem a restart cannot fix.
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${POPOPX_GATEWAY_PORT:-8080}/healthz >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${POPOPX_GATEWAY_PORT:-8080}/health/live >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 5

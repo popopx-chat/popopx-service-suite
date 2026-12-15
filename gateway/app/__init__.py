@@ -9,5 +9,5 @@ takes its settings as constructor arguments rather than reaching for
 and what keeps a credential out of a log line by construction.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = ["__version__"]

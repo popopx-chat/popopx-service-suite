@@ -470,6 +470,9 @@ class PluginDeps:
     billing: "BillingService"
     eco: Eco
     gate: PluginGate
+    #: The encrypted runtime-config service, when the gateway mounts one. It is
+    #: optional so a plugin's own self-test can keep using a small fake deps.
+    runtime: Any = field(default=None, repr=False)
     spec: PluginSpec = field(repr=False, default_factory=lambda: plugin_for_id("ai_agent"))
 
     @property

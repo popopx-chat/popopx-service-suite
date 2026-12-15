@@ -19,6 +19,204 @@ private contact fields and meeting titles before anything is returned; `slack_di
 one workspace's incoming webhook as an independent outbound channel, keeps a per-workspace
 signing secret and meters each delivery.
 
+## 30-second quickstart
+
+No `.env` and no configuration file. Pick one:
+
+```bash
+./install.sh                     # from a checkout: browser wizard at http://127.0.0.1:8787/setup
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash   # same, no checkout
+docker compose up -d && docker compose logs gateway | grep 'setup code'    # container; one-time setup code shown once
+./scripts/quickstart.sh                                                    # from a git checkout (developers)
+
+# anywhere else: run an immutable pin, never the moving main branch
+PIN=v1.2.0   # annotated release tag; v1.1.0 predates this script
+curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
+echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
+```
+
+A digest mismatch is a stop sign: delete the file, do not run it. The `main` URL in older
+instructions is for developers tracking the branch; production installs execute immutable
+bytes. This pin is the annotated `v1.2.0` tag (released 2026-12-13); the digest above was
+re-derived from `scripts/quickstart.sh` at that tag — never copy it forward to a later
+tree. `v1.1.0` (2026-12-05, tag object `2b38c10`, peeled `e5c5395`) predates
+`scripts/quickstart.sh`; installs that must match that older Release use its own
+`install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`. R10 staging admission
+remains `BLOCKED_STAGING_PREREQUISITES`: the Release publishes immutable install bytes, it
+is not a staging acceptance.
+
+An unconfigured boot no longer mints keys silently. With the default `POPOPX_ZERO_CONFIG=auto`
+and a missing or weak admin token / public base URL, the gateway enters **Setup Mode** and
+serves only the browser wizard: every other path answers `503 setup_required` until the
+wizard's three steps write a bootable `.env` (atomic, `0600`, every template key) and the
+same process hot-switches into the full gateway. The one-time setup code prints once at
+startup and lives `0600` in `.setup-state.json`; a direct-loopback browser may skip it, a
+proxied request never may. The whole flow is described in
+[Browser setup wizard](#browser-setup-wizard-setup).
+
+The release-1.x zero-config bootstrap is unchanged and still one flag away: setting
+`POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
+signing seed and the v16 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
+files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
+pinned `v1.2.0` quickstart script does, because that release predates the wizard.
+Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
+on the defaults): the three-step free onboarding wizard there seeds one of eight industry
+templates, publishes a signed identity card and a
+`popopx://service/<id>?fp=<fingerprint>&channel=<token>` connect URI with an inline QR,
+and the console's sandbox walks order, booking, quote, after-sales and AI support without a
+second device.
+
+**Zero-config is a bootstrap path, not a production mode.** It exists for local evaluation
+and the one boot that mints bootstrap keys. Before going live set `POPOPX_ENV=production`
+**and** `POPOPX_ZERO_CONFIG=off`, and supply `POPOPX_ADMIN_TOKEN` and `POPOPX_VAULT_KEY`
+yourself: production refuses `ZERO_CONFIG=on` (`ZeroConfigError`), `auto` in production
+serves the setup wizard instead of minting anything, and `off` keeps the loud `load_config`
+refusal — a "let production mint its own keys" plan still fails closed rather than becoming
+the deployment. Details: [`docs/BUSINESS_SUITE_GUIDE.md`](docs/BUSINESS_SUITE_GUIDE.md).
+
+## Browser setup wizard (`/setup`)
+
+The zero-terminal path: one command, then everything happens in the browser.
+
+```bash
+./install.sh                     # checkout → venv → deps → Setup Mode, wizard at http://127.0.0.1:8787/setup
+./install.sh --port 18088        # another port
+./install.sh --host 0.0.0.0      # let a phone on the LAN open the wizard
+curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/main/install.sh | bash
+```
+
+**How Setup Mode is decided.** Before any configuration is loaded, the gateway reads the
+same source `load_config` would (the named `--env` file, `POPOPX_ENV_FILE`, or the checkout
+root's `.env`, plus process environment) and asks one question: is the admin token ≥ 24
+characters and not a known placeholder, and does the public base URL parse as http(s)? With
+the default `POPOPX_ZERO_CONFIG=auto`, any gap enters Setup Mode; `POPOPX_ZERO_CONFIG=on`
+keeps the legacy silent bootstrap and `off` keeps the legacy loud refusal — an explicit
+flag is the operator saying they know what they are doing. A configured deployment (strong
+token + production base URL) boots exactly as it did before this feature existed: `/setup`
+redirects to `/`, `/api/v1/setup/status` answers `initialized: true`, and the wizard's
+write endpoint stays locked.
+
+**What Setup Mode serves.** The wizard page, the three health probes (readiness answers
+`200` with `ready: false` — a supervisor should not restart an unconfigured process, a load
+balancer should not spread it) and two API endpoints. Every other path — console, business
+API, an old bookmark — answers `503 {"error": "setup_required", "setup_url": "/setup"}`, and
+`/` redirects to `/setup`. The one-time setup code is minted on first boot, printed exactly
+once, stored `0600` in `.setup-state.json` next to the target `.env`; a request may present
+it as `x-setup-token` or in the body. A direct-loopback browser (peer socket on
+`127.0.0.1`/`::1`, no `X-Forwarded-*` header of any kind) may skip it — a proxied request,
+even one whose socket is local, never may. About 32 KiB is the body cap; larger requests
+are `413 body_too_large`.
+
+**The three wizard steps** (`/setup`, bilingual zh/en): security (enter the setup code, or
+proceed from loopback without one), access mode, and optional integrations. The access mode
+is one of three, validated server-side:
+
+- `public_domain` — an `https://` origin with no path, credentials, query or fragment; the
+  wizard writes `POPOPX_ENV=production`, `POPOPX_PUBLIC_BASE_URL` and
+  `POPOPX_BUSINESS_GATEWAY_URL` set to that origin, `POPOPX_ALLOWED_HOSTS` to its host,
+  `POPOPX_TRUSTED_PROXIES=127.0.0.1` and binds the gateway to loopback behind your nginx.
+- `tunnel` — either a named Cloudflare tunnel (the token is recorded as
+  `POPOPX_CLOUDFLARED_TOKEN` + `POPOPX_CLOUDFLARED_MODE=token` and an optional public URL
+  makes the composed env production) or the credential-free quick tunnel
+  (`CLOUDFLARED_MODE=quick`, development, loopback origin).
+- `lan` — `http://<detected-LAN-IP>:<port>`, binds `0.0.0.0`; the page shows both the
+  loopback and the LAN URL and a live preview of the customer QR entry
+  (`popopx://service/<id>?fp=…&channel=…&gateway=<base>`) for the mode being configured.
+
+Step three records the optional BTCPay store (URL, store id, API key) and a SimpleX node
+address. All three BTCPay keys must come together (`btcpay_store_url` alone is refused),
+and the node address must be a `ws(s)://` URL — production demands `wss://` for a remote
+node and records the remote opt-in. Every one of these is optional: skipping them writes
+the safe defaults and nothing degrades at boot.
+
+**Apply is the only write.** `POST /api/v1/setup/apply` composes the *entire* 103-key
+`.env` from the template (operator values and comments preserved, unknown non-POPOPX extras
+never carried in), runs the text through the real `load_config` on a temporary file before
+committing (a composed file the loader would refuse can never land as `.env`), then writes
+atomically: previous `.env` → `.env.bak-<UTC>` (`0600`), new file via mkstemp + fchmod
+`0600` + fsync + `os.replace`. The response carries the generated 64-hex admin token **once**
+(the browser stores it and jumps to the console); an existing strong token in the previous
+`.env` is preserved, not rotated. About a second later the wizard's own HTTP server stops on
+the same PID, the process re-runs `load_config()` against the file it just wrote and serves
+the full gateway — no supervisor, no second command, no restart. The completion bit is then
+permanent: every later apply answers `403 setup_already_completed` without touching the
+file. Deleting `.setup-state.json` re-arms the wizard; treat that as a full re-initialization.
+
+**The container caveat.** `docker compose up -d` with no `.env` also lands in Setup Mode (the
+code appears in `docker compose logs gateway | grep 'setup code'`, and under host networking
+the wizard is at the published port). The `.env` the wizard writes lives *inside* the
+container, so recreated containers start the wizard again; keep a host-side `.env` (compose
+`env_file`) for anything you recreate, or set `POPOPX_ZERO_CONFIG=on` to keep the volume-backed
+release-1.x bootstrap.
+
+## Zero-IP-Retention privacy mode and the Cloudflare Tunnel double-blind layout
+
+`POPOPX_PRIVACY_NO_IP_LOG` (default `true`) makes the gateway erase the visitor's source
+address at the outermost ASGI layer, before anything else can observe it:
+
+- `scope["client"]` is overwritten with `("0.0.0.0", 0)`, so `request.client.host` and
+  every ASGI-level record read the placeholder, never a real address;
+- every source-IP request header is stripped from the scope (`X-Forwarded-For`,
+  `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `Forwarded`, `X-Client-IP`,
+  `X-Cluster-Client-IP`, `Client-IP`, `X-Originating-IP`, `CF-Pseudo-IPv4`), so
+  application code cannot recover the address even when a tunnel or nginx put it there;
+  protocol headers (`Host`, `X-Forwarded-Proto`/`-Host`, `Cookie`) stay intact, so Host
+  validation and the H5 HMAC keep working;
+- the layer is added last, so it runs *before* `admin_gate`, the body limits, the router,
+  rate limiters, audit writes and exception handlers — a record that would have carried an
+  address writes `0.0.0.0` / `redacted`. The posture is reported as
+  `config.privacy_no_ip_log` on `/api/v1/diagnostics`;
+- two facts are captured before the erasure and stored on the scope: the pre-redaction
+  loopback flag (the catalog's default "local writes only" rule consults it, so local
+  registration keeps working with the address gone) and a `client_redacted` marker.
+  `POPOPX_PRIVACY_NO_IP_LOG=0` restores the historical IP-based behavior byte for byte.
+
+The switch is the first-class 「零 IP 留存隐私模式（推荐）」 checkbox in the `/setup`
+wizard (default checked, written as `POPOPX_PRIVACY_NO_IP_LOG=true`), is surfaced by
+`GET /api/v1/setup/status`, echoed in the apply response, and shown in the console's
+设置 → 网关与隐私 panel and the diagnostics table. Nothing about the storefront / booking
+/ article-H5 surface changes: the pages still render and the pairing HMACs still verify —
+only the visitor's source address is gone.
+
+### Cloudflare Tunnel: zero public IP in both directions
+
+Together with a Cloudflare Tunnel the deployment becomes invisible in both directions:
+the host opens no inbound port and owns no public address, Cloudflare holds the public
+hostname and TLS, and the gateway itself retains **zero** visitor IPs. No
+`popopx-chat-cli` is needed for this layout.
+
+1. **Quick trial (temporary hostname).** Run next to the gateway and paste the printed
+   `https://<random>.trycloudflare.com` hostname back into the wizard's tunnel-hostname
+   field:
+
+   ```bash
+   cloudflared tunnel --url http://127.0.0.1:8787        # macOS / Linux
+   cloudflared.exe tunnel --url http://127.0.0.1:8787    # Windows
+   ```
+
+   The hostname changes on every restart — trial only.
+
+2. **Fixed hostname (Cloudflare Zero Trust).** In the Zero Trust console → Networks →
+   Tunnels → Create a tunnel → Cloudflared, name it (e.g. `popopx-store`); under
+   "Install and run a connector" copy the `--token` command and run it on this host
+   (`cloudflared tunnel run --token <YOUR_TUNNEL_TOKEN>`); add a Public Hostname
+   `shop.yourdomain.com` with Service Type `HTTP` and URL `127.0.0.1:8787`; then enter
+   the fixed hostname in the wizard (or the console panel), keep the privacy switch on,
+   save, and enable.
+
+The wizard and the console panel render this guide bilingually with one-click copy
+buttons, and a built-in status line names the posture directly: 当前服务仅监听
+`127.0.0.1:8787` 本地回环，所有外部流量均经 Cloudflare 加密出站隧道进入，且网关已自动剥离
+访问者 IP 头——无需部署 `popopx-chat-cli`，即可兼顾完整商城 / 预约 / 文章 H5 与双向 IP 隐身。
+
+**Proof in the suite.** `gateway/tests/test_privacy_no_ip.py` drives a real HTTP stack
+whose transport reports a concrete peer and sends `X-Forwarded-For` / `CF-Connecting-IP`;
+the handler sees `0.0.0.0:0`, cannot read either header, and still reads
+`X-Forwarded-Proto`; websocket scopes are redacted too; the disabled mode preserves the
+legacy view byte for byte; and the real gateway's loopback-only catalog rule keeps
+accepting local writes with the address erased while refusing a remote peer.
+
 ## License and trademarks
 
 The code is under **AGPL-3.0-only**; the full text is [`LICENSE`](LICENSE), the same licence as
@@ -28,10 +226,12 @@ to that licence. You may use, modify and redistribute it freely; section 13 of A
 thing: if you run a modified version for other people over a network, ship them the modified
 source too.
 
-**The trademarks are not part of that grant.** The POPOPX name, the logo and the popopx.chat
-domain belong to POPOPX — rename a modified distribution, and do not offer deployments, services
-or endorsements under the POPOPX name. Sample keys in `official_tools/` and the sample token in
-`.env.example` are placeholders; replace them before self-hosting.
+**The trademarks are not part of that grant.** The POPOPX name, the logo, the popopx.chat
+domain and the "POPOPX Service Suite" product name belong to POPOPX — rename a modified
+distribution, do not offer deployments, services or endorsements under the POPOPX name, and
+do not present a fork as the official product. Sample keys in `official_tools/` and the sample
+token in `.env.example` are placeholders; replace them before self-hosting. Security reports go
+through the private channel in [`SECURITY.md`](SECURITY.md), never a public issue.
 
 ## Layout
 
@@ -42,12 +242,18 @@ popopx-service-suite/
 ├── README.cn.md             Chinese translation, section by section
 ├── install_ubuntu22.sh      production install (Ubuntu 22.04, docker by default; --mode native)
 ├── install_macos.sh         production install (macOS, launchd native, no docker mode)
+├── install.sh               one-command launch → browser setup wizard at /setup (checkout or curl | bash)
 ├── start_macos.sh           one-command dev start (macOS, venv + local node)
 ├── docker-compose.yml       gateway + node, two services
 ├── .env.example             every configuration key, commented; copy to .env
+├── scripts/
+│   ├── popopx-suite         operator CLI: popopx-suite update status|check|apply|update|daemon
+│   └── quickstart.sh        30-second zero-config launch (checkout, or pinned curl | bash)
 ├── official_tools/
 │   ├── gen_voucher.py       offline POPX-CP voucher minting and verification
-│   └── swift_crypto_oracle.swift   cross-checks the bytes against iOS via CryptoKit
+│   ├── sign_release_manifest.py   build / sign / verify release-manifest.json (keygen, self-test)
+│   ├── swift_crypto_oracle.swift   cross-checks the bytes against iOS via CryptoKit
+│   └── suite_channel_oracle.swift  CryptoKit cross-check of the suite channel key layering
 └── gateway/
     ├── Dockerfile
     ├── requirements.txt     fastapi / uvicorn / pydantic / cryptography / httpx / qrcode / websockets
@@ -55,10 +261,14 @@ popopx-service-suite/
     ├── presets/             official presets: utility_service / official_channel / booking_concierge (python -m presets)
     ├── marketplace/         open service catalog: manifest / store / metering (popopx.service.manifest.v1)
     ├── connectors/          commercial connectors: payment_adapter / commerce_adapter / docs_adapter
-    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs unit tests
-    └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge main
+    ├── suite/               Service Suite 2.0: identity, registry, subscriptions, entitlements, metering, channel, adapters, credentials
+    ├── business/            commercial layer: merchants, signed cards, commerce, workflows, AI support, after-sales, ERP bridge
+    ├── updater/             signed release updates: manifest / audit / manager (python -m updater)
+    ├── tests/               pytest adapter over each module's self_test() + lifecycle/compute/preset/catalog/booking/payment/commerce/docs/PAP/updater unit tests
+    └── app/                 config database admin_auth vault billing_service crypto_service agent_bridge setup_mode setup_app main
         ├── data_lifecycle/  policy retention audit policy_engine cleanup
         ├── compute/         registry authorizer
+        ├── pap/             envelope (canonical JSON + Ed25519) and scheduler (registry, routing, replay ledger, callbacks)
         ├── plugins/         ai_agent alert_ops privacy_sso polls web3_bridge
         │                    workflow_webhook carddav_connector caldav_connector slack_discord
         └── static/          index.html admin console
@@ -72,9 +282,9 @@ popopx-service-suite/
   reduced server for a machine without them: `create_app()` raises `RuntimeError: FastAPI is
   not installed; run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`, with
   the `ImportError`
-  text appended (`gateway/app/main.py:3752`). What a standard-library-only machine *can* do is
-  run 37 of the 40 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **3307 checks across 37 groups** figure below is, and it is
+  text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
+  run 79 of the 82 self-test groups, because the runner names the three that need those wheels
+  as `SKIPPED` — that is what the **4545 checks across 79 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -572,6 +782,11 @@ path beside the root token. The root token stays unstored and behaves exactly as
   unreadable; it is not derived from `POPOPX_ADMIN_TOKEN`, and it must not live in the same
   backup as the database directory. Without the `cryptography` wheel, an enabled key raises
   `VaultUnavailable` at the write/read boundary instead of falling back to plaintext.
+- A placeholder key — one repeated byte, or a short repeated unit such as `passwordpassword…`
+  — is refused when `POPOPX_ENV=production` and only appended to the boot warnings in
+  development: every secret sealed under a guessable key is recoverable from the template that
+  produced it. `POPOPX_VAULT_KEYS_OLD` entries are exempt, because they are read-only and
+  refusing one would strand ciphertext mid-rotation.
 
 **Scoped admin tokens (`gateway/app/admin_auth.py`, four `/api/v1/admin/tokens*` routes)**
 - The root token still comes from `POPOPX_ADMIN_TOKEN` and is never stored. A minted `pxa_…`
@@ -669,6 +884,69 @@ path beside the root token. The root token stays unstored and behaves exactly as
   signature is mandatory: with the secret configured, an unsigned request is 401 and never
   falls back to "shared token only".
 
+## Encrypted runtime config and the node pool
+
+Operator-editable settings — the payment/commerce/booking webhook URL+secret, the connector
+domain allowlist, the alert token/secret/severity/keywords and the SMP/XFTP relay pool — can
+be sealed into the database and changed from the console without editing the env file or
+restarting the process. Six keys are deliberately **not** in this surface and stay in the
+`0600` env file only: `POPOPX_VAULT_KEY`, `POPOPX_ADMIN_TOKEN`, `POPOPX_DB_PATH`,
+`POPOPX_PUBLIC_BASE_URL`, `POPOPX_ALLOWED_HOSTS` and `POPOPX_TRUSTED_PROXIES`; the writer
+refuses them by name (`runtime_config_refused`).
+
+**Storage (`gateway/app/runtime_config.py`, schema v6)**
+- Values are sealed with AES-256-GCM in a separate `rc1:<key-id>:<b64url(nonce||ct||tag)>`
+  envelope: its own HKDF salt/info, AAD bound to `scope|name` with length prefixes, and the
+  same operator key. The field vault's `vault1:`/`vault2:` rows are untouched; old vault keys
+  stay readable through `POPOPX_VAULT_KEYS_OLD`. Without the key the PUT route answers 503 and
+  `write_enabled` is false — it never falls back to plaintext.
+- `runtime_config_audit` records actor, action (`set`/`clear`), scope and name plus a
+  count-shaped detail — never a value. Clearing a field deletes its row rather than storing an
+  empty string.
+
+**Precedence (`gateway/app/node_pool.py`)**
+- Per protocol: an explicit `NODE_SMP_SERVERS`/`NODE_XFTP_SERVERS` value in the `0600` env
+  file wins, then the encrypted vault row, then the compile-time preset. An explicit **empty**
+  value means "the gateway does not manage this protocol" and never falls through; an invalid
+  explicit value fails the boot; a stored vault row that cannot be opened fails closed and
+  never falls back to the preset (the status view then reports `source=vault` with an error).
+- `smp://<key>=@host[:port]` entries are space-separated; commas within one entry list
+  alternate hosts. Duplicates are refused, and no error message ever echoes a URI. Public
+  status shows node/host counts and a masked `sha256:ab12…ef90` key fingerprint — never a
+  host, key or auth token.
+
+**Hot switch (`agent_bridge`)**
+- `cmd_get/set_smp_servers` and `cmd_get/set_xftp_servers` run probe → set → read-back
+  compare over the node's ws seam. The comparison is on parsed fields (key fingerprint, host
+  tuple, port, auth presence/hash), not raw spelling, and the result is one of `applied`,
+  `pending` (node not connected), `partial`, `failed` or an honest
+  `unsupported_protocol` / `unsupported_operator_managed` / `unsupported_no_servers` /
+  `unsupported_active_user_mismatch`. A connect event re-applies a pending pool.
+- `NodeCommandError` messages pass through `redact_node_uris`, which replaces every
+  `smp://`/`xftp://`/`ntf://` token with `<redacted-node-uri>` before it can reach a log,
+  an HTTP error body or the console.
+
+**Console (运维 → 加密配置) and API**
+- `GET /api/v1/admin/runtime-config` describes fields by name with per-field `source`
+  (`env`/`vault`/`preset`/`none`), `configured`/`stored` flags, node/host counts, masked
+  fingerprints and the apply state; `PUT` accepts `{"values": {NAME: "…"}}`. Both are
+  root-only; a scoped token gets 403.
+- The panel is write-only: inputs are never populated from the server (a saved secret shows
+  only a "stored" chip), saving trims the draft and sends `""` only for a field already
+  stored (which clears it).
+
+**Build preset (`scripts/build/inject_node_pool_preset.py`)**
+- `--smp/--xftp` values render the XOR+base64 blob committed in
+  `gateway/app/node_pool_preset.py` (`--format blob` or `python`). This is obfuscation, not
+  secrecy; the public repository's default build carries only the
+  `smp://AAAA…@example.invalid` placeholder, which is reported as `placeholder` and never
+  dialed.
+
+**Staging preflight**
+- `scripts/staging/staging_preflight.py --require-node-pool` reads the vault read-only,
+  applies the same three-layer precedence, and fails unless at least one protocol resolves to
+  a usable pool; placeholder and invalid pools are errors and findings never quote a URI.
+
 ## Typical operations
 
 Every `/api/v1/` call takes a credential: the root admin token in a header (a `?token=`
@@ -680,7 +958,7 @@ token without the required scope gets 403 rather than 401 (`admin_auth.py:205`).
 deployment-visible exception is `privacy_sso`'s device-facing route, whose device secret is
 also read as a bearer credential (`privacy_sso_plugin.py:1522`); `alert_ops`' webhook keeps
 its own shared token (`alert_ops_plugin.py:1216`). The console sends all three header spellings
-at once (`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it
+at once (`gateway/app/static/index.html:18619`–`:18621`) so one token works whichever route it
 lands on.
 Field names below are the ones the handlers read.
 
@@ -689,7 +967,7 @@ TOKEN=$(grep '^POPOPX_ADMIN_TOKEN=' .env | cut -d= -f2-)
 API=http://127.0.0.1:8080
 CHANNEL_ID=ch_1a2b3c4d                                # replace with a real id from `GET /api/v1/channels`
 
-curl -s $API/healthz | python3 -m json.tool     # public: ok, node_connected, service_id
+curl -s $API/healthz | python3 -m json.tool     # public: ok, node_connected, service_id, version
 
 # 1. Redeem a POPX-CP voucher code into the account balance
 curl -s -X POST $API/api/v1/vouchers/redeem -H "X-Admin-Token: $TOKEN" \
@@ -777,13 +1055,20 @@ silently dropped. Health is derived from `last_heartbeat_ms`: ≤90 s `healthy`,
 `degraded`, then `offline`, and `unknown` before the first beat; registration is an operator
 action, and `POST /api/v1/compute/nodes/{node_id}/heartbeat` **never** registers a new node.
 
-`POST /api/v1/compute/allocate` has a fixed order: unknown policy 400 → unregistered node 404 →
-unhealthy node 409 → undeclared capability 403 → user approval missing 403 → at capacity 409;
-only then is an `active` row written to `compute_allocations`. Approval must be
-`{"approved": true, "approval_id": "…"}` — `"yes"` and `1` do not count; a truthy string is not
-a human pressing a button. Every refusal lands in `compute_audit` with a named reason and the
-principal, without copying the request body. `POST
-/api/v1/compute/workspaces/{workspace_id}/cleanup` releases allocations by workspace.
+`POST /api/v1/compute/allocate` refuses in a fixed order: malformed request 400 → unknown
+workspace/node id 400 → unknown policy 400 → unregistered node 404 → node that never
+heartbeat 409 → node `degraded`/`offline` 409 → undeclared capability 403 → bad task id 400 →
+missing approval 403 → gateway without an approval key 503 → a token that is tampered,
+expired, already consumed or bound to another task/workspace/node/capability 403/409 → at
+capacity 409; only then is an `active` row written to `compute_allocations`. Approval is a
+signed one-shot `pxca1.<payload>.<hmac>` token minted at `POST /api/v1/compute/approvals`:
+HMAC-SHA256 over a domain separator and the canonical payload, bound to
+task/workspace/node/capability with its own TTL, stored `pending` and consumed exactly once
+with the allocating principal's name. The old `{"approved": true, "approval_id": "…"}` object
+is not read at all — its every spelling lands on `approval_required`, like a missing token.
+Every refusal lands in `compute_audit` with a named reason and the principal, without copying
+the request body. `POST /api/v1/compute/workspaces/{workspace_id}/cleanup` releases
+allocations by workspace.
 
 Scoped tokens can now say `core:data-lifecycle:ro|rw` and `core:compute:ro|rw`: resource names
 allow hyphens, matching the URL segment. There is no HTTP registration endpoint yet —
@@ -791,9 +1076,304 @@ registration is the operator-side `registry.register_node` call; `allocate` reco
 control-plane decision and does not dispatch a task to the node, whose execution path remains
 the plugin/node layer.
 
+## PAP: cross-product scheduler
+
+The gateway is also the hub for **PAP v1** (POPOPX Agent Protocol), the signed-task
+protocol shared with `bot-studio`, `mac-node` and `client`. The normative specification —
+envelope fields, canonical JSON, the signing preimage, the replay/idempotency rules and a
+pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-PROTOCOL-V1.md)
+(中文版 [`docs/PAP-PROTOCOL-V1.zh-CN.md`](docs/PAP-PROTOCOL-V1.zh-CN.md)).
+
+- **Envelope**: exactly nine top-level keys (`pap_version` `"1.0"`, `task_id`,
+  `source_product`, `target_capability`, `payload`, `issued_at`, `expires_at`, `nonce`,
+  `signature`); unknown fields are refused by name, floats are refused because they have no
+  portable canonical spelling, and the payload is capped at 64 KiB canonical / depth 12.
+- **Signature**: Ed25519 over `b"popopx.pap.v1\n"` + the canonical JSON of the envelope
+  without `signature` (sorted keys, `,`/`:` separators, UTF-8, `ensure_ascii=False`). Public
+  keys are 32 raw bytes in unpadded base64url, signatures 64; the registry stores the key
+  and a `sha256:<32 hex>` fingerprint, never any other key material. A tampered dispatch is
+  refused **before any row is written**.
+- **Registry (`POST /api/v1/pap/register`)**: an agent publishes product, capabilities,
+  endpoint and key; registering an existing `agent_id` again *is* the heartbeat and resets
+  its failure counter, while product and key are immutable (`409 agent_identity_conflict` —
+  rotate by registering a new id). Endpoints must be `https` (plain `http` only on loopback
+  or private networks), carry no credentials and no fragment.
+- **Capability view (`GET /api/v1/pap/agents`)**: health is derived, never stored —
+  ≤90 s `healthy`, ≤300 s `degraded`, then `down`; the circuit opens after 3 consecutive
+  delivery failures and closes on a success or a fresh registration. Routing is by
+  capability, ordered fewest-failures → least-loaded → freshest-heartbeat → `agent_id`.
+- **Dispatch (`POST /api/v1/pap/dispatch`)**: for push agents the scheduler tries up to 3
+  capable agents and delivers the **complete signed envelope, unmodified** (headers
+  `X-Popopx-Pap-Version` and `X-Popopx-Pap-Task`); one agent's fault falls through to the
+  next. A `transport: "pull"` agent is never dialled: the task is parked `queued` for it.
+  Idempotency is
+  `task_id` + the SHA-256 of the request core (`source_product`, `target_capability`,
+  `payload`); the nonce ledger is keyed `(source_agent_id, nonce)` so a captured envelope
+  replays as a no-op and the same nonce on different bytes is `409 replayed_nonce`. A
+  `delivery_failed` task accepts a fresh envelope as a retry (≤8 total attempts); tasks flip
+  to `timed_out` lazily when read past `expires_at` — there is no sweeper and no timer.
+- **Callbacks (`POST /api/v1/pap/callback`)**: the result is a second signed envelope
+  targeting the reserved `pap.callback` capability, signed by **the task's target agent**;
+  completion is once-only, an identical duplicate is idempotent (`duplicate: true`), a
+  different verdict afterwards is `409 task_state_conflict`, and a verdict after expiry is
+  `409 task_expired`.
+- **Agent credentials (`pxag_…`)**: a fourth, deliberately narrow credential tier. The root
+  token mints a credential for one registered agent with an explicit subset of the closed
+  vocabulary `pap:register`/`pap:heartbeat`/`pap:dispatch`/`pap:callback`/`pap:status`/
+  `pap:lease`; only the SHA-256 hash and an 8-character prefix are stored, the plaintext is
+  shown by the mint reply and never again. The middleware resolves `pxag_` tokens on PAP
+  routes only, and each route demands exactly its own scope — `pap:status` cannot lease,
+  `pap:lease` cannot dispatch, and no spelling of an agent token reaches `/api/v1/admin/*`.
+  Every dead presentation (revoked, unknown, insufficient scope) is a named 401/403 and an
+  audit row without token material; mint, revoke and listing are root-only at
+  `GET`/`POST /api/v1/pap/agent-credentials`, `POST …/{credential_id}/revoke` and
+  `GET …/audit`. An agent credential may re-register *its own* facts; a new `agent_id` is
+  still an operator action.
+- **Pull transport (`transport: "pull"`)**: the queue for NAT-bound agents. `POST
+  /api/v1/pap/lease` hands the caller one parked task under a `pls_…` lease bounded by both a
+  60-second TTL and the envelope's own expiry, and moves the task to `leased`; `POST
+  /api/v1/pap/tasks/{task_id}/ack` must carry that lease id — a replay of the same verdict is
+  idempotent (`duplicate: true`), a different verdict is `409 task_state_conflict`, another
+  agent's lease is `403 lease_foreign`, a stale id is `409 lease_superseded`, and an ack after
+  the lease expired or the envelope expired is refused (`lease_invalid`/`task_expired`).
+  Expiry is reclaimed lazily on the next lease or read: the task returns to the queue with
+  `attempts + 1` and the new lease counts as evidence of liveness, resetting the agent's
+  failure counter; taking the lease while the envelope is past expiry leaves the task
+  `timed_out`, never `succeeded`.
+- **Outbound delivery is SSRF-hardened**: every push resolves the endpoint host **once**,
+  refuses the endpoint if *any* answer is a metadata link-local address, refuses RFC1918 /
+  loopback answers unless `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS=1`, then dials the validated
+  address with the host name kept for SNI/Host (no second DNS lookup, so no rebinding). A 3xx
+  is `redirect_refused`, never followed. The failure is recorded on the task as a stable code
+  (`ssrf_blocked`, `redirect_refused`, `connect_error`, …) inside its attempt list.
+- **Storage**: `PRAGMA user_version` moves 7 → 8. PAP gains `pap_leases` plus `transport`,
+  `org_id`, `display_name` and `status` on `pap_agents` and the `leased` state on
+  `pap_tasks`; the credential tier adds `organizations`, `agent_credentials`, `agent_grants`
+  and `agent_credential_audit`; signed compute approvals add `compute_approvals`. All
+  additive; existing agent rows read as `push`/`active`. The task view carries no envelope
+  and no payload bytes.
+- **Console**: 开放生态 → 「PAP 调度」 registers agents, shows the capability view, posts
+  dispatch/callback envelopes, records a bare heartbeat, leases and acknowledges pull work,
+  and mints/lists/revokes agent credentials with their audit trail; the compute card mints a
+  `pxca1.` approval before allocating. Every call is declared in the console API table so the
+  drift gate covers them like every other route.
+- **Tests**: `gateway/tests/test_pap.py` (32 cases) pins the envelope guarantees separately —
+  signature/foreign-key/unregistered-source refusals, byte-identical vs nonce-only vs
+  task-id conflicts, capability routing with the delivered body asserted, and the delivery
+  fault → next-agent fallback, all-fail retry, circuit open/close and the timeout/late-
+  callback path. `test_pap_pull.py` (6) and `test_pap_ssrf.py` (6) drive the lease/ack/reclaim
+  state machine and the real pinned-address fetcher with resolver and socket fakes;
+  `test_agent_identity.py` (12) pins hash-only storage, per-route scopes, revocation and the
+  audit-without-token rule. The self-test groups `app.pap` (66 with the crypto wheel / 58
+  without) and `security.agent_identity` (27, wheel-free) run on both 3.9.6 and 3.11.18.
+
+## Self-hosted store node and the no-registration federation
+
+- **The model**: one merchant is one independently deployed `popopx-service-suite` instance —
+  its own SQLite file, its own Ed25519 merchant identity, its own payment configuration. Two
+  merchants share nothing but signed manifests; there is no central marketplace database and
+  no consumer account anywhere. A buyer is an opaque `pairwise_uid` the caller chooses, quoted,
+  ordered against, and never registered — the schema has no `users` table and there is no
+  email/phone/password route to create one. The full design, threat notes and refusal table
+  live in [`docs/FEDERATED_STORE_COMMERCE.md`](docs/FEDERATED_STORE_COMMERCE.md).
+- **Identity and manifest**: the first profile write mints a persistent Ed25519 identity
+  (private half vault-sealed at rest, public half at `GET /api/v1/store/identity`).
+  `GET /api/v1/store/manifest` returns canonical-JSON bytes, their signature and the public
+  key; `store_id` is derived from the key (`store_<24 hex>`), so a different key cannot claim
+  a listed id. The manifest carries name, URL, currency and product summaries only — no
+  orders, no buyer data.
+- **Products and inventory**: `POST/PUT /api/v1/store/admin/products*` upsert SKUs; stock
+  changes go through `POST …/{product_id}/stock` and leave an append-only
+  `store_inventory_movements` row. Order submission reserves stock with a single conditional
+  `UPDATE … WHERE on_hand - reserved >= ?`, so oversell is a state machine refusal, not a
+  race.
+- **Quotes → approval → orders (Module 2)**: `POST /api/v1/store/quote` snapshots price,
+  currency and terms into immutable signed bytes plus a one-shot `pxst1.` HMAC approval token
+  bound to the same terms (30–86400 s TTL, `POPOPX_STORE_QUOTE_TTL_SECONDS`).
+  `POST /api/v1/store/orders` verifies the merchant signature against the stored payload
+  byte-for-byte, checks the approval token, then transition the order
+  `quoted → pending_approval → authorized` with an event per step. A tampered amount is
+  `invalid_signature`, an expired quote is persisted as `expired` and answers `409
+  quote_expired`, a resubmission of the same quote returns `created: false` with the same
+  order, and another store's quote never verifies here.
+- **Zero-PII fulfilment**: digital deliveries are sealed through the vault; the buyer collects
+  the payload exactly once via `GET /api/v1/store/orders/{order_id}/delivery` (the seal is
+  wiped on read; a second pull is `409 already_delivered`, and `delivery_sha256` lets the
+  caller verify what it received). A physical order accepts `POST …/address`, sealed and
+  never echoed; the merchant reveals it exactly once
+  (`POST /api/v1/store/admin/orders/{order_id}/address/reveal`), and the public order view only
+  ever says `address_received` / `address_revealed`.
+- **Booking (Phase 2.5)**: a `booking` product owns a weekly schedule
+  (`GET/PUT …/admin/products/{product_id}/schedule`: weekday windows, duration, buffer,
+  capacity, cancel cutoff). `GET /api/v1/store/catalog/{product_id}/slots` derives the slots
+  and their remaining capacity; a booking quote carries `start_at_ms`, and the seat is held by
+  an atomic capacity check plus hold insert (`store_booking_holds`, TTL
+  `POPOPX_STORE_BOOKING_HOLD_SECONDS`, default 600 s) inside one `BEGIN IMMEDIATE`
+  transaction, so two buyers can never both win the last seat. Expired holds are recycled
+  lazily on the next slot read. Reschedule is all-or-nothing and reissues the check-in
+  credential; a policy cancel (`cancel_window_closed` inside the cutoff) releases the seat and
+  refunds (ledger `refund`; card restore when paid by gift card). Check-in stays zero-PII: the
+  buyer pulls a one-shot credential via `GET /api/v1/store/notifications` and the merchant
+  consumes it at `POST …/admin/checkin` — no phone, email or address anywhere.
+- **Bearer gift cards (Phase 2.5)**: a `gift_card` product fulfils as single-merchant store
+  credit. The merchant signs the card record (`popopx.store.giftcard.v1`), stores only the
+  SHA-256 of the `pxgc1.` claim secret (the plaintext leaves once, in the sealed delivery), and
+  claiming binds the card to a `pairwise_uid` while burning the secret.
+  `POST …/orders/{order_id}/pay-gift-card` spends it with a strict balance ≥ total check; the
+  card balance mirrors the `giftcard:<card_id>` ledger wallet (`gift_card_issue` /
+  `gift_card_redeem` / `gift_card_refund`), cancelling restores it, and the card is valid only
+  at the issuing store — not currency, no cash-out, no cross-store redemption.
+- **Order progress notices**: every merchant transition (`pay`, `fulfil`, `refund`, `cancel`)
+  appends a structured row to the buyer queue (`store_notifications`, kinds `order_paid` /
+  `order_fulfilled` / `order_refunded` / `order_cancelled`) inside the same transaction, and
+  when the order's `pairwise_uid` is bound to a chat contact (a redeemed connect card) the
+  same progress line is also pushed into that conversation via the notify hub. Neither the
+  queue row nor the pushed text ever carries delivery material — the sealed payload still
+  opens only through `pull_delivery` — and an idempotent replay pushes nothing twice.
+- **Payment**: provider configuration (`sandbox` / `btcpay` / `webhook` / `direct_address`)
+  is written once through the admin route and secrets are vault-sealed, never echoed.
+  `direct_address` is the zero-server option: the merchant saves a wallet or Lightning
+  address, optional network/coin label (`BTC-CHAIN` / `LIGHTNING` / `CUSTOM`) and optional
+  static instructions (≤ 500 characters, control characters stripped); no `endpoint_url`
+  or `webhook_secret` is required. A buyer quote/order and its notifications/chat push carry
+  the address, network and instructions, and the merchant confirms receipt with a transfer
+  reference or the quick-confirm button (`payment_ref` `direct:<order_id>`), which settles
+  the order to `paid` and pushes the buyer notice through the notify hub. `btcpay` can be
+  provisioned in one click against `BTCPAY_PUBLIC_URL`: a read-only `xpub`/`ypub`/`zpub`/
+  `tpub`/`vpub` is validated locally (private keys, WIF and mnemonics are refused before
+  any network call), then five Greenfield calls create the user, store, BTC-CHAIN
+  watch-only wallet, a store-scoped least-privilege API key (`cancreateinvoice` +
+  `canviewinvoices` + `canviewstoresettings` + `canmodifystoresettings`) and an
+  `InvoiceSettled` webhook; the callback URL lands in local store payment config, with
+  the API key sealed and both credentials non-echoing. The same least-privilege key powers
+  the embedded proxy routes `GET`/`PUT /api/v1/store/admin/payment/btcpay/wallet` (masked
+  pubkey, first 3 derived addresses, hot wallet replacement) and
+  `GET /api/v1/store/admin/payment/btcpay/invoices` (latest 20 invoices, sanitized, with
+  relative checkout links). `POST /api/v1/store/payment/callback` authenticates either the
+  legacy `X-Popopx-Signature: t=<ms>,v1=<hex>` HMAC over the exact body bytes (300 s window)
+  or BTCPay's native `BTCPay-Sig: sha256=<hex>`; the `sandbox` provider is an explicitly
+  unsigned simulation for local flows. Settlement is `POST …/pay` with the provider
+  reference; replaying the same reference is idempotent and a different one is
+  `already_paid`. **No sandbox or internal event here is a fiat bank settlement** — see the
+  honest ledger note below.
+- **Ledger (Module 4, opt-in)**: with `POPOPX_COMMERCIAL_BILLING=1` an order also moves the
+  caller's quota wallet through the double-entry `PlatformLedger`
+  (`reserve → capture`, `release` on cancel, `refund` on refund), in integer minor units, with
+  an append-only hash chain (UPDATE/DELETE are blocked by triggers) and a pricing snapshot per
+  order. With the default `0` the same flow books **zero** ledger rows: the store runs in
+  voucher-compatible mode. The ledger is internal quota bookkeeping, not a bank or PSP
+  substitute — the exact guarantees and non-guarantees are in
+  [`docs/BILLING_AND_LEDGER.md`](docs/BILLING_AND_LEDGER.md).
+- **MCP (Module 1 surface)**: `POST /api/v1/store/mcp` speaks JSON-RPC 2.0
+  (`initialize`/`ping`/`tools/list`/`tools/call`) over five tools — `store.catalog.list`,
+  `store.quote.create`, `store.order.create`, `store.order.get`, `store.order.delivery` — so
+  an external agent drives the same engine as the console. Tool failures are `isError` results
+  with stable codes; `store_mcp_audit` records only tool name, the caller's pairwise uid,
+  ok/error code — never SKUs, prices or payloads. Tool schemas and a worked session:
+  [`docs/MCP_DEVELOPER_GUIDE.md`](docs/MCP_DEVELOPER_GUIDE.md).
+- **Directory (Module 3)**: `POST /api/v1/directory/stores` ingests another merchant's
+  *self-signed* manifest after verifying the envelope and signature; the entry pins the key
+  (a different key for the same `store_id` is `409 key_pinned`), a node cannot list itself
+  (`409 self_ingest_refused`), and same-key refreshes update in place.
+  `GET /api/v1/directory/stores` / `…/{store_id}` serve only those signed summaries.
+- **Storage**: `PRAGMA user_version` moves 8 → 10. v9 added seventeen tables: eleven
+  `store_*` (identity, profile, products, inventory, inventory movements, quotes, orders,
+  order events, refunds, payment config, MCP audit), `directory_stores`, and five `ledger_*`
+  (wallets, transactions, entries, pricing snapshots, refund records). v10 adds six booking/
+  gift-card tables (schedules, holds, cards, card movements, notifications, check-in tokens)
+  and rebuilds the four tables whose CHECK vocabularies widen (product kind, quote/order
+  fulfilment, ledger kinds) — the documented SQLite table-rebuild procedure, with
+  `foreign_key_check` before COMMIT and the ledger hash chain untouched. Later steps add
+  the `suite_*` (v11), `biz_*` (v12), consent/revoked-reason (v13) and embedded-node (v14)
+  objects, and **v15** rebuilds the `store_payment_config` singleton to widen its provider
+  CHECK to include `direct_address` and add `direct_address`, `direct_network`,
+  `direct_instructions`, `btcpay_store_id`, `btcpay_api_key_sealed`, `btcpay_xpub`,
+  `btcpay_webhook_id` and `btcpay_public_url`; existing rows are copied through
+  `PRAGMA table_info` dynamically, `foreign_keys` is restored and `foreign_key_check` must
+  be clean before COMMIT. **v16** adds the `biz_video_items` table and two guarded
+  `ALTER TABLE` columns on `broadcast_campaigns` (`merchant_id`, `card_json`) for the
+  video channel and dual-frame cards; existing rows kept.
+- **Console**: 开放生态 → 「线上店铺与账本」 is the merchant workbench over all 52 store and
+  ledger routes: a top strip answers open/closed plus chat funnelling (a one-click
+  「设为营业中」, copyable trigger phrases, and a jump to the connect-card sender — a
+  customer must redeem that card before keyword replies or chat progress can reach them);
+  product prices are typed in yuan and converted to integer minor units by digit-shift,
+  never a truncated parse, with `status` (active/archived) row toggles that always save the
+  full body; orders filter to the five reachable states and act per row (`pay` — including
+  the direct-address quick confirm, `fulfil` via form or gift card with the one-time
+  `claim_secret` highlighted, `refund`/`cancel`/address reveal behind second
+  confirmations); profile payment methods use clear Chinese toggles (zero-server
+  `direct_address` recommended by default) and the payment form switches to direct fields
+  without `endpoint_url`/`webhook_secret`, or to a BTCPay one-click auto-provision card
+  with the advanced manual endpoint/key fold; once BTCPay is configured, the 「我的 Store 与
+  收款钱包（非托管只读）」 card shows the Store ID, masked pubkey, first three derived
+  addresses with a verification prompt, a wallet-replacement dialog and the latest 20
+  invoices. The buyer drill, directory and ledger live under a folded developer-tools
+  section. Every call is declared in the console API table, so the drift gate covers
+  them like every other route.
+- **Tests**: `gateway/tests/test_federated_store.py` (15 cases) builds **two independent
+  Gateways over separate SQLite files** in one process (node A voucher-mode, node B
+  billing-on) and walks E2E A/B/C over real HTTP: manifest signing/verification both ways,
+  tamper/self-ingest/key-pinning refusals, physical database isolation; an anonymous buyer
+  comparing both nodes' signed quotes, cross-node signature rejection, atomic reservation,
+  ledger reserve→capture and one-shot delivery; tampered amount, expired quote persistence,
+  refund (inventory restored, ledger reversed, second refund idempotent) and cancel.
+  `gateway/tests/test_booking_gift_cards.py` (7 cases) adds the Phase 2.5 E2E set: the
+  capacity-1 race and lazy hold recycling, atomic reschedule with policy cancel (seat
+  restored, ledger `refund`), claim → partial redemption → restore across card and ledger,
+  tampered and cross-store card refusals, the one-shot anonymous check-in credential and the
+  admin auth boundary. E2E D adds the progress-queue walk: settle → fulfil → refund lands
+  as ordered `store_notifications` rows carrying no delivery secret, idempotent replays
+  push nothing, and the same progress reaches a chat conversation only when the buyer's
+  `pairwise_uid` is bound to a contact. `gateway/tests/test_store_payments.py` (13 cases)
+  drives the payment surface end to end over `TestClient` and a fake BTCPay transport:
+  direct-address validation/echo and order/notification/chat-push/quick-confirm, private-key
+  refusal before any request for `xprv`/`zprv`/WIF/hex/mnemonic, unconfigured-key 503, the
+  five-step auto-provision, wallet preview/update, sanitized invoices, admin 401 boundaries,
+  native `BTCPay-Sig` callback idempotency and a focused v14→v15 migration that keeps
+  existing payment rows. The eight commerce groups (ed25519 15/12, storefront 30, btcpay 15,
+  trading 41, booking 27, giftcards 18, directory 6, mcp 12) run on both tiers.
+
+## Signed release updates
+
+A self-hosted node updates from a **signed release manifest**, never a `git pull`:
+`gateway/updater/` verifies a detached Ed25519 signature over the raw bytes of
+`release-manifest.json` *before* the JSON parser sees them (unsigned bytes are never parsed),
+streams the artifact against its signed `size` and SHA-256, takes an online SQLite backup
+(`<db>.pre-update-<version>.bak`, `PRAGMA integrity_check` must say `ok`, mode 0600,
+`O_EXCL` — an existing backup is never overwritten) and switches the tree atomically: the
+managed layout stages into `releases/<version>` and swaps the `current` symlink with one
+`os.replace`, legacy layouts rename the live tree aside and the staged tree in. A restarted
+gateway must then answer `/healthz` with HTTP 200 **and** the version just installed inside
+`POPOPX_UPDATE_HEALTH_TIMEOUT_SECONDS`; any failure after the switch reverts the tree,
+restarts, restores the database from that backup, restarts again and probes the old version —
+each rollback step that itself fails is audited as `rollback_failed` instead of being
+pretended away. Every step lands in a hash-chained JSONL audit log
+(`sha256(prev + "\n" + canonical body)`) that `popopx-suite update status` reports as
+`verified` or `BROKEN`, and the manager refuses to append to a broken chain.
+
+`POPOPX_AUTO_UPDATE_MODE` (`manual` by default; `security_only` auto-applies only manifests
+marked `security_patch`; `auto` applies any newer verified release) governs unattended runs
+only — a manual CLI or console trigger is never refused by it. An empty
+`POPOPX_UPDATE_MANIFEST_URL` disables the channel entirely (no network call happens), and a
+verifying key is trusted only if it is `POPOPX_UPDATE_PUBLIC_KEY` (self-hosted mirror) or the
+built-in official key pinned in `gateway/updater/manifest.py` — the manifest can never supply
+its own key. The console card 「版本与安全更新」 under *Integration / Privacy & Audit* drives
+the same three admin doors (`GET /api/v1/admin/update/status`,
+`POST /api/v1/admin/update/{check,apply}`; apply requires `{"confirm": true}` and answers 202
+after spawning a detached child so the request survives the restart). The release workflow
+(`.github/workflows/release.yml`) attaches the manifest, its `.sig`, the artifact and
+`SHA256SUMS` to a release that already exists — it never creates a tag or a release — and
+without the `POPOPX_RELEASE_SIGNING_KEY` secret it uploads the manifest **unsigned**, which
+updating nodes refuse with `signature_invalid`: fail-closed by design. The manifest schema,
+the exact transaction ordering, the modes table and the honest limits (trusted restart
+command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) live in
+[`docs/UPDATE_PROTOCOL.md`](docs/UPDATE_PROTOCOL.md); the operator entry point is
+`scripts/popopx-suite` (`popopx-suite update status|check|apply|update|daemon`).
+
 ## API overview
 
-168 routes. The 98 declared in this file's tree are printed by
+379 routes. The 309 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -801,8 +1381,8 @@ the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops`
 `--print-routes`, so `every_plugin_*` plus a per-plugin
 `plugin_<id>_answers_status_at_its_own_prefix` cover the second half in the self-test. Of the
 declared routes, the three data-lifecycle routes (`GET`/`PUT` policies, `POST` erase), the
-four compute routes (`POST` allocate, `GET` nodes, `POST` heartbeat, `POST` workspace cleanup)
-and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
+five compute routes (`POST` allocate, `POST` approvals, `GET` nodes, `POST` heartbeat, `POST`
+workspace cleanup) and the six catalog routes (the two public read-only `GET /api/catalog/services*` and four
 loopback-admin writes: register, deregister, record a call, export the summary) were the
 previous batches. The previous batch added seven: the review view
 `GET /api/v1/admin/catalog/services` (root-only, including drafts/rejects/suspensions/
@@ -811,10 +1391,73 @@ and `…/review` (root-only verdict), plus the four `/api/v1/admin/service-token
 (list, mint, audit, revoke). This batch adds nineteen: six payment (session create/list/detail,
 refund list, the public signed webhook, the root-only two-credential refund), eight commerce
 (SKU upsert/list, order create/list/confirm/fulfill/refund, the public shop webhook) and five
-docs (receiver register/list/toggle, push, pull). Nine routes are public: the two catalog
-`GET`s remain the only token-free data reads, this batch's two webhooks authenticate with the
-provider's HMAC (no admin token), and the other five are pages, health, and the device-signed
-and workflow-token entries.
+docs (receiver register/list/toggle, push, pull). The runtime-config batch added two: the
+root-only `GET /api/v1/admin/runtime-config` status view (field names, per-source state,
+node counts and masked fingerprints — never a value) and its `PUT` writer behind the same
+root token. The PAP batch added five routes: register, the capability view, dispatch, task
+lookup and the result callback. This batch adds eight: the bare heartbeat
+`POST /api/v1/pap/heartbeat`, the pull pair `POST /api/v1/pap/lease` and `POST
+/api/v1/pap/tasks/{task_id}/ack`, the four root-only agent-credential routes (list, mint,
+revoke, audit) and the signed-approval mint `POST /api/v1/compute/approvals`. The store-node
+batch adds forty-eight: twenty public routes (catalog, identity, signed manifest, quote,
+order create/get, one-shot delivery, address submit, the provider callback, the MCP endpoint,
+the three directory paths, and Phase 2.5's seven: slots, gift-card claim/get, reschedule,
+buyer cancel, pay-gift-card and notifications), twenty-two admin routes (profile, products ×5,
+schedules ×2, orders ×4 plus events/pay/fulfill/refund/cancel, address reveal, check-in,
+gift cards, payment config ×2, summary) and the six
+`/api/v1/ledger/*` routes. The Service Suite 2.0 batch adds sixty-eight: identity
+services/clients/sessions/keys and operator doors, the package registry (submit, review,
+publish, suspend, deprecate, retire, health, rollback) and the public directory, plans and
+public subscriptions with the payment webhook, entitlements (issue, verify, delegate,
+consume, revoke), meter prices/usage/reservations, settlement and reconciliation, channel
+open/rotate/revoke/close and the adapter supervisor with signed service credentials.
+The business batch adds fifty-two: twenty-four public customer routes (connect redeem,
+merchant card, catalog, cart, orders create/confirm/cancel/list, the unified "my
+services" view, bookings ×3 plus slots, quotes ×2, the workflow view, after-sales ×4, AI
+support/task, file submission and the HMAC-signed ERP inbound) and twenty-eight admin
+routes (onboarding, merchants and their completion/update/templates, catalog read/write
+plus sync and item update, slots, knowledge base, orders read/transition/external id,
+deliveries and ERP configure/flush, AI task list/approve/complete, after-sales list,
+ticket update/refund, overview and the two sandbox doors). The customer-disconnect batch
+adds one public customer route, `POST /api/v1/business/connect/disconnect`: the session
+holder revokes its own consents, session tokens and entitlements in one step, a retry
+answers an idempotent `200` receipt, and exactly one hash-chained
+`business_customer_disconnected` event is appended. The health-probe batch adds two public
+routes, `GET /health/live` (the process answers; a broken database does not fail it) and
+`GET /health/ready` (SQLite `SELECT 1` plus the `user_version` this code expects, `503`
+otherwise); the Compose healthcheck restarts on liveness only, and readiness is for load
+balancers. The web-setup batch adds three, all public by necessity: `GET /setup` (the
+wizard page; in a configured deployment it merely redirects to `/`), `GET
+/api/v1/setup/status` (mode, LAN address, tunnel/proxy probes — never a secret) and `POST
+/api/v1/setup/apply` (the atomic `.env` writer, which locks itself permanently once the
+deployment is initialized). The embedded-node batch adds ten, all root-token:
+the connect-card push `POST /api/v1/admin/business/connect-card` (mint a follower
+connection token and send its URI as plain text into that chat — the token is never
+echoed in the response), the auto-reply pair `GET`/`POST /api/v1/admin/auto-reply`
+(the keyword table and the `gateway.auto_reply_enabled` toggle), the six broadcast
+doors (`GET`/`POST /api/v1/admin/broadcast`, `GET …/{campaign_id}` with per-campaign
+delivery counters, and `POST …/{campaign_id}/cancel|pause|resume`), and the notify log
+`GET /api/v1/admin/notify/events` (recent follower pushes with `sent`/`queued`/`failed`/
+`skipped`, pairwise ids kept out of the table). The store-payments batch adds four admin
+routes: the one-click BTCPay orchestration `POST
+/api/v1/store/admin/payment/btcpay/auto-provision`, the wallet manager pair `GET`/`PUT
+/api/v1/store/admin/payment/btcpay/wallet` and the invoice proxy `GET
+/api/v1/store/admin/payment/btcpay/invoices`. The video-channel batch adds five: two
+public routes — `GET /api/v1/business/videos/{video_id}` (open one video for a bound,
+entitled customer with a sealed reference, relative player URL and short-lived ticket) and
+`GET /h5/video/{video_id}` (the script-free H5 player shell under `H5_CSP`) — and three
+admin routes, `GET`/`POST /api/v1/admin/business/videos` and `POST
+/api/v1/admin/business/videos/{video_id}`. Sixty-nine routes are public: the two catalog
+`GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
+provider HMAC and self-signed manifests), the two connector webhooks authenticate with the
+provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
+reads — identity card, directory, plans — public subscribe, the payment webhook, and the
+signature-verified entitlement verify, credential verify and credential public key), and the
+other nine are the four pages (`/`, `/setup`, `/h5/{article_id}`, `/h5/video/{video_id}`),
+the three health probes, and the device-signed and workflow-token entries. The
+twenty-six business customer routes replace the admin token with the pairwise/session
+header pair minted at `/api/v1/business/connect/redeem` (the ERP inbound with the
+merchant's HMAC key); the thirty-two business admin routes follow the usual token rule.
 
 Authorisation is one rule: `/api/v1/*` requires a credential and also accepts `?token=`; a
 missing or wrong credential is always `401 {"ok":false,"error":"unauthorized"}`, while a valid
@@ -827,12 +1470,13 @@ settlement and metering read; every `/api/v1/admin/*` path answers it with
 `x-admin-token`, `X-Popopx-Admin-Token`, `Authorization: Bearer` and
 `?token=` (`admin_auth.presented_credential`, `gateway/app/admin_auth.py:205`). Core
 `admin_required` and the plugin middleware `admin_gate` share that resolver
-(`gateway/app/main.py:3889`, `:4055`) instead of each assembling its own header test;
+(`gateway/app/main.py:4026`, `:4253`) instead of each assembling its own header test;
 `privacy_sso`'s device-facing route still reads only `Authorization`
 (`privacy_sso_plugin.py:1522` `bearer_secret`), and `alert_ops`' console routes also accept
 `X-Popopx-Admin-Token` (`alert_ops_plugin.py:1216`). The console sends all three at once
 (`gateway/app/static/index.html:18618`–`:18620`) so one token works whichever route it lands on.
-Six classes of exception: `/`, `/healthz` and `/h5/{article_id}` are public;
+Six classes of exception: `/`, `/setup`, `/healthz`, `/health/live`, `/health/ready` and
+`/h5/{article_id}` are public;
 `POST /api/v1/verifyH5Auth` proves its caller with a device-side HMAC instead of a token;
 `POST /api/v1/workflows/trigger` accepts only `X-PPX-Workflow-Token` (expiring, revocable,
 scope-checked), for which the admin token is meaningless; plugin paths ending in `/webhook`,
@@ -862,23 +1506,67 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (70 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (103 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
-orchestrator wins).
+orchestrator wins). The PAP batch added two: `POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS` (default `0`;
+metadata/link-local destinations stay refused even when it is `1`) and
+`POPOPX_COMPUTE_APPROVAL_KEY` (empty derives the approval HMAC key from the admin token, so
+minted approvals stay verifiable across restarts and workers; set it only to decouple the
+two). The store batch adds five: `POPOPX_COMMERCIAL_BILLING` (default `0` =
+voucher-compatible mode), `POPOPX_STORE_QUOTE_TTL_SECONDS`,
+`POPOPX_STORE_APPROVAL_KEY` (empty derives from the admin token), and Phase 2.5's
+`POPOPX_STORE_BOOKING_HOLD_SECONDS` (default 600, range 30–86400) and
+`POPOPX_STORE_GIFT_CARD_TTL_DAYS` (default 365, range 1–3650). The Service Suite 2.0 batch
+adds five: `POPOPX_SUITE_CHANNEL_SECRET` and `POPOPX_SUITE_CREDENTIAL_SECRET` (both optional —
+empty derives the channel master / signing seed from the admin token, so keys and signatures
+stay stable across restarts; set them to decouple), `POPOPX_SUITE_PAYMENT_WEBHOOK_SECRET`
+(empty keeps the payment webhook refusing with 503 `webhook_unconfigured`, the safe default),
+`POPOPX_SUITE_PLATFORM_FEE_BPS` (default 500 = 5%) and
+`POPOPX_SUITE_SUBSCRIPTION_GRACE_HOURS` (default 72, range 1–720). The signed-update batch
+adds nine: `POPOPX_UPDATE_MANIFEST_URL` (empty disables the channel — no silent network
+calls), `POPOPX_UPDATE_PUBLIC_KEY` (the self-hosted mirror's verifying key; empty trusts the
+built-in official key only), `POPOPX_AUTO_UPDATE_MODE` (`manual` default; `security_only`
+applies only manifests marked `security_patch`; `auto` applies any newer release),
+`POPOPX_UPDATE_CHECK_INTERVAL_SECONDS` (default 21600, floor 300),
+`POPOPX_UPDATE_INSTALL_ROOT` (empty auto-detects the layout), `POPOPX_UPDATE_RESTART_COMMAND`
+(argv-style, no shell; empty detects the systemd unit or the launchd job),
+`POPOPX_UPDATE_HEALTH_URL` (empty uses `http://127.0.0.1:<port>/healthz`),
+`POPOPX_UPDATE_HEALTH_TIMEOUT_SECONDS` (default 30) and `POPOPX_UPDATE_AUDIT_LOG` (empty
+keeps the hash-chained JSONL next to the database). The business batch adds three:
+`POPOPX_ZERO_CONFIG` (`auto` by default — an unconfigured boot enters the browser setup
+wizard; `on` forces the silent zero-config bootstrap and refuses to run under
+`POPOPX_ENV=production`; `off` disables both and keeps the loud loader refusal),
+`POPOPX_DATA_DIR` (default `~/.popopx`; where the zero-config admin token, vault key,
+signing seed and database live, `0700`/`0600`) and `POPOPX_BUSINESS_SIGNING_KEY` (empty
+derives the Ed25519 seed from the admin token, so cards stay verifiable across restarts).
+The connect-gateway batch adds one: `POPOPX_BUSINESS_GATEWAY_URL` (empty follows
+`POPOPX_PUBLIC_BASE_URL`; `off`/`none` switches the `&gateway=` parameter off; an http(s)
+URL overrides it with trailing slashes trimmed, and a `complete` request may override per
+call with `{"gateway": "…"}` or switch it off with `""`). The web-setup batch adds five:
+`POPOPX_CLOUDFLARED_TOKEN` and `POPOPX_CLOUDFLARED_MODE` (the named-tunnel credentials the
+wizard records for your own cloudflared service — the gateway itself never dials out),
+`POPOPX_BTCPAY_STORE_URL`, `POPOPX_BTCPAY_STORE_ID` and `POPOPX_BTCPAY_API_KEY` (the optional
+store connection step three records; the trio is all-or-nothing and an empty set keeps the
+store payment surface DB-configured as before). The store-payments batch adds two:
+`POPOPX_BTCPAY_PUBLIC_URL` (default `https://bpay.popopx.im`; the public BTCPay instance the
+auto-provision pipeline and wallet manager call) and `POPOPX_BTCPAY_PROVISION_ADMIN_KEY`
+(empty by default — auto-provision answers 503 `btcpay_provision_not_configured` with the
+message 「当前节点未配置公共 BTCPay 自动开通密钥，请使用手动填写或个人直连地址模式」 while
+manual and `direct_address` modes keep working; never echoed).
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
 line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
-pointing at it (`config.py:672` honours it), and never a port or an address — process env
-outranks the file's values (`config.py:684`), so a second copy in the plist would be a
+pointing at it (`config.py:826` honours it), and never a port or an address — process env
+outranks the file's values (`config.py:833-836`), so a second copy in the plist would be a
 source of truth that quietly wins. Both are 0600 owned by the service account, and that is a
 code-level rule rather than documentation style: `_warn_if_world_readable()`
-(`gateway/app/config.py:120-139`) counts **any** bit outside the owner, so a group-readable
+(`gateway/app/config.py:129-148`) counts **any** bit outside the owner, so a group-readable
 `0640` earns the same warning as a world-readable `0644`, because any group that can read the
-file can read the bearer token inside it — `config.py:1312`
+file can read the bearer token inside it — `config.py:1609`
 (`a_group_readable_env_file_warns_too`) is the assertion that pins that.
 
 `load_config()` refuses to start with a sentence rather than a traceback when
@@ -891,7 +1579,7 @@ non-boolean switch. Unrecognised `POPOPX_*` keys are ignored, not an error.
 
 ## Self-test
 
-Every module ships a `self_test()`; 40 groups in total, run in one command:
+Every module ships a `self_test()`; 82 groups in total, run in one command:
 
 ```bash
 # both code blocks start from the repository root
@@ -903,40 +1591,129 @@ The startup path does not run the suite — `create_app()` only runs the route g
 The full suite is the pre-release entry point, and the three commands it needs are printed for
 copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ubuntu22.sh`.
 
-The authoritative count is the last line that command prints. On this machine on 2026-12-07
-`/usr/bin/python3` has only the standard library (no `cryptography`, no `fastapi`), and the
-measured result was **3307 checks across 37 groups**: `app.crypto_service.crypto_self_test` (needs
+The authoritative count is the last line that command prints. On this machine on 2026-12-15
+a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
+measured **4545 checks across 79 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
-same as having run and not been counted. Re-running on the same machine inside a venv that has
-`gateway/requirements.txt` installed measured **3516 checks across 40 groups**, and the
-difference is exactly those three groups, the vault's real-cryptography branch, the official
-channel's 18 wheel-only checks, and the 4+2 real-signature checks in
-`marketplace.manifest`/`marketplace.store`: the runner prints `crypto_self_test 11 checks`,
-`http_self_test 93 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
+same as having run and not been counted. Re-running inside a venv that has
+`gateway/requirements.txt` installed measures **4827 checks across 82 groups**, and the
+difference is exactly those three groups, the vault's real-cryptography branch, the
+runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
+4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
+8 real-signature checks, and the commerce Ed25519 group's 3 wheel-only checks: the runner prints `crypto_self_test 11 checks`,
+`http_self_test 123 checks` and `opaque_invite_codec.opaque_invite_self_test 50 checks` per
 group, while `app.vault` reports 44 checks with `cryptography` present and only 13 without it
 (31 real seal/open/rotation checks are replaced by named `VaultUnavailable` assertions),
+`app.runtime_config` is 37-versus-5 (32 real encrypt/decrypt/AAD checks need the wheel),
 `presets.official_channel` is 45-versus-27 (18 decrypt/tamper/rotation checks that only run
-with the wheel), and `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
-52-versus-50, so `3307 + 11 + 50 + 93 + 31 + 18 + 4 + 2 = 3516`. The protocol layer is the same
-317 checks on both interpreters: without `cryptography`
-the new invite assertions verify the named `invite_crypto_unavailable` degradation instead of
-being skipped. Every figure above was re-measured on 2026-12-07 in the repository `.venv`'s 3.9.6
-(fastapi 0.128.8): **3516 checks across 40 groups, exit 0** with the wheels installed, while
-a wheel-less venv from the same 3.9.6 measures **3307 / 37**. An earlier 2026-11-30 run
-measured a brew Python 3.11.18 venv group-for-group identical to 3.9.6, and CI re-measures
-both 3.9 and 3.11 on every push.
+with the wheel), `marketplace.manifest` is 34-versus-30 while `marketplace.store` is
+52-versus-50, and `app.pap` is 66-versus-58 (its pinned vector, verify/tamper/foreign-key and
+e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavailable` 503
+assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
+signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
+`4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
+`4545 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4827`. The Phase 2.5 batch adds the
+same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
+tamper assertion now flips the signature's first character and proves it changed —,
+`commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
+319 checks to both tiers: eight `suite.*` groups — identity 40, registry 55, subscriptions
+34, entitlements 41, metering 55, channel 32, adapters 32, credentials 28 (317) — plus 2
+config checks; none need a wheel. The signed-update batch adds the same 75 checks to both
+tiers: `updater.manifest` 37, `updater.audit` 9 and `updater.manager` 20 (66), plus 9
+config checks — a floored check interval (2), the mode default and an unknown mode's
+refusal, a URL-safe base64 key loading while a mistyped key is refused, the channel-off
+default (5), and the two new documented numeric defaults; none need a wheel. The business
+batch adds the same 260 checks to both tiers: `app.bootstrap` 21 and ten `business.*`
+groups — signing 11, cards 25, consents 19, merchants 31, commerce 31, workflows 24,
+ai_services 19, service_management 19, erp_bridge 28, engine 28 (235) — plus 4 config
+checks; none need a wheel. The customer-disconnect batch adds the same 19 checks to both
+tiers: `business.consents` 19→34 (revoked-reason persistence on the consent row, hash-chained
+consent and disconnect events with a forged-link control, and an idempotent replay receipt)
+and `business.merchants` 31→35 (`resolve_session` reads a revoked row for the replay, refuses
+a forged token with 401 and a foreign pairwise with 403); none need a wheel. The
+connect-gateway batch adds the same 15 checks to both tiers: `app.config` 250→255,
+`business.merchants` 35→40 (the default/override/off suffix, an unconfigured base and the
+non-http refusal), `business.engine` 28→31 and the protocol layer 317→319 (`request_origin`
+keeps scheme/host/port and refuses non-http input); none need a wheel. The web-setup batch
+adds the same 47 checks to both tiers in one new group, `app.setup_mode` 47: the decision
+matrix over `POPOPX_ZERO_CONFIG`, the `0600` state file (one-time token, restart reuse,
+constant-time compare, world-readable refusal, permanent completion lock), the three access
+modes' override matrices (https-origin trimming and refusals, the tunnel XOR rules, the LAN
+detection), the atomic `.env` composer (template order and comments preserved, token rendered
+once, non-POPOPX extras never carried in, backup on rewrite) and the real-loader probe that
+refuses a composed file the gateway could not boot; none need a wheel. The zero-IP privacy batch adds the same 18 checks to both tiers: a new stdlib group
+`app.privacy_mode` (10 — http and websocket scopes redacted to `0.0.0.0:0`, the ten
+stripped source-IP header spellings plus a capitalised name, protocol headers kept,
+the pre-redaction loopback fact, lifespan untouched, transparent when disabled)
+plus `app.config` 255→260 (default-on, explicit off/on, unreadable-value refusal,
+banner posture) and `app.setup_mode` 47→50 (the wizard's default-on, opt-out and
+non-boolean refusal); none need a wheel. The embedded-node batch adds the same 46
+checks to both tiers: three new stdlib groups — `app.notify_hub` 17 (every templated
+order state gets a sentence, an unknown event describes nothing, amounts render from
+minor units, booking starts print in UTC; an unbound pair records `skipped` instead of
+sending, a minted contact token becomes one binding at redeem while an unissued token
+creates none, and a bound pair's job is text plus the canonical card) — `app.broadcast`
+15 (empty titles, rates outside 1–600 and oversized bodies are refused, a campaign
+targets every non-blocked contact and filters by audience tags, the persisted pacing
+anchor releases the allowance over a frozen clock, and pause/resume/cancel move only
+legal states while the delivery counters add up) and `app.auto_reply` 12 (nothing
+matches before a rule exists, the first boot seeds four business-menu rules exactly
+once, exact beats contains, and the replace validation refuses malformed tables) —
+plus `app.setup_mode` 50→52 (the local-node probe: a live listener reads true, a
+closed port reads false); none need a wheel. The store-payments batch adds the same 27
+checks to both tiers: `commerce.storefront` 24→30 (direct-address configuration validation
+and echo, refusal checks and the BTCPay binding/save helpers), `commerce.trading` 35→41
+(direct instructions on quotes/orders, buyer notifications and chat push, quick-confirm
+settlement) and the new `commerce.btcpay` 15 (xpub validation, private-key refusal before
+any request, masking, the five-step provision pipeline, wallet preview/update and
+sanitized invoices); none need a wheel. The video-channel batch adds the same 47 checks to
+both tiers: the protocol layer 319→323 (four H5 player shell checks), `app.broadcast` 15→22
+(dual-frame card validation at enqueue, per-delivery card state and notify outcome),
+`business.cards` 25→28 (the eighth `video_content` type), `business.engine` 31→33 (video
+feed merge) and the new `business.video_channel` 31 (validation, sealed media references,
+paid gating, player tickets and H5 player context); none need a wheel. The
+loopback-proxy batch adds the same 3 checks to both tiers in `app.agent_bridge` (now
+151): loopback node WebSockets pass `proxy=None` when the installed `websockets`
+advertises the parameter (15+ enables environment/system proxy discovery, and a macOS
+system proxy that does not exempt `127.0.0.1` otherwise hijacks the handshake), remote
+node URLs keep the default, and websockets 12–14 without the parameter still builds the
+legacy options; none need a wheel. The protocol layer is the same 323 checks on both
+interpreters: without `cryptography` the new invite assertions verify the named
+`invite_crypto_unavailable` degradation instead of being skipped. Every figure above was
+re-measured on 2026-12-15 in the repository `.venv`'s 3.9.6 (fastapi 0.128.8): **4827
+checks across 82 groups, exit 0** with the wheels installed and **4545 / 79** in
+wheel-less venvs (measured on both 3.9.6 and 3.11.18);
+CI re-measures both 3.9 and 3.11 on every push.
+The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
+`updater.manager` (20): signature-over-raw-bytes ordering (unsigned bytes never reach the
+JSON parser), product/format/version/schema floors, the streamed size+SHA-256 download, the
+hash-chained audit log (genesis, tamper detection, refusal to append to a broken chain), the
+SQLite hot backup (`integrity_check`, 0600, `O_EXCL`), both layout switches, argv-style
+restart parsing, the `/healthz` version gate, rollback ordering with `rollback_failed`
+reporting and the single-node lock are executable assertions on both tiers.
+The eight store-node groups are `commerce.ed25519` (15 wheeled / 12 wheel-less),
+`commerce.storefront` (30), `commerce.btcpay` (15), `commerce.trading` (41),
+`commerce.booking` (27), `commerce.giftcards` (18), `commerce.directory` (6) and
+`commerce.mcp` (12); manifest signing/verification, atomic reservation, the quote →
+approval → order state machine, direct-address instructions and quick confirm, BTCPay
+xpub validation/private-key refusal and the five-step provision pipeline, slot capacity
+under one transaction, the gift-card claim/redeem/restore lifecycle, one-shot
+delivery/address seals and the JSON-RPC tool surface are executable assertions on both
+tiers.
 The five connector groups are `app.connectors` (34), `workflow_webhook_plugin` (57),
 `carddav_connector` (43), `caldav_connector` (48) and `slack_discord_plugin` (27); HMAC/SSRF
 refusal, token expiry and revocation, vCard stripping, zero CalDAV title leakage, per-workspace
 signing and failed-delivery refunds are executable assertions. The scoped-token group is
 `app.admin_auth` (53; two new checks prove a hyphenated `core:data-lifecycle:ro|rw` resource
-parses and that `ro` covers GET only); encryption at rest is `app.vault` (44).
+parses and that `ro` covers GET only); the agent-credential tier is `security.agent_identity`
+(27, wheel-free — hash-only storage, per-route scopes, revocation, audit without token
+material); encryption at rest is `app.vault` (44).
 The five data-lifecycle groups are `app.data_lifecycle.policy` (26), `retention` (13), `audit`
-(14), `policy_engine` (20) and `cleanup` (14); the two compute groups are
-`app.compute.registry` (29) and `app.compute.authorizer` (23). Those seven groups hold 139
-checks and cover the four required scenarios directly: in-memory pass-through never reaching
+(14), `policy_engine` (20) and `cleanup` (14); the three compute groups are
+`app.compute.registry` (29), `app.compute.authorizer` (31) and `app.compute.approvals` (26).
+Those eight groups hold 173 checks and cover the four required scenarios directly: in-memory pass-through never reaching
 the database, policy-driven erasure, content-free auditing, and default-deny node permissions;
 the HTTP group added 15 checks that drive the seven new routes from 401/403 to real bodies,
 including read/write separation for a hyphenated scoped token; the catalog routes add 11 more:
@@ -956,7 +1733,7 @@ comparing, and both fastapi versions give the same answer. The falsification con
 there: replace `include_router` with a no-op and both versions immediately report
 `every_declared_route_is_actually_mounted`.
 
-The node group (`app.agent_bridge`, now 145 checks) gained 3 in the same version, because the live
+The node group (`app.agent_bridge`, now 151 checks) gained 3 in the same version, because the live
 install hit a class the degraded boot did not cover: when something on 5225 answers with bytes that
 are not HTTP, `websockets` raises `InvalidMessage` — a `WebSocketException`, **not** an `OSError` —
 which passed straight through the handler in `AgentBridge.start()` and took the gateway down. Every
@@ -965,6 +1742,13 @@ fully green suite. Those 3 now open a real listener that replies with non-HTTP b
 library pick the exception class; the last one asserts that the classes `start()` catches match
 whether or not `websockets` is installed — on a wheel-less machine it asserts the three-class
 fallback rather than skipping, so it cannot quietly read true on the configuration it cannot test.
+
+A later loopback-proxy batch adds 3 more checks to the same group. `websockets` 15 enables
+proxy discovery by default (environment and, on macOS, the system proxy configuration), and
+a system proxy that does not exempt `127.0.0.1` turned the loopback node handshake into an
+invalid HTTP response from the proxy. The checks pin `proxy=None` for loopback node URLs
+only, keep the default for remote URLs, and keep the legacy option shape when the installed
+library has no `proxy` parameter.
 
 Assertions cover the protocol layer, database, configuration, scoped tokens, encryption at
 rest, billing, cryptography, the node bridge, data lifecycle, compute authorization, the nine
@@ -1020,7 +1804,7 @@ entry-URL re-check, and a sync log with counts but no body.
 `SELF_TEST_MODULES` and calls the same `self_test()`, uses `importorskip` for
 `crypto_self_test`, `opaque_invite_self_test` and `http_self_test` to keep the runner's
 SKIPPED semantics, then calls `assert_routes_are_gated()` once; it does not copy a single
-assertion. Eleven dedicated files bypass `self_test()` and re-prove the four scenarios at the
+assertion. Twelve dedicated files bypass `self_test()` and re-prove the four scenarios at the
 API level: `test_data_lifecycle.py` (9 cases) scans every `*.db*` file byte-wise with an
 ephemeral control that does reach disk, proves a failed delivery still wipes and audits
 `reject`, and proves erasure is idempotent with a fixed audit column set;
@@ -1070,32 +1854,66 @@ fulfilment→refund and proves a forged receipt and a replayed webhook change no
 `test_docs_adapter.py` (6 cases) proves PII is stripped before egress and never stored, an
 off-list URL is refused again at push time, an oversized menu is refused, and the sync log
 carries no body or URL.
+The signed-update batch adds one more: `test_updater_e2e.py` (7 cases) runs a real local HTTP
+release server, a real restart subprocess and a real health endpoint — no mock sits on the
+security path: a signed upgrade lands the new tree, swaps the symlink and leaves an
+`integrity_check`-clean 0600 backup; a tampered artifact is refused by SHA-256 with no switch
+and no backup; a forged signature is refused before the artifact URL is ever requested; a
+failing `/healthz` rolls the tree and the database back (the `.bak` is retained) after the
+new build's "migration" had already written to it; the checkout layout (install root == live
+tree) switches in place; the mode table (`manual` refuses automatic runs, `security_only`
+refuses a non-patch, a manual trigger is always allowed, a patch applies automatically) and
+the console doors (anonymous 401, disabled-channel 503, unconfirmed apply 400, dispatched
+apply 202) are exercised at the API level.
+The web-setup batch adds one more: `test_setup_wizard.py` (13 cases) drives the real thin
+setup app through Starlette's `TestClient` from a non-loopback peer (so the one-time code
+gate is always exercised): cold start enters Setup Mode, a wrong setup code is refused
+without writing anything, apply lands an atomic `0600` `.env` that the real `load_config`
+boots, a second apply is permanently locked with the file byte-identical, the public-domain
+mode composes a production env, and a configured deployment's `/setup` / `/api/v1/setup/*`
+remnants answer without widening the normal gate.
+The video-channel batch adds `test_video_mall_e2e.py` (7 cases): the zero-IP middleware
+redacts a concrete client to `0.0.0.0:0` and strips source-IP headers, creator/ecommerce
+onboarding mints the `&gateway=` connect URI, video creation/publication/catalog/mine
+returns sealed references and locked/unlocked cards, the H5 player enforces CSP, ticket
+tamper/scope/expiry refusals and entitlement unlock, the ecommerce mixed physical+digital
+order splits settlement and pushes verified fulfillment cards, admin broadcast builds
+signed video/product cards with validation refusals, a real loopback WebSocket fake node
+receives dual-frame text+card deliveries and idempotent `notify_events` rows, and a v15
+database migrates to v16 without losing legacy campaigns.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 40 groups green, no SKIPPED (3516 here)
-../.venv/bin/python -m pytest                                # 166 passed: 40 adapter + 126 dedicated cases (lifecycle 9, compute 13, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 35, outbound-IDNA 6)
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 82 groups green, no SKIPPED (4827 here)
+../.venv/bin/python -m pytest                                # 408 passed across 31 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 82, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 6, store payments 13, video mall 7
 ```
 
 ### Remote CI (GitHub Actions)
 
 `.github/workflows/ci.yml` moves the gates above into the cloud. It runs on push / PR to
-`main` and on `workflow_dispatch`; a newer push to the same ref cancels the older run. Three
+`main` and on `workflow_dispatch`; a newer push to the same ref cancels the older run. Five
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `3516 checks passed across 40 groups` with no
-  `group(s) skipped`, and pytest `166 passed`.
+  requires the self-test line `4827 checks passed across 82 groups` with no
+  `group(s) skipped`, and pytest `408 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `3307 checks passed across 37 groups` with exactly 3 named SKIPPED groups
+  `4545 checks passed across 79 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
-- **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less]`,
-  `if: always()`), parses `toJSON(needs)` and requires every mandatory job to be exactly
-  `success`, then downloads each leg's result artifact and re-checks the counts. A skipped
-  matrix leg, a missing artifact or a drifted count turns it red instead of false-green.
+- `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
+  file in the tree (refusing to pass on fewer than 50 files).
+- `dependency-audit` matrix on 3.9 and 3.11: installs `gateway/requirements.txt` into a clean
+  venv, runs `pip-audit` on it, and classifies the report against the recorded
+  `scripts/ci/advisory-baseline-<python>.json`; only advisories that are NEW relative to the
+  accepted baseline turn it red.
+- **`CI Gate`**: the fixed-name aggregate job (`needs: [self-test, wheel-less, compile-gate,
+  dependency-audit]`, `if: always()`), parses `toJSON(needs)` and requires every mandatory job
+  to be exactly `success`, then downloads each leg's result artifact and re-checks the
+  counts. A skipped matrix leg, a missing artifact or a drifted count turns it red instead of
+  false-green.
 
 Every job pins `runs-on: ubuntu-24.04` rather than `ubuntu-latest`: measured on 2026-11-28,
 `ubuntu-latest` resolved to Ubuntu 26.04, and `actions/python-versions` has no CPython 3.9 x64

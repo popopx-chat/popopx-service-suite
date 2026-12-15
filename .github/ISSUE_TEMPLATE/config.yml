@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: Security vulnerability (private)
+    url: https://github.com/popopx-chat/popopx-service-suite/security/advisories/new
+    about: >-
+      Report vulnerabilities privately through GitHub Security Advisories. Do not open
+      a public issue for a suspected vulnerability. See SECURITY.md for scope and
+      response targets.
+  - name: Deployment and operations guide
+    url: https://github.com/popopx-chat/popopx-service-suite/blob/main/docs/PRODUCTION_CHECKLIST.md
+    about: >-
+      Production gates, health probes, default-off hardening toggles, vault rotation
+      and backup/restore runbooks — read this before filing an operations issue.

@@ -51,13 +51,18 @@ discovered at startup.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import ipaddress
 import json
 import logging
 import socket
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
+
+from .node_pool import redact_node_uris
 
 LOG = logging.getLogger("popopx.agent_bridge")
 
@@ -96,8 +101,15 @@ class NodeCommandError(NodeError):
 
     def __init__(self, chat_error: Mapping[str, Any], command: str) -> None:
         self.chat_error = dict(chat_error)
-        self.command = command
-        super().__init__("%s -> %s" % (command, json.dumps(chat_error, ensure_ascii=False)[:400]))
+        # A refused `/smp <servers>` or `/xftp <servers>` carries node URIs in the
+        # command, and the node may echo one in its message. Every consumer
+        # renders this exception with `str()` or logs it, so redact here once
+        # rather than trusting each of them.
+        self.command = redact_node_uris(command)
+        super().__init__(
+            "%s -> %s"
+            % (self.command, redact_node_uris(json.dumps(chat_error, ensure_ascii=False)[:400]))
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -588,6 +600,32 @@ def cmd_show_address(user_id: int) -> str:
     return "/_show_address %d" % int(user_id)
 
 
+def cmd_get_smp_servers() -> str:
+    """`/smp` (Commands.hs:6849) — the active user's SMP server list."""
+    return "/smp"
+
+
+def cmd_set_smp_servers(servers: str) -> str:
+    """`/smp <servers>` (Commands.hs:6850) — replace the active user's SMP list.
+
+    Space-separated at this level; a single token may carry comma-separated
+    alternate hosts (Options.hs:539-540). ``node_pool.parse_pool`` already
+    validated the text, and the result is never logged: the command contains
+    host names and possibly basic-auth.
+    """
+    return "/smp " + str(servers)
+
+
+def cmd_get_xftp_servers() -> str:
+    """`/xftp` (Commands.hs:6851) — the active user's XFTP server list."""
+    return "/xftp"
+
+
+def cmd_set_xftp_servers(servers: str) -> str:
+    """`/xftp <servers>` (Commands.hs:6851) — replace the active user's XFTP list."""
+    return "/xftp " + str(servers)
+
+
 def cmd_connect(user_id: int, invitation_or_address: str, *, incognito: bool = False) -> str:
     """`/_connect <userId>[ incognito=on] <invitation>` — `incognito` creates the
     contact without sharing this profile's address back."""
@@ -963,7 +1001,10 @@ class AgentBridge:
         # connection that reconnects is survivable; a silently truncated frame is
         # not, so the limit is raised rather than the payload trimmed.
         ws = await asyncio.wait_for(
-            websockets.connect(self.ws_url, max_size=16 * 1024 * 1024, ping_interval=20, ping_timeout=20),
+            websockets.connect(
+                self.ws_url,
+                **_node_connect_kwargs(websockets.connect, self.ws_url),
+            ),
             timeout=timeout,
         )
         self._ws = ws
@@ -1336,6 +1377,41 @@ class AgentBridge:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _node_connect_kwargs(connect: Any, ws_url: str) -> Dict[str, Any]:
+    """Options for the node WebSocket link; loopback always goes direct.
+
+    websockets 15 enables proxy discovery by default (env and, on macOS, the
+    system proxy configuration). The embedded node is a loopback service, and a
+    system proxy that does not exempt 127.0.0.1 turns the handshake into an
+    invalid HTTP response from the proxy. Older websockets (12-14) has no
+    `proxy` parameter and never proxied, so the option is only passed when the
+    callable advertises it.
+    """
+    options: Dict[str, Any] = {
+        "max_size": 16 * 1024 * 1024,
+        "ping_interval": 20,
+        "ping_timeout": 20,
+    }
+    try:
+        host = (urllib.parse.urlsplit(ws_url).hostname or "").strip("[]").lower()
+    except ValueError:
+        host = ""
+    loopback = host == "localhost"
+    if host and not loopback:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+    if loopback:
+        try:
+            supports_proxy = "proxy" in inspect.signature(connect).parameters
+        except (TypeError, ValueError):
+            supports_proxy = False
+        if supports_proxy:
+            options["proxy"] = None
+    return options
+
+
 def self_test() -> List[str]:
     """Assertions on the pure halves: the callback grammar, the command strings and
     the response readers. The socket paths need a node, so they are not claimed
@@ -1464,6 +1540,10 @@ def self_test() -> List[str]:
         "/_start",                        # Commands.hs:6713-6715
         "/_user ",                        # Commands.hs:6690
         "/users",                         # Commands.hs:6689, COMMANDS.md:2689
+        "/smp",                           # Commands.hs:6849-6850
+        "/smp ",                          # the setter takes the list as its argument
+        "/xftp",                          # Commands.hs:6851
+        "/xftp ",                         # the setter takes the list as its argument
     )
     built_commands = (
         cmd_start(), cmd_list_users(), cmd_create_user("a", "b"), cmd_show_user(1),
@@ -1471,14 +1551,27 @@ def self_test() -> List[str]:
         cmd_show_address(1), cmd_connect(1, "popopx://invite/x"), cmd_accept_contact(1),
         cmd_list_contacts(1), cmd_service_response(1, 2, {"a": 1}),
         cmd_set_accept_member_contacts(1, True), cmd_send(1, composed_text("x")),
+        cmd_get_smp_servers(), cmd_set_smp_servers("smp://key@relay.example.com"),
+        cmd_get_xftp_servers(), cmd_set_xftp_servers("xftp://key@files.example.com:5224"),
     )
     check("every_built_command_uses_a_real_node_prefix",
           all(any(cmd.startswith(prefix) for prefix in node_commands) for cmd in built_commands))
-    check("the_prefix_census_is_not_empty", len(node_commands) == 14)
+    check("the_prefix_census_is_not_empty", len(node_commands) == 18)
     # Control for the line above: the phantom spelling that caused this must be the
     # one thing the census refuses.
     check("the_prefix_census_refuses_the_phantom_form",
           not any("/_users".startswith(prefix) for prefix in node_commands))
+
+    # A refused pool write must not surface a node URI through str() or a log
+    # line; `NodeCommandError` is what every caller renders.
+    leaked = NodeCommandError(
+        {"type": "error", "errorType": {"type": "commandError",
+                                        "message": "cannot read smp://secret@relay.example.com"}},
+        "smp smp://secret@relay.example.com",
+    )
+    check("a_node_command_error_redacts_the_command_uri", "relay.example.com" not in str(leaked))
+    check("a_node_command_error_redacts_the_message_uri", "relay.example.com" not in str(leaked))
+    check("the_redacted_error_still_names_the_command_form", "commandError" in str(leaked))
 
     # Payloads captured from `popopx-chat` 7.1.2.0 over its WebSocket API on
     # 2026-11-21 (`/users`, `/_contacts 1`) and pasted verbatim. They hold the
@@ -1941,6 +2034,24 @@ async def _async_checks() -> List[str]:
     except ImportError:  # pragma: no cover - the wheel-less path
         tuple_matches = _node_unavailable_errors() == (NodeError, OSError, asyncio.TimeoutError)
     check("boot_error_tuple_matches_the_installed_websockets", tuple_matches)
+
+    class _ProxyAwareConnect:
+        def __init__(self, uri, *, max_size=None, ping_interval=None,
+                     ping_timeout=None, proxy=True) -> None:
+            self.uri = uri
+
+    class _LegacyConnect:
+        def __init__(self, uri, *, max_size=None, ping_interval=None,
+                     ping_timeout=None) -> None:
+            self.uri = uri
+
+    loopback_options = _node_connect_kwargs(_ProxyAwareConnect, "ws://127.0.0.1:5225")
+    remote_options = _node_connect_kwargs(_ProxyAwareConnect, "wss://node.example.test:9000")
+    legacy_options = _node_connect_kwargs(_LegacyConnect, "ws://127.0.0.1:5225")
+    check("loopback_node_link_disables_proxy", loopback_options.get("proxy", "unset") is None)
+    check("remote_node_link_keeps_default_proxy", "proxy" not in remote_options)
+    check("legacy_websockets_without_proxy_param_still_builds",
+          "proxy" not in legacy_options and legacy_options["max_size"] == 16 * 1024 * 1024)
 
     # A user that has never minted an address answers `/_show_address` with an error
     # frame rather than an empty success — both frames below are the bytes a real

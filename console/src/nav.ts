@@ -23,6 +23,7 @@ export const NAV: NavGroup[] = [
       { k: "menu", n: "菜单编排" },
       { k: "cards", n: "卡片下发" },
       { k: "articles", n: "图文与 H5" },
+      { k: "chatAuto", n: "通知与广播" },
     ],
   },
   { grp: "频道", items: [{ k: "channels", n: "频道与密钥轮换" }] },
@@ -30,7 +31,11 @@ export const NAV: NavGroup[] = [
     grp: "开放生态",
     items: [
       { k: "catalog", n: "服务目录与计量" },
+      { k: "store", n: "线上店铺与账本" },
+      { k: "business", n: "商业套件与开店" },
+      { k: "suite", n: "服务套件操作中心" },
       { k: "connectors", n: "商业连接器" },
+      { k: "pap", n: "PAP 调度" },
     ],
   },
   {
@@ -59,6 +64,7 @@ export const NAV: NavGroup[] = [
       { k: "callbacks", n: "回调" },
       { k: "tokens", n: "API 令牌" },
       { k: "settings", n: "设置" },
+      { k: "runtimeConfig", n: "加密配置" },
       { k: "diagnostics", n: "诊断" },
     ],
   },

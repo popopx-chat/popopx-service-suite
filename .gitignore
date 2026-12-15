@@ -20,6 +20,15 @@ official_keys/
 .popopx-keyring
 
 # ── runtime state ───────────────────────────────────────────────────────────
+# The chat node binary install.sh downloads (SHA-256 verified) into ./bin,
+# with its provenance file. Binary + provenance describe one host's install,
+# not source; re-running the installer re-derives both.
+/bin/
+# The browser setup wizard's one-time token and completion bit. Like .env it
+# is 0600 deployment state that must never be committed; deleting it re-arms
+# the wizard, which is exactly why it cannot live in the tree.
+.setup-state.json
+.setup-state-*
 # The SQLite database, which holds the channel Ed25519 identity and epoch keys
 # alongside the ledger and the session secrets. Losing it means every
 # zero-knowledge channel this suite created stops being readable, so these are
@@ -45,7 +54,7 @@ __pycache__/
 .coverage
 htmlcov/
 dist/
-build/
+/build/
 *.egg-info/
 node_modules/
 

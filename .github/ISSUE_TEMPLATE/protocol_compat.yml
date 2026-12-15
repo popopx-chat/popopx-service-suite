@@ -1,0 +1,98 @@
+name: Protocol / client compatibility
+description: A card, channel, H5, store, business or MCP surface does not interoperate with a client or another POPOPX product.
+title: "[compat] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when the wire contract itself is in question — for example a card
+        the iOS app renders differently, an envelope the gateway refuses, an MCP tool
+        that a third-party agent cannot call, or a document protocol mismatch.
+
+        **Security vulnerabilities go to the private advisory channel, not here:**
+        https://github.com/popopx-chat/popopx-service-suite/security/advisories/new
+
+        Deployment boundaries between this suite and Bot Studio / Mac Node / clients
+        are described in `docs/ECOSYSTEM_BOUNDARIES.md`.
+  - type: dropdown
+    id: peer
+    attributes:
+      label: Peer
+      description: What is on the other side of the failing interaction?
+      options:
+        - POPOPX iOS client
+        - POPOPX macOS client
+        - POPOPX Android client
+        - POPOPX Bot Studio
+        - POPOPX Mac Node
+        - Third-party MCP agent / workflow tool (Node-RED, Activepieces, ...)
+        - Another Service Suite instance or script
+    validations:
+      required: true
+  - type: input
+    id: peer_version
+    attributes:
+      label: Peer version
+      description: App version, bot-studio commit, or tool version — whatever identifies the other side.
+      placeholder: "iOS 1.2 (build 345) / bot-studio @ abc1234"
+    validations:
+      required: true
+  - type: input
+    id: gateway
+    attributes:
+      label: Gateway version and commit
+      placeholder: "1.2.0 @ ff79fc09"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Protocol surface
+      options:
+        - popopx.card.v1 (cards / actions / callbacks)
+        - popopx.channel.enc.v1 (channel envelopes)
+        - H5 auth (V1 uid/ts/sig or V2 nonce)
+        - popopx.service.manifest.v1 (catalog / presets)
+        - Store / commerce (quotes, orders, booking, gift cards)
+        - Business (signed cards, pairwise identity, ERP bridge, connect/disconnect)
+        - MCP store tools (JSON-RPC over /api/v1/store/mcp)
+        - Workflow webhook (HMAC delivery or inbound trigger)
+        - CardDAV / CalDAV connectors
+        - Other / unsure
+    validations:
+      required: true
+  - type: input
+    id: wire_version
+    attributes:
+      label: Protocol / schema version fields
+      description: The `protocol`, `schema` or version field carried on the wire, if any.
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual
+      description: What should the two sides agree on, and where do they diverge (status code, error code, rendered card, missing field)?
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Minimal wire sample (secrets and PII removed)
+      description: >-
+        Request/response pair or the smallest card/envelope JSON that shows the
+        mismatch. Replace tokens, pairwise ids, phone numbers and message text.
+      render: json
+  - type: textarea
+    id: node
+    attributes:
+      label: Node setup
+      description: Node type and transport (managed compose node, external node, wss + allow-remote), and whether the node was reachable at the time.
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: This sample contains no tokens, secrets, pairwise ids or message contents.
+          required: true
+        - label: This is not a security vulnerability (those go to the private advisory link above).
+          required: true

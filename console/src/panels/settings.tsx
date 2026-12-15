@@ -4,6 +4,7 @@ import { call, errorMessage } from "../api";
 import { Check } from "../controls";
 import { PLUGINS, PLUGIN_ENV, fuseOf } from "../plugins";
 import { useConsole } from "../store";
+import { TunnelGuide, type GuideLang } from "../tunnel-guide";
 import { Chip, ErrorNote, Field, PanelHead, ResultBox, Section, Table, TextArea } from "../ui";
 
 interface ResultRow {
@@ -92,8 +93,96 @@ export function SettingsPanel() {
         ))}
       </Section>
 
+      <GatewayPrivacy />
+
       <PluginOverview />
     </>
+  );
+}
+
+function GatewayPrivacy() {
+  const [lang, setLang] = useState<GuideLang>("zh");
+  const [privacy, setPrivacy] = useState<boolean | null>(null);
+  const [port, setPort] = useState(8787);
+  const [nodeUrl, setNodeUrl] = useState("");
+  const [nodeConnected, setNodeConnected] = useState<boolean | null>(null);
+  const [autoReply, setAutoReply] = useState<boolean | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  function load() {
+    call("diagnostics")
+      .then((r) => {
+        const cfg = (r && r.config) || {};
+        const bridge = (r && r.bridge) || {};
+        setPrivacy(!!cfg.privacy_no_ip_log);
+        if (cfg.gateway_port) setPort(Number(cfg.gateway_port));
+        setNodeUrl(String(cfg.node_ws_url || ""));
+        setNodeConnected(!!bridge.connected);
+        setAutoReply(typeof cfg.auto_reply_enabled === "boolean" ? cfg.auto_reply_enabled : null);
+        setError(null);
+      })
+      .catch(setError);
+  }
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <Section
+      title="网关与隐私"
+      note="零 IP 留存隐私模式 · Cloudflare Tunnel 零公网 IP 双向隐身"
+      actions={
+        <div className="row">
+          <Button size="sm" variant={lang === "zh" ? "filled" : undefined} onClick={() => setLang("zh")}>
+            中文
+          </Button>
+          <Button size="sm" variant={lang === "en" ? "filled" : undefined} onClick={() => setLang("en")}>
+            EN
+          </Button>
+        </div>
+      }
+    >
+      {error ? <ErrorNote error={error} /> : null}
+      <div className="row" style={{ marginBottom: 6 }}>
+        <span className="field-label">零 IP 留存隐私模式（POPOPX_PRIVACY_NO_IP_LOG）</span>
+        {privacy === null ? (
+          <Chip tone="b">读取中</Chip>
+        ) : privacy ? (
+          <Chip tone="g">已启用 · 访问者 IP 已抹除</Chip>
+        ) : (
+          <Chip tone="w">已停用 · 保留真实 IP</Chip>
+        )}
+      </div>
+      <div className="row" style={{ marginBottom: 6, marginTop: 12 }}>
+        <span className="field-label">消息节点状态（popopx-chat-cli）</span>
+        {nodeConnected === null ? (
+          <Chip tone="b">读取中</Chip>
+        ) : nodeConnected ? (
+          <Chip tone="g">已连接 · {nodeUrl || "ws://127.0.0.1:5225"}</Chip>
+        ) : (
+          <Chip tone="w">未连接 · 推送排队待发</Chip>
+        )}
+        {autoReply !== null ? <Chip tone={autoReply ? "g" : "b"}>自动回复{autoReply ? "已启用" : "已停用"}</Chip> : null}
+        <Button size="sm" onClick={load}>
+          刷新节点状态
+        </Button>
+      </div>
+      {nodeConnected === false ? (
+        <p className="hint">
+          本机节点 127.0.0.1:5225 无应答，已优雅降级：事件照常入库，主动推送进入待发队列，节点恢复后自动补发；顾客来信触发的自动回复在节点连接后生效。
+          启用方式：install.sh 默认自动下载并在网关旁托管节点（POPOPX_INSTALL_CLI_NODE=false 关闭）；Ubuntu systemd 部署运行{" "}
+          <span className="mono">install_ubuntu22.sh --with-node</span>（生成 Wants=/After= 的 popopx-node.service）；也可手动运行{" "}
+          <span className="mono">./bin/popopx-chat-cli --chat-server-port 5225</span>。服务号地址与二维码见「服务号与节点」面板。
+        </p>
+      ) : null}
+      <p className="hint">
+        切换入口在 .env（或在 /setup 向导中勾选），改动需重启网关后生效。启用后路由、日志、限流、审计与异常记录只见{" "}
+        <span className="mono">0.0.0.0</span> / <span className="mono">redacted</span>。
+      </p>
+      <TunnelGuide lang={lang} port={port} />
+    </Section>
   );
 }
 

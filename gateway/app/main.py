@@ -82,6 +82,7 @@ import sqlite3
 import sys
 import textwrap
 import time
+import urllib.parse
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -101,12 +102,17 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping,
 # file honest about it on a machine with no FastAPI installed.
 try:
     from fastapi import Request
-    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 except ImportError:  # pragma: no cover — the wheels-less self-test path
     Request = Any  # type: ignore[assignment,misc]
-    FileResponse = HTMLResponse = JSONResponse = Any  # type: ignore[assignment]
+    FileResponse = HTMLResponse = JSONResponse = RedirectResponse = Any  # type: ignore[assignment]
 
 from app import admin_auth
+from app import auto_reply as auto_reply_engine
+from app import broadcast as broadcast_engine
+from app import notify_hub
+from app import setup_mode
+from app.privacy_mode import PrivacyNoIpMiddleware, SCOPE_LOOPBACK_KEY, SCOPE_REDACTED_KEY
 from app.agent_bridge import (
     AgentBridge,
     InboundCallback,
@@ -119,7 +125,7 @@ from app.agent_bridge import (
     extract_contact_request,
     parse_inbound_text,
 )
-from app.billing_service import BillingError, BillingService
+from app.billing_service import BillingError, BillingService, LedgerError, PlatformLedger
 # Module-level, unlike http_security/security_checks: these names appear in the
 # exception-handler annotations of create_app, and FastAPI resolves annotations
 # against the module globals (see `unresolvable_route_annotations`). This module
@@ -132,6 +138,12 @@ from app.body_limits import (
     read_bounded,
 )
 from app.config import Config, ConfigError, load_config
+
+#: One version literal: the FastAPI metadata, the setup wizard's status
+#: endpoints and the boot banners all read this. A release bump touches the
+#: README/CHANGELOG pins anyway; this keeps the runtime from disagreeing.
+SUITE_VERSION = "1.2.0"
+from app.runtime_config import RuntimeConfigError, RuntimeConfigService, RuntimeConfigUnavailable
 from app.crypto_service import (
     ECO_MARKER,
     H5_NONCE_PARAM,
@@ -174,6 +186,7 @@ from app.crypto_service import (
     epoch_secret_plaintext,
 )
 from app.database import Database
+from app.compute import approvals as compute_approvals
 from app.compute import authorizer as compute_authorizer
 from app.compute import registry as compute_registry
 from app.data_lifecycle import cleanup as lifecycle_cleanup
@@ -187,13 +200,33 @@ from connectors import AdapterError as ConnectorAdapterError
 from connectors import commerce_adapter as commerce_connector
 from connectors import docs_adapter as docs_connector
 from connectors import payment_adapter as payment_connector
-from security import scoped_acl
+from commerce import btcpay as store_btcpay
+from commerce import directory as store_directory
+from commerce import mcp as store_mcp
+from commerce import storefront as storefront_engine
+from commerce import trading as store_trading
+from commerce.errors import StoreError
+from security import agent_identity, scoped_acl
 from presets.booking_concierge import adapter as booking_adapter_module
 from marketplace import errors as marketplace_errors
 from marketplace import is_loopback_host
 from marketplace import metering as catalog_metering
 from marketplace import store as catalog_store
 from app.vault import SecretBox, VaultError, vault_for
+from app.pap import PapError, PapService
+from app.pap.transport import pinned_fetcher as pap_pinned_fetcher
+from business.engine import BusinessSuite
+from business.errors import BusinessError
+from suite.adapters import AdapterSupervisor
+from suite.channel import ChannelManager
+from suite.credentials import CredentialIssuer
+from suite.entitlements import EntitlementEngine
+from suite.errors import SuiteError
+from suite.identity import IdentityService
+from suite.metering import MeteringEngine
+from suite.registry import RegistryService
+from suite.subscriptions import SubscriptionEngine
+from updater import UpdateError, UpdateManager, settings_from_config
 from app.opaque_invite_codec import (
     LINK_PREFIX,
     InviteCodecError,
@@ -293,6 +326,13 @@ SETTING_WELCOME_TEXT = "gateway.welcome_text"
 SETTING_ARTICLE_PREFIX = "article:"
 SETTING_INVITE_LINK_PREFIX = "invite_link:"
 
+#: Chat-side automation caps and worker cadences. One card per catalog item
+#: would flood a phone after one keyword, and a reminder sweep that runs on
+#: every outbox tick would re-query `biz_workflows` hundreds of times a minute.
+AUTO_REPLY_MAX_CARDS = 5
+NOTIFY_REMINDER_INTERVAL_SECONDS = 60.0
+BROADCAST_INTERVAL_SECONDS = 2.0
+
 #: Kinds the invite-link audit table accepts. The CHECK in `database.py` is the
 #: enforcement; this tuple is what keeps the API and the DDL from drifting.
 INVITE_KINDS: Tuple[str, ...] = ("service_account", "channel")
@@ -330,6 +370,20 @@ def normalize_base_url(url: str) -> str:
     if not text.startswith(("http://", "https://")):
         raise ValueError("public_base_url must be http(s): %r" % (url,))
     return text
+
+
+def request_origin(url: str) -> str:
+    """The normalized ``scheme://host[:port]`` origin of a request URL, or ``""``.
+
+    The last-resort gateway base for an embedded BusinessSuite that carries no
+    configured origin; a configured base is never replaced by it. A scheme
+    other than http(s), or a URL without a host, yields ``""`` — the caller
+    then publishes URIs without the parameter rather than a broken one.
+    """
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    return "%s://%s" % (parts.scheme, parts.netloc)
 
 
 def next_monotonic_ms(previous: Optional[int], now: Optional[int] = None) -> int:
@@ -2587,12 +2641,28 @@ class InboundRouter:
         plugins: Dict[str, MountedPlugin],
         *,
         broker: Optional[Any] = None,
+        runtime: Optional[Any] = None,
+        business: Optional[Any] = None,
+        auto_reply: Optional[Any] = None,
+        notify: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.billing = billing
         self.eco = eco
         self.plugins = plugins
+        # The business suite, when the router lives inside a Gateway. A bare
+        # router (tests, embedders) simply has no business targets to answer
+        # with, and keyword rules degrade to their plain-text sentences.
+        self.business = business
+        self.auto_reply = auto_reply
+        # `notify` is only read for the contact → pairwise bindings that a
+        # minted connect card produces; delivery stays in the gateway.
+        self.notify = notify
+        # The encrypted runtime config, when the router lives inside a Gateway.
+        # A standalone router (tests, embedders) keeps reading the static Config,
+        # which is the same precedence chain with an empty vault layer.
+        self.runtime = runtime
         # The zero-retention broker is owned by the gateway process; passing it
         # in keeps the utility preset's click path on the same in-memory buffer
         # the data-lifecycle API uses. A router constructed on its own (tests,
@@ -2778,8 +2848,12 @@ class InboundRouter:
            AI answer to a configured command is a regression the follower sees;
         2. an alert resolve keyword, which is an operator's message, not a
            customer's (`alert_ops_plugin.py:1755-1764` documents this exact hook);
-        3. the plugins that own `callback_kinds=("text",)` — the AI agent, last, so
-           that it is the fallback rather than the first thing to grab a sentence.
+        3. a configured auto-reply rule — the out-of-the-box 商城/预约/订单 menu —
+           answered with the follower's own signed business cards or a short
+           sentence;
+        4. the presets, then the plugins that own `callback_kinds=("text",)` —
+           the AI agent, last, so that it is the fallback rather than the
+           first thing to grab a sentence.
         """
         text = str(getattr(message, "text", "") or "").strip()
         if not text:
@@ -2795,6 +2869,10 @@ class InboundRouter:
                 outcome = await resolver(alert.deps, int(message.contact_id), text)
                 if outcome:
                     return ("handled", "alert_ops:keyword", None)
+        if self.auto_reply is not None:
+            rule = self.auto_reply.match(text)
+            if rule is not None:
+                return await self._run_auto_reply(int(message.contact_id), rule)
         preset_call = utility_service_preset.match_text(text)
         if preset_call is not None:
             return await self._run_utility_preset(int(message.contact_id), preset_call, source="text")
@@ -2952,14 +3030,26 @@ class InboundRouter:
     def _booking_adapter(self) -> Any:
         """The merchant side of the booking preset: webhook when configured, demo otherwise.
 
-        Config refuses the half-configured pair at boot, so reaching here means
-        either both values are set or neither is; there is no third state.
+        The effective pair can now come from the encrypted runtime config, and a
+        stored row that cannot be decrypted must not silently demote a merchant
+        deployment to the demo adapter. That case is reported as a rejected tool
+        click (``ValueError`` is what ``_run_booking_preset`` catches) and logged.
         """
 
-        if self.config.booking_webhook_url and self.config.booking_webhook_secret:
-            return booking_adapter_module.WebhookBookingAdapter(
-                self.config.booking_webhook_url, self.config.booking_webhook_secret
+        if self.runtime is None:
+            url, secret = self.config.booking_webhook_url, self.config.booking_webhook_secret
+        else:
+            settings = self.runtime.connector_settings()
+            url, secret = settings.booking_webhook_url, settings.booking_webhook_secret
+            stored_booking = (
+                settings.sources.get("BOOKING_WEBHOOK_URL") == "vault"
+                or settings.sources.get("BOOKING_WEBHOOK_SECRET") == "vault"
             )
+            if settings.error and (url or secret or stored_booking):
+                LOG.error("booking runtime configuration is unusable: %s", settings.error)
+                raise ValueError("booking runtime configuration is unusable")
+        if url and secret:
+            return booking_adapter_module.WebhookBookingAdapter(url, secret)
         return booking_adapter_module.DemoBookingAdapter()
 
     async def _run_booking_preset(
@@ -3110,6 +3200,76 @@ class InboundRouter:
         result = await self.eco.deliver_card(card, contact_id)
         return bool(result.sent or result.queued)
 
+    # ── chat automation (auto-reply) ────────────────────────────────────────
+
+    async def _run_auto_reply(
+        self, contact_id: int, rule: Mapping[str, Any]
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """Answer one keyword rule: business cards when bound, text otherwise.
+
+        The business targets answer with the follower's *own* signed cards —
+        the same objects the customer APIs hand an app — encoded the way
+        `popopx.business.card.v1` travels over chat (canonical JSON as a
+        plain text frame). The reply is uncharged, like the plugin text seam:
+        paying for a message the merchant configured to be automatic would
+        price the menu itself. A contact with no redeemed connection gets
+        guidance instead of another merchant's data.
+        """
+        target = str(rule.get("business_target") or "")
+        reply_text = str(rule.get("reply_text") or "")
+        if not target:
+            delivered, queued = await self.eco.send_frame_outcome(contact_id, reply_text)
+            outcome = "handled" if (delivered or queued) else "ignored"
+            return (outcome, "auto_reply:text", None if (delivered or queued) else "send_failed")
+        if self.business is None or self.notify is None:
+            return ("ignored", "auto_reply:" + target, "business_unavailable")
+        bindings = self.notify.bindings_for_contact(contact_id)
+        binding = next((item for item in bindings if item.get("merchant_id")), None)
+        if binding is None:
+            delivered, queued = await self.eco.send_frame_outcome(
+                contact_id, auto_reply_engine.UNBOUND_GUIDANCE_TEXT)
+            outcome = "handled" if (delivered or queued) else "ignored"
+            return (outcome, "auto_reply:" + target, None if (delivered or queued) else "send_failed")
+        pairwise = str(binding["pairwise_connection_id"])
+        merchant_id = str(binding["merchant_id"])
+        cards: List[Dict[str, Any]] = []
+        try:
+            if target == "store":
+                cards = list(self.business.commerce.catalog_cards(
+                    pairwise, merchant_id)["cards"])
+            elif target == "booking":
+                cards = list(self.business.workflows.slot_cards(
+                    pairwise, merchant_id=merchant_id)["cards"])
+            elif target == "orders":
+                for order in self.business.commerce.orders_for_pairwise(pairwise, limit=AUTO_REPLY_MAX_CARDS):
+                    cards.append(self.business.commerce.order_card(order))
+        except BusinessError as exc:
+            if exc.code == "connection_revoked":
+                delivered, queued = await self.eco.send_frame_outcome(
+                    contact_id, auto_reply_engine.UNBOUND_GUIDANCE_TEXT)
+                outcome = "handled" if (delivered or queued) else "ignored"
+                return (outcome, "auto_reply:" + target, "connection_revoked")
+            return ("ignored", "auto_reply:" + target, exc.code)
+        cards = cards[:AUTO_REPLY_MAX_CARDS]
+        if not cards:
+            empty = {"store": "商城暂时没有上架商品。",
+                     "booking": "暂时没有开放中的可预约时段。",
+                     "orders": "你还没有订单记录。"}.get(target, "")
+            delivered, queued = await self.eco.send_frame_outcome(contact_id, empty)
+            outcome = "handled" if (delivered or queued) else "ignored"
+            return (outcome, "auto_reply:" + target, None if (delivered or queued) else "send_failed")
+        delivered_all = True
+        for card in cards:
+            encoded = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"))
+            if len(encoded) > EcoLimits.frame_chars:
+                LOG.warning("auto-reply card exceeds the frame budget; skipped")
+                continue
+            delivered, queued = await self.eco.send_frame_outcome(contact_id, encoded)
+            delivered_all = delivered_all and (delivered or queued)
+        outcome = "handled" if delivered_all else "ignored"
+        return (outcome, "auto_reply:" + target, None if delivered_all else "send_failed")
+
     # ── bookkeeping ─────────────────────────────────────────────────────────
 
     def _record(self, message: InboundMessage) -> Optional[int]:
@@ -3246,6 +3406,25 @@ class Gateway:
             send_files=config.node.send_files,
         )
         self.eco = EcoService(config, self.db, self.billing, self.bridge)
+        # Before the adapters: each one reads its secret through this service, so
+        # an update from the console takes effect on the next request without a
+        # restart. Construction also upgrades the schema to v7.
+        self.runtime = RuntimeConfigService(self.db, config, bridge=self.bridge)
+        # The cross-product scheduler. It holds no state of its own — agents,
+        # tasks and accepted nonces are rows. Delivery resolves DNS once and
+        # pins the validated address; private destinations are an explicit
+        # operator opt-in (`POPOPX_PAP_ALLOW_PRIVATE_ENDPOINTS`).
+        self.pap = PapService(
+            self.db,
+            fetcher=pap_pinned_fetcher(
+                allow_private=bool(config.pap_allow_private_endpoints)
+            ),
+        )
+        # One 32-byte key for signed compute approvals, stable across workers
+        # and restarts. Configured explicitly, else derived from the root token.
+        self.compute_approval_key = compute_approvals.derive_key(
+            config.compute_approval_key, config.admin_token
+        )
         # The commercial connectors share one approval gate: an order is the only
         # high-risk action that also needs a place to park a pending verdict, and a
         # second in-memory registry would let two receipts for the same order
@@ -3256,23 +3435,154 @@ class Gateway:
             self.billing,
             service_id=self.eco.service_id,
             webhook_secret=config.payment_webhook_secret,
+            secret_provider=self.runtime.payment_webhook_secret,
         )
         self.commerce = commerce_connector.CommerceAdapter(
             self.db,
             self.approval_gate,
             service_id=self.eco.service_id,
             webhook_secret=config.commerce_webhook_secret,
+            secret_provider=self.runtime.commerce_webhook_secret,
         )
         # A paid checkout that names an order reconciles it without the payment
         # adapter importing the commerce one. A failure there is reported, not
         # raised: the money is already settled and the order can be retried.
         self.payment.attach_order_reconciler(self.commerce.reconcile_payment)
+        # The self-hosted store node (schema v9): one merchant identity, one
+        # catalogue, one double-entry ledger. `self.commerce` above is the older
+        # connector adapter and keeps that name, so the store objects are
+        # `storefront` / `trading` / `directory`. The private key and shipping
+        # addresses live vault-sealed; the ledger is internal minor-unit
+        # bookkeeping, not a settlement rail.
+        self.platform_ledger = PlatformLedger(self.db)
+        self.storefront = storefront_engine.Storefront(
+            self.db, config, vault=vault_for(config.vault_key, config.vault_keys_old)
+        )
+        self.trading = store_trading.TradingEngine(
+            self.db, config, self.storefront, ledger=self.platform_ledger
+        )
+        self.btcpay = store_btcpay.BtcPayService(self.storefront, config)
+        self.directory = store_directory.DirectoryService(self.db)
+        # Service Suite 2.0: independent service identity, catalogue, subscriptions,
+        # entitlements, metering and secure channels, all on this gateway's own
+        # database — no central account, no node, no network. The credential seed
+        # and channel master derive from the admin token when not configured
+        # separately, so every issued signature stays verifiable across restarts.
+        self.suite_identity = IdentityService(self.db)
+        self.suite_registry = RegistryService(self.db, identity=self.suite_identity)
+        self.suite_seed = hashlib.sha256(
+            b"popopx.suite.credential.seed.v1\n"
+            + (config.suite_credential_secret or config.admin_token).encode("utf-8")
+        ).digest()
+        self.suite_entitlements = EntitlementEngine(
+            self.db, identity=self.suite_identity, signing_seed=self.suite_seed
+        )
+        self.suite_subscriptions = SubscriptionEngine(
+            self.db,
+            webhook_secret=config.suite_payment_webhook_secret.encode("utf-8"),
+            entitlements=self.suite_entitlements,
+            grace_hours=config.suite_subscription_grace_hours,
+        )
+        self.suite_metering = MeteringEngine(
+            self.db,
+            ledger=self.platform_ledger,
+            entitlements=self.suite_entitlements,
+            platform_fee_bps=config.suite_platform_fee_bps,
+        )
+        self.suite_channel_master = hashlib.sha256(
+            b"popopx.suite.channel.master.v1\n"
+            + (config.suite_channel_secret or config.admin_token).encode("utf-8")
+        ).digest()
+        self.suite_channels = ChannelManager(self.db, self.suite_channel_master)
+        self.suite_adapters = AdapterSupervisor(self.db)
+        self.suite_adapters.ensure_defaults()
+        self.suite_credentials = CredentialIssuer(
+            self.db, self.suite_identity, self.suite_seed
+        )
+        # The three ecosystem modules exist as official service identities from
+        # the first boot (idempotent), and none of them has to be reachable for
+        # the gateway to answer: the adapters track their health separately.
+        for _suite_service, _suite_name, _suite_caps in (
+            ("chat.popopx", "POPOPX Chat",
+             ["chat.message", "chat.channel", "chat.card"]),
+            ("botstudio.popopx", "Bot Studio",
+             ["bot.compile", "bot.publish", "bot.run"]),
+            ("macnode.popopx", "Mac Node",
+             ["node.compute", "node.storage", "node.relay"]),
+        ):
+            self.suite_identity.register_builtin(_suite_service, _suite_name, _suite_caps)
+        # Business Commerce & Workflow (schema v12): merchants, signed cards,
+        # catalog/cart/orders, bookings/quotes/files, AI support, after-sales
+        # and the ERP bridge. Entitlements and metering are the same engines the
+        # suite issued, so a digital order settles where the rest of the suite
+        # already accounts for it. The signing seed comes from zero-config or
+        # POPOPX_BUSINESS_SIGNING_KEY; empty derives it from the admin token so
+        # cards stay verifiable across restarts on a hand-configured gateway.
+        self.business = BusinessSuite(
+            self.db,
+            signing_seed=config.business_signing_key or hashlib.sha256(
+                b"popopx.business.signing.v1\n"
+                + config.admin_token.encode("utf-8")
+            ).digest(),
+            entitlements=self.suite_entitlements,
+            metering=self.suite_metering,
+            adapters=self.suite_adapters,
+            vault=vault_for(config.vault_key, config.vault_keys_old),
+            subscriptions=self.suite_subscriptions,
+            identity=self.suite_identity,
+            gateway_base_url=config.business_gateway_url,
+        )
+        # Chat-side automation for the business stack (schema v14). Business
+        # transitions fan out to the follower's chat window (`notify`), bulk
+        # notices pace themselves in the database (`broadcast`), and any
+        # follower can type a configured keyword and get an answer
+        # (`auto_reply`). Delivery rides the same outbox/bridge every other
+        # frame uses; these three objects only decide *what* to say.
+        self.notify = notify_hub.NotifyHub(
+            self.db,
+            card_builder=self._business_card_for,
+            dispatcher=self._dispatch_notify_job,
+        )
+        self.broadcast = broadcast_engine.BroadcastService(self.db)
+        self.auto_reply = auto_reply_engine.AutoReplyService(self.db)
+        # The ERP hook stays installed and runs first: it is the merchant's
+        # copy and owns its own retry queue. The follower push is chained
+        # behind it, and neither side can break the other — `NotifyHub`
+        # swallows its own exceptions and `CommerceService._hook` already
+        # guards the chain.
+        _erp_order_hook = self.business.commerce.on_order_event
+
+        def _order_event(event_type: str, order: Dict[str, Any],
+                         extra: Optional[Dict[str, Any]] = None) -> None:
+            if _erp_order_hook is not None:
+                _erp_order_hook(event_type, order, extra or {})
+            self.notify.on_event(event_type, order)
+
+        self.business.commerce.on_order_event = _order_event
+        _erp_booking_hook = self.business.workflows.on_booking_event
+
+        def _booking_event(event_type: str, workflow: Dict[str, Any]) -> None:
+            if _erp_booking_hook is not None:
+                _erp_booking_hook(event_type, workflow)
+            self.notify.on_event(event_type, workflow)
+
+        self.business.workflows.on_booking_event = _booking_event
+        # The redeem handshake names no chat contact; a connect card minted
+        # per follower closes that gap, and this hook copies the binding onto
+        # the new pairwise id when the customer taps through.
+        self.business.merchants.on_redeemed = self.notify.on_redeemed
         self.docs = docs_connector.DocsAdapter(
             self.db,
             allowed_domains=config.connector_allowed_domains,
+            domains_provider=self.runtime.connector_allowed_domains,
             vault=vault_for(config.vault_key, config.vault_keys_old),
             menu_sink=self.eco.store_menu,
         )
+        # The signed-release updater. Construction is offline — it only reads the
+        # configured mode, install layout and audit path; the first network touch
+        # happens on an explicit check, an automatic cycle, or nothing at all when
+        # POPOPX_UPDATE_MANIFEST_URL is empty.
+        self.updater = UpdateManager(settings_from_config(config))
         self.gate = PluginGate(config, self.billing, self.eco.bridge_connected)
         self.plugins: Dict[str, MountedPlugin] = {}
         # Zero-retention task bodies live here and nowhere else: a dict of
@@ -3283,7 +3593,16 @@ class Gateway:
         # admits into this exact broker.
         self.data_lifecycle_broker = lifecycle_engine.ZeroRetentionBroker()
         self.router = InboundRouter(
-            config, self.db, self.billing, self.eco, self.plugins, broker=self.data_lifecycle_broker
+            config,
+            self.db,
+            self.billing,
+            self.eco,
+            self.plugins,
+            broker=self.data_lifecycle_broker,
+            runtime=self.runtime,
+            business=self.business,
+            auto_reply=self.auto_reply,
+            notify=self.notify,
         )
         self.data_lifecycle_temp = lifecycle_cleanup.TempArea()
         # The bridge takes its callbacks as constructor arguments, and its handler
@@ -3293,7 +3612,17 @@ class Gateway:
         # engine exist.
         self.bridge._on_message = self.router.on_message
         self.bridge._on_event = self.router.on_event
-        self.bridge._on_state = self.router.on_state
+        self._router_on_state = self.router.on_state
+
+        async def _on_node_state(up: bool, detail: str) -> None:
+            await self._router_on_state(up, detail)
+            if up:
+                try:
+                    await self.runtime.apply_node_pools(actor="bridge")
+                except Exception:  # noqa: BLE001 - a pool switch must not take the link down
+                    LOG.exception("node pool re-apply after connect failed")
+
+        self.bridge._on_state = _on_node_state
         # Created by :meth:`start`, inside the loop: on Python 3.9 `asyncio.Event()`
         # binds the current event loop at construction and raises when there is none,
         # which is exactly the state a gateway object is in between `create_app` and
@@ -3333,6 +3662,7 @@ class Gateway:
                     billing=self.billing,
                     eco=self.eco,
                     gate=self.gate,
+                    runtime=self.runtime,
                     spec=spec,
                 )
                 router = module.create_router(deps)
@@ -3388,6 +3718,160 @@ class Gateway:
             out.append(data)
         return out
 
+    # ── chat-side business pushes ───────────────────────────────────────────
+
+    def _business_card_for(self, event_type: str,
+                           subject: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The signed `popopx.business.card.v1` that travels beside the text.
+
+        Injected into :class:`NotifyHub`; a card that cannot be built (a
+        removed merchant, a corrupt row) is ``None`` and the sentence still
+        goes — the follower hears about the transition either way.
+        """
+        try:
+            if event_type.startswith("order."):
+                return self.business.commerce.order_card(subject)
+            if event_type.startswith("booking."):
+                workflow = self.business.workflows.get_workflow(
+                    str(subject.get("workflow_id") or ""))
+                return self.business.workflows.workflow_card(workflow)
+        except Exception:  # noqa: BLE001 — text delivery must survive a card bug
+            LOG.exception("business card build failed for %s", event_type)
+        return None
+
+    def _dispatch_notify_job(self, job: Dict[str, Any]) -> None:
+        """Hand one hub job to the loop; a bare test hub has no loop and never calls this."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._deliver_notify_job(job))
+
+    async def _deliver_notify_job(self, job: Dict[str, Any]) -> None:
+        """One follower push: text first, then the signed card, then the outcome.
+
+        The card rides as a second plain text frame — that is how
+        `popopx.business.card.v1` travels over chat — and a card larger than
+        the phone's frame budget is dropped rather than truncated: half a
+        JSON document fails the client's parse on every later tap. The
+        outcome lands in `notify_events` so the console can tell "no
+        follower bound" from "send failed".
+        """
+        event_key = str(job.get("event_key") or "")
+        contact_id = int(job.get("contact_id") or 0)
+        if contact_id <= 0 or not event_key:
+            return
+        delivered, queued = await self.eco.send_frame_outcome(
+            contact_id, str(job.get("text") or ""))
+        card_state = "absent"
+        card_json = str(job.get("card_json") or "")
+        if card_json:
+            if len(card_json) > EcoLimits.frame_chars:
+                card_state = "too_long"
+                LOG.warning("notify card for %s exceeds the frame budget; text only", event_key)
+            elif delivered:
+                card_sent, _card_queued = await self.eco.send_frame_outcome(contact_id, card_json)
+                card_state = "sent" if card_sent else "failed"
+            elif queued:
+                self.eco.enqueue(contact_id, FRAME_TEXT, card_json)
+                card_state = "queued"
+            else:
+                card_state = "failed"
+        status = "sent" if delivered else ("queued" if queued else "failed")
+        self.notify.mark(event_key, status, {"card": card_state})
+
+    async def push_store_progress(self, kind: str, order: Dict[str, Any],
+                                  *, gift_card: bool = False) -> None:
+        """Best-effort chat notice for a store order whose buyer is a bound follower.
+
+        The store node's caller identity is the anonymous ``pairwise_uid``; a
+        buyer reaches the store from the chat window, so when that uid carries
+        a `biz_contact_bindings` row the transition can land in the same
+        conversation. No binding means no message — guessing a recipient is
+        worse than not sending, and the buyer still has the pull queue.
+        """
+        try:
+            pairwise = str(order.get("pairwise_uid") or "")
+            binding = self.notify.binding_for_pairwise(pairwise) if pairwise else None
+            if binding is None:
+                return
+            text = store_progress_text(kind, order, gift_card=gift_card)
+            if text:
+                await self.eco.send_frame_outcome(int(binding["contact_id"]), text)
+        except Exception:  # noqa: BLE001 — a chat notice must not fail the action
+            LOG.warning("store progress push failed for %s",
+                        order.get("order_id"), exc_info=True)
+
+    async def _notify_reminder_loop(self) -> None:
+        """Every minute: booking reminders inside the window (bridge-gated)."""
+        while not self.stop_event.is_set():
+            try:
+                if self.eco.bridge_connected():
+                    for job in self.notify.reminder_jobs():
+                        await self._deliver_notify_job(job)
+            except Exception:  # noqa: BLE001 — a worker that raises dies
+                LOG.exception("booking reminder sweep failed")
+            try:
+                await asyncio.wait_for(
+                    self.stop_event.wait(), timeout=NOTIFY_REMINDER_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _broadcast_loop(self) -> None:
+        """Release pacing batches while the node is up; record every outcome.
+
+        Pacing itself lives in `broadcast.py` (persisted anchor + released
+        count), so this loop only asks for what is due and reports what the
+        send produced. A node that is down releases nothing — the campaign
+        holds its place instead of burning rows into "failed".
+        """
+        while not self.stop_event.is_set():
+            try:
+                if self.eco.bridge_connected():
+                    for batch in self.broadcast.next_batch():
+                        campaign_id = str(batch["campaign_id"])
+                        body = str(batch["body_text"] or "")
+                        card_json = str(batch.get("card_json") or "")
+                        for contact_id in batch["contact_ids"]:
+                            delivered, queued = await self.eco.send_frame_outcome(
+                                contact_id, body)
+                            card_state = "absent"
+                            if card_json:
+                                if len(card_json) > EcoLimits.frame_chars:
+                                    card_state = "too_long"
+                                    LOG.warning(
+                                        "broadcast card for %s exceeds the frame budget; text only",
+                                        campaign_id)
+                                elif delivered:
+                                    card_sent, _card_queued = await self.eco.send_frame_outcome(
+                                        contact_id, card_json)
+                                    card_state = "sent" if card_sent else "failed"
+                                elif queued:
+                                    self.eco.enqueue(contact_id, FRAME_TEXT, card_json)
+                                    card_state = "queued"
+                                else:
+                                    card_state = "failed"
+                            if delivered or queued:
+                                # queued = handed to the durable outbox after a
+                                # mid-batch drop; the outbox worker delivers it,
+                                # so the campaign row is terminal either way.
+                                self.broadcast.record(
+                                    campaign_id, contact_id, "sent",
+                                    "" if delivered else "queued_to_outbox",
+                                    card_state=card_state)
+                            else:
+                                self.broadcast.record(
+                                    campaign_id, contact_id, "failed", "send_failed",
+                                    card_state=card_state)
+                            await asyncio.sleep(0.05)
+            except Exception:  # noqa: BLE001 — a worker that raises dies
+                LOG.exception("broadcast worker failed")
+            try:
+                await asyncio.wait_for(
+                    self.stop_event.wait(), timeout=BROADCAST_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+
     # ── lifecycle ───────────────────────────────────────────────────────────
 
     async def start(self, *, connect_node: bool = True) -> None:
@@ -3405,6 +3889,8 @@ class Gateway:
         self.router.stop_event = self.stop_event
         self._tasks.append(asyncio.ensure_future(self._outbox_loop()))
         self._tasks.append(asyncio.ensure_future(self._expiry_loop()))
+        self._tasks.append(asyncio.ensure_future(self._notify_reminder_loop()))
+        self._tasks.append(asyncio.ensure_future(self._broadcast_loop()))
         for mounted in self.plugins.values():
             if mounted.available and hasattr(mounted.module, "poll_loop"):
                 # The web3 bridge and the workflow webhook declare a `poll_loop`, and the
@@ -3435,6 +3921,17 @@ class Gateway:
                 " updated_at_ms = ? WHERE id = 1",
                 (user_id or None, address or None, now_ms()),
             )
+        # Out-of-the-box chat automation: the four keyword rules once, and the
+        # welcome line only when nothing was ever configured. Both are
+        # idempotent and never overwrite an operator's own copy.
+        try:
+            self.auto_reply.seed_defaults()
+            if (self.auto_reply.enabled()
+                    and self.db.get_setting(SETTING_WELCOME_TEXT) is None):
+                self.db.set_setting(SETTING_WELCOME_TEXT,
+                                    auto_reply_engine.DEFAULT_WELCOME_TEXT)
+        except Exception:  # noqa: BLE001 — seeding must not stop the boot
+            LOG.exception("chat automation seed failed")
 
     async def stop(self) -> None:
         if self.stop_event is not None:
@@ -3718,6 +4215,62 @@ def _h5_shell(article_id: str, body: str, title: str, *, error: str = "") -> str
     ) % (html_escape(title), html_escape(title), html_escape(article_id), notice, paragraphs)
 
 
+def _duration_label(duration_ms: int) -> str:
+    total = max(0, int(duration_ms or 0)) // 1000
+    return "%d:%02d" % (total // 60, total % 60)
+
+
+def _h5_video_shell(video_id: str, title: str, *, merchant_name: str = "",
+                    duration_ms: int = 0, media_ref: str = "", description: str = "",
+                    ticket_expires_at_ms: int = 0, error: str = "") -> str:
+    """The video player page: script-free, no external request, no raw media URL.
+
+    Opened from a signed ``/h5/video/{id}?ticket=vht1.…`` link; the ticket is the
+    identity, re-checked server-side for consent, listing and entitlement before
+    this shell is rendered. The page shows metadata and the sealed media handle —
+    never an auto-playing remote resource, under the same strict CSP as `/h5/`.
+    """
+    if error:
+        body_html = (
+            "<p class=err>此视频暂时无法播放（%s）。请返回服务号会话重新打开；"
+            "若视频需要购买，请先在商城下单解锁。</p>" % html_escape(error))
+    else:
+        parts = []
+        if merchant_name:
+            parts.append("<p>来自：%s</p>" % html_escape(merchant_name))
+        if int(duration_ms or 0) > 0:
+            parts.append("<p>时长：%s</p>" % html_escape(_duration_label(int(duration_ms))))
+        if description:
+            parts.append("<p>%s</p>" % html_escape(description))
+        if media_ref:
+            parts.append("<p class=meta>加密媒体访问引用</p><pre>%s</pre>"
+                         % html_escape(media_ref))
+        if int(ticket_expires_at_ms or 0) > 0:
+            parts.append("<footer>播放签名有效期至 %d（毫秒时间戳）</footer>"
+                         % int(ticket_expires_at_ms))
+        body_html = "".join(parts)
+    return (
+        "<!doctype html><html lang=zh-Hans><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>%s</title><style>"
+        ":root{color-scheme:light dark}body{margin:0;padding:20px 18px 48px;"
+        "font:16px/1.65 -apple-system,BlinkMacSystemFont,\"PingFang SC\",sans-serif;"
+        "color:#15171a;background:#fbfbfd;max-width:34rem}"
+        "h1{font-size:20px;line-height:1.35;margin:0 0 6px}"
+        ".meta{font-size:12px;color:#8a8f98;letter-spacing:.02em;margin-bottom:8px}"
+        "p{margin:0 0 14px}pre{white-space:pre-wrap;word-break:break-all;"
+        "padding:12px 14px;border-radius:10px;background:#f1f2f5;font-size:12px}"
+        ".err{padding:12px 14px;border-radius:10px;background:#fff2f0;"
+        "color:#8c1d18;font-size:14px}footer{margin-top:32px;font-size:12px;color:#8a8f98}"
+        "@media(prefers-color-scheme:dark){body{background:#0e0f12;color:#e8e9ec}"
+        "pre{background:#1a1c20}.err{background:#2a1517;color:#ffb4ab}"
+        ".meta,footer{color:#7d828b}}"
+        "</style></head><body><h1>%s</h1><div class=meta>POPOPX 视频号 · %s</div>%s"
+        "<footer>内容由 POPOPX 服务号签发，链接含限时身份签名，请勿转发。</footer>"
+        "</body></html>"
+    ) % (html_escape(title), html_escape(title), html_escape(video_id), body_html)
+
+
 def qr_svg_for_link(link: str) -> str:
     """Render one opaque invite link as an SVG QR code.
 
@@ -3741,6 +4294,56 @@ def qr_svg_for_link(link: str) -> str:
     qr.make(fit=True)
     rendered = qr.make_image().to_string()
     return rendered.decode("utf-8") if isinstance(rendered, (bytes, bytearray)) else str(rendered)
+
+
+def store_progress_text(kind: str, order: Dict[str, Any], *, gift_card: bool = False) -> str:
+    """One zh line for a store-order transition, or "" when there is nothing to say.
+
+    The text never carries delivery material (license keys, claim secrets):
+    those stay behind the buyer's own pull, both here and in the store node's
+    notification payloads.
+    """
+    order_id = str(order.get("order_id") or "")
+    try:
+        amount = int(order.get("total_minor"))
+    except (TypeError, ValueError):
+        amount = -1
+    currency = str(order.get("currency") or "")
+    formatted = ("%d.%02d %s" % (amount // 100, amount % 100, currency)) if amount >= 0 else ""
+    if kind == "paid":
+        return ("店铺订单 %s 支付已确认（%s），商家将尽快处理。" % (order_id, formatted)
+                if formatted else "店铺订单 %s 支付已确认，商家将尽快处理。" % order_id)
+    if kind == "fulfilled":
+        if gift_card:
+            return ("店铺订单 %s 已交付：礼品卡已发放，兑换密钥请在本店铺的"
+                    "订单详情中查看。" % order_id)
+        return "店铺订单 %s 已交付，交付内容请在本店铺的订单详情中查看。" % order_id
+    if kind == "refunded":
+        return ("店铺订单 %s 已退款（%s）。" % (order_id, formatted)
+                if formatted else "店铺订单 %s 已退款。" % order_id)
+    if kind == "cancelled":
+        return "店铺订单 %s 已取消。" % order_id
+    if kind == "direct_payment":
+        instructions = order.get("payment_instructions")
+        if not isinstance(instructions, dict):
+            return ""
+        address = str(instructions.get("address") or "")
+        if not address:
+            return ""
+        parts = [
+            ("店铺订单 %s 等待付款（%s）。" % (order_id, formatted))
+            if formatted else ("店铺订单 %s 等待付款。" % order_id),
+            "收款地址：%s。" % address,
+        ]
+        network = str(instructions.get("network") or "")
+        if network:
+            parts.append("网络：%s。" % network)
+        note = str(instructions.get("instructions") or "")
+        if note:
+            parts.append("收款说明：%s。" % note)
+        parts.append("请完成转账后等待商家核对到账；商家确认收款后会在本会话通知你。")
+        return "".join(parts)
+    return ""
 
 
 def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = None) -> Any:
@@ -3778,7 +4381,7 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             await gw.stop()
 
     app = FastAPI(
-        title="POPOPX service gateway", version="1.1.0",
+        title="POPOPX service gateway", version=SUITE_VERSION,
         docs_url=None, redoc_url=None, lifespan=_lifespan,
     )
     app.state.gateway = gw
@@ -3849,6 +4452,9 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         service-account grant is named by its ``service_id``, which is the
         identity the catalog and the audit columns are keyed by.
         """
+        agent = agent_identity.grant_from_request(request)
+        if agent is not None:
+            return "agent:%s" % (agent.get("agent_id") or "unknown")
         grant = admin_auth.grant_from_request(request)
         if grant is None:
             service = scoped_acl.grant_from_request(request) or {}
@@ -3944,6 +4550,23 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             status_code=exc.status,
         )
 
+    @app.exception_handler(RuntimeConfigError)
+    async def _runtime_config_error(_request: Request, exc: RuntimeConfigError) -> JSONResponse:
+        # `str(exc)` names fields and reasons, never values: the service validates
+        # before it seals, and the node switch redacts URIs before it reports.
+        return JSONResponse(
+            {"ok": False, "error": "runtime_config_refused", "detail": str(exc)},
+            status_code=int(getattr(exc, "status_code", 400)),
+        )
+
+    @app.exception_handler(PapError)
+    async def _pap_error(_request: Request, exc: PapError) -> JSONResponse:
+        # The PAP code is the inter-product contract (`replayed_nonce`,
+        # `signature_invalid`, `no_healthy_agent`, …): the other two repos branch
+        # on it, so it travels verbatim. `PapCryptoUnavailable` is a subclass and
+        # arrives here as the honest 503 its own class declares.
+        return JSONResponse(exc.to_body(), status_code=int(exc.status_code))
+
     @app.exception_handler(NodeCommandError)
     async def _node_command_error(_request: Request, exc: NodeCommandError) -> JSONResponse:
         # A command error means the socket worked: the node read the command and
@@ -3979,6 +4602,45 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     async def _billing_error(_request: Request, exc: BillingError) -> JSONResponse:
         return JSONResponse(
             {"ok": False, "error": exc.code, "detail": exc.message}, status_code=exc.http_status or 402
+        )
+
+    @app.exception_handler(StoreError)
+    async def _store_error(_request: Request, exc: StoreError) -> JSONResponse:
+        # The refusal type is shared by REST and MCP; the HTTP mapping lives here
+        # so `commerce/` stays importable without FastAPI.
+        return JSONResponse(exc.to_body(), status_code=exc.status)
+
+    @app.exception_handler(SuiteError)
+    async def _suite_error(_request: Request, exc: SuiteError) -> JSONResponse:
+        # One refusal type for identity, registry, subscriptions, entitlements,
+        # metering, channels, adapters and credentials: explicit status, stable
+        # code, detail. The modules never import FastAPI.
+        return JSONResponse({"ok": False, **exc.as_dict()}, status_code=exc.http_status)
+
+    @app.exception_handler(LedgerError)
+    async def _ledger_error(_request: Request, exc: LedgerError) -> JSONResponse:
+        status = 404 if exc.code == "unknown_wallet" else 400
+        return JSONResponse({"ok": False, "error": exc.code, "detail": exc.detail}, status_code=status)
+
+    @app.exception_handler(UpdateError)
+    async def _update_error(_request: Request, exc: UpdateError) -> JSONResponse:
+        # The code is the console's and the audit log's contract. Disabled channel
+        # and busy updater are states, not bad requests; a release source that
+        # refuses or serves unverifiable bytes is upstream (502); everything else
+        # is this node refusing the transaction on its own terms (400).
+        if exc.code == "update_disabled":
+            status = 503
+        elif exc.code == "update_in_progress":
+            status = 409
+        elif exc.code == "audit_log_broken":
+            status = 500
+        elif exc.code in ("fetch_failed", "fetch_http_error", "download_failed",
+                          "download_http_error", "response_too_large"):
+            status = 502
+        else:
+            status = 400
+        return JSONResponse(
+            {"ok": False, "error": exc.code, "detail": exc.message}, status_code=status
         )
 
     @app.exception_handler(ConnectorAdapterError)
@@ -4055,6 +4717,41 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         presented = admin_auth.presented_credential(
             request.headers, request.query_params.get("token") or ""
         )
+        # The agent tier is checked first on PAP routes only. A `pxag_` token
+        # is the narrowest credential in the suite: it names one agent and one
+        # closed set of `pap:*` scopes, and it can never reach admin surfaces
+        # (including the credential-management routes under the same prefix).
+        if path.startswith("/api/v1/pap/") and presented.startswith(agent_identity.TOKEN_PREFIX):
+            agent_grant, agent_rejected = agent_identity.resolve_presented(
+                gw.db, presented, path=path
+            )
+            if agent_grant is not None:
+                setattr(request.state, agent_identity.STATE_ATTR, agent_grant)
+                verdict = agent_identity.authorize_route(agent_grant, request.method, path)
+                if not verdict["allowed"]:
+                    agent_identity.record_audit(
+                        gw.db,
+                        credential_id=str(agent_grant.get("credential_id") or ""),
+                        agent_id=str(agent_grant.get("agent_id") or ""),
+                        action="request",
+                        detail={
+                            "path": path[:128],
+                            "outcome": "deny",
+                            "reason": verdict["reason"],
+                        },
+                    )
+                    return JSONResponse(
+                        {"ok": False, "error": "insufficient_scope", "detail": verdict["reason"]},
+                        status_code=403,
+                    )
+                return await call_next(request)
+            if agent_rejected is not None:
+                return JSONResponse(
+                    {"ok": False, "error": "unauthorized",
+                     "detail": "this agent credential is %s" % agent_rejected.get("reason")},
+                    status_code=401,
+                )
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         # The service-account tier is checked before the admin tier: a `pxs_`
         # token is not a credential `admin_auth` knows, and returning 401 from
         # there would hide the scoped decision this branch exists to make.
@@ -4145,6 +4842,14 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     # the security headers, including the 401/403 bodies the gate writes.
     app.add_middleware(HostOriginMiddleware, config=cfg)
 
+    # And this one last of all, so it is the *outermost* layer: with the
+    # zero-IP-retention switch on (`POPOPX_PRIVACY_NO_IP_LOG`, default on),
+    # the peer address is overwritten and every source-IP header is stripped
+    # in the scope itself — before admin_gate, the body limits, any route,
+    # logger, rate limiter, audit write or exception record can observe them.
+    # Off keeps the historical behavior untouched.
+    app.add_middleware(PrivacyNoIpMiddleware, enabled=bool(cfg.privacy_no_ip_log))
+
     # ── public surface ──────────────────────────────────────────────────────
 
     @app.get("/healthz")
@@ -4155,12 +4860,73 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         `install_macos.sh`, `install_ubuntu22.sh`, `docker-compose.yml`), so renaming it
         here would break the healthcheck of an existing deployment. `gateway/Dockerfile`
         names the path in a comment and deliberately ships no `HEALTHCHECK` of its own.
+
+        ``version`` is the code's own version literal: a post-restart probe compares it
+        with the release it just installed, so a server that answers from stale code
+        (or an old process that never exited) is caught instead of trusted.
         """
+        from app import __version__
+
         return {
             "ok": True,
             "node_connected": gw.eco.bridge_connected(),
             "service_id": gw.config.service_id,
+            "version": __version__,
         }
+
+    @app.get("/health/live")
+    async def health_live() -> Dict[str, Any]:
+        """Process liveness: the event loop answers, nothing else is asserted.
+
+        Deliberately narrower than :func:`health`: a liveness probe must never fail
+        because a dependency (SQLite file, node socket) is down — restarting the
+        process cannot fix those, and a launcher that treats this path as
+        "restart me" would loop on them. The Compose healthcheck probes this path;
+        `/healthz` stays the richer JSON for humans, the installers' post-start
+        check, and deployments that already probe it.
+        """
+        from app import __version__
+
+        return {"status": "live", "version": __version__}
+
+    @app.get("/health/ready")
+    async def health_ready() -> JSONResponse:
+        """Readiness: SQLite answers a real query and reports the schema this code expects.
+
+        A `SELECT 1` alone would pass on an empty file that SQLite happily creates;
+        the `PRAGMA user_version` half is what catches "the database migrated
+        halfway" or "this process is pointed at a pre-v13 file". Both halves fail
+        closed: any exception (locked file, corrupt page, missing directory) and any
+        version mismatch answer 503, so a load balancer takes the instance out
+        instead of routing orders into a database that cannot record them.
+        """
+        from app import __version__
+        from app.database import SCHEMA_VERSION
+
+        try:
+            gw.db.scalar("SELECT 1")
+            schema_version = int(gw.db.scalar("PRAGMA user_version", default=0) or 0)
+        except Exception:  # noqa: BLE001 — every failure mode is "not ready"
+            LOG.exception("readiness probe failed: database unavailable")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unready", "version": __version__, "error": "database_unavailable"},
+            )
+        if schema_version != SCHEMA_VERSION:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unready",
+                    "version": __version__,
+                    "error": "schema_mismatch",
+                    "schema_version": schema_version,
+                    "expected_schema_version": SCHEMA_VERSION,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ready", "version": __version__, "schema_version": schema_version},
+        )
 
     @app.post("/api/v1/verifyH5Auth")
     async def verify_h5(request: Request) -> JSONResponse:
@@ -4279,6 +5045,42 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         body = str(article.get("body") or "")
         return h5_response(_h5_shell(article_id, body, title))
 
+    @app.get("/h5/video/{video_id}", include_in_schema=False)
+    async def h5_video_page(video_id: str, request: Request) -> HTMLResponse:
+        """Signed video player page: ticket → consent → listing → entitlement."""
+        ticket = str(request.query_params.get("ticket") or "")
+
+        def h5_video_response(content: str, status_code: int = 200) -> Any:
+            response = HTMLResponse(content, status_code=status_code)
+            response.headers["Content-Security-Policy"] = H5_CSP
+            return response
+
+        titles = {
+            "video_locked": "该视频需要先购买解锁",
+            "video_not_found": "视频不存在",
+            "player_ticket_invalid": "播放签名无效",
+            "player_ticket_expired": "播放签名已过期",
+            "player_ticket_scope_mismatch": "播放签名不匹配",
+            "connection_revoked": "连接已断开",
+            "insufficient_consent": "缺少内容授权",
+        }
+        try:
+            context = gw.business.video.player_context(video_id, ticket)
+        except SuiteError as exc:
+            heading = titles.get(exc.code, "无法播放视频")
+            return h5_video_response(
+                _h5_video_shell(video_id, heading, error=exc.code),
+                status_code=exc.http_status)
+        video = context["video"]
+        merchant = context["merchant"]
+        return h5_video_response(_h5_video_shell(
+            video_id, str(video["title"]),
+            merchant_name=str(merchant.get("display_name") or ""),
+            duration_ms=int(video["duration_ms"]),
+            media_ref=str(context["media_access_ref"]),
+            description=str(video["description"]),
+            ticket_expires_at_ms=int(context["ticket_expires_at_ms"])))
+
     # ── status and node ─────────────────────────────────────────────────────
 
     @app.get("/api/v1/status")
@@ -4384,6 +5186,22 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             raise not_found("token_not_found", "no service token with that id")
         changed = scoped_acl.revoke_token(gw.db, token_id)
         return {"ok": True, "id": token_id, "revoked": changed}
+
+    # ── encrypted runtime configuration ─────────────────────────────────────
+    # Root-only, and write-only by contract: the response never carries a
+    # secret, a webhook URL or a node URI. A node-pool update also runs the
+    # probe -> set -> read-back switch before the PUT answers.
+
+    @app.get("/api/v1/admin/runtime-config")
+    async def admin_runtime_config_get(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        return gw.runtime.status()
+
+    @app.put("/api/v1/admin/runtime-config")
+    async def admin_runtime_config_put(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        return await gw.runtime.update(body, actor=request_principal(request))
 
     @app.post("/api/v1/node/address")
     async def node_address(request: Request) -> Dict[str, Any]:
@@ -5164,14 +5982,33 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             raise bad_request("erase_invalid", str(exc)) from exc
         return {"ok": True, "result": result}
 
+    @app.post("/api/v1/compute/approvals")
+    async def compute_approval_mint(request: Request) -> Dict[str, Any]:
+        """Mint one signed, single-use approval token bound to a task."""
+        admin_required(request)
+        body = await json_body(request)
+        try:
+            result = compute_approvals.mint(
+                gw.db,
+                body,
+                key=gw.compute_approval_key,
+                principal=request_principal(request),
+            )
+        except compute_approvals.ApprovalError as exc:
+            raise GatewayError(exc.status, exc.code, exc.detail)
+        return result
+
     @app.post("/api/v1/compute/allocate")
     async def compute_allocate(request: Request) -> Dict[str, Any]:
-        """Default deny: a policy, a healthy node, a granted capability and the
-        user's explicit approval, or no allocation. Every refusal is audited."""
+        """Default deny: a policy, a healthy node, a granted capability and a
+        signed single-use approval, or no allocation. Every refusal is audited."""
         admin_required(request)
         body = await json_body(request)
         decision = compute_authorizer.authorize_allocation(
-            gw.db, body, principal=request_principal(request)
+            gw.db,
+            body,
+            principal=request_principal(request),
+            approval_key=gw.compute_approval_key,
         )
         if not decision["allowed"]:
             raise GatewayError(decision["status_code"], decision["reason"], decision["detail"])
@@ -5209,6 +6046,185 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
             raise bad_request("workspace_invalid", str(exc)) from exc
         return {"ok": True, "result": result}
 
+    # ── cross-product scheduler (PAP v1) ────────────────────────────────────
+    #
+    # The wire contract is docs/PAP-PROTOCOL-V1.md. Two credential tiers reach
+    # these routes: the operator (root/pxa_) and a registered agent's own
+    # `pxag_` token. The admin token keeps the whole table reachable; an agent
+    # credential is narrowed twice — the middleware maps its route to one
+    # `pap:*` scope, and the handlers below refuse a body that names a different
+    # agent. The envelope signature is what authorises an individual call,
+    # verifies who sent it and makes a replay detectable; the credential is what
+    # decides whether that agent was allowed on this route at all.
+    #
+    # Credential management is root-only and admin-only: an agent cannot mint,
+    # list or revoke credentials, its own included.
+
+    def pap_caller(request: Request) -> Optional[Dict[str, Any]]:
+        """The resolved ``pxag_`` grant, or ``None`` for the admin tier."""
+        return agent_identity.grant_from_request(request)
+
+    def pap_target(caller: Optional[Mapping[str, Any]], body: Mapping[str, Any]) -> str:
+        """The agent a heartbeat/lease/ack acts for, refusing a foreign name."""
+        wanted = str(body.get("agent_id") or "")
+        if caller is not None:
+            own = str(caller.get("agent_id") or "")
+            if wanted and wanted != own:
+                raise GatewayError(
+                    403,
+                    "agent_credential_mismatch",
+                    "this credential belongs to %r, not %r" % (own, wanted),
+                )
+            return own
+        if not wanted:
+            raise bad_request("agent_id_invalid", "agent_id is required")
+        return wanted
+
+    @app.post("/api/v1/pap/register")
+    async def pap_register(request: Request) -> Dict[str, Any]:
+        """Publish (or heartbeat) one agent: product, capabilities, endpoint, key."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        return gw.pap.register(body, signer_agent_id=(caller or {}).get("agent_id"))
+
+    @app.get("/api/v1/pap/agents")
+    async def pap_agents(request: Request) -> Dict[str, Any]:
+        """The capability view: derived health, circuit state, per-capability routing."""
+        admin_required(request)
+        return gw.pap.capabilities()
+
+    @app.post("/api/v1/pap/heartbeat")
+    async def pap_heartbeat(request: Request) -> Dict[str, Any]:
+        """Liveness only: records the beat and closes the delivery circuit."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        unknown = sorted(set(body) - {"agent_id"})
+        if unknown:
+            raise bad_request(
+                "heartbeat_field_unknown", "unknown heartbeat field(s): %s" % ", ".join(unknown)
+            )
+        return gw.pap.heartbeat(pap_target(caller, body))
+
+    @app.post("/api/v1/pap/dispatch")
+    async def pap_dispatch(request: Request) -> Dict[str, Any]:
+        """Accept one signed envelope, record its nonce and deliver it to a capable agent."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        # Delivery is bounded per candidate, but it is still a blocking socket
+        # call: off the event loop so one slow agent cannot stall every other
+        # request this gateway is answering.
+        return await asyncio.to_thread(
+            gw.pap.dispatch, body, signer_agent_id=(caller or {}).get("agent_id")
+        )
+
+    @app.post("/api/v1/pap/lease")
+    async def pap_lease(request: Request) -> Dict[str, Any]:
+        """Pull transport: take the oldest task targeted at this agent."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        unknown = sorted(set(body) - {"agent_id"})
+        if unknown:
+            raise bad_request("lease_field_unknown", "unknown lease field(s): %s" % ", ".join(unknown))
+        return gw.pap.lease(pap_target(caller, body))
+
+    @app.post("/api/v1/pap/tasks/{task_id}/ack")
+    async def pap_ack(task_id: str, request: Request) -> Dict[str, Any]:
+        """Complete a leased task; the lease id is the proof of possession."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        agent_id = pap_target(caller, body)
+        return gw.pap.acknowledge(
+            agent_id, task_id, {key: value for key, value in body.items() if key != "agent_id"}
+        )
+
+    @app.get("/api/v1/pap/tasks/{task_id}")
+    async def pap_task(task_id: str, request: Request) -> Dict[str, Any]:
+        """One task's state. Reading an expired task flips it to `timed_out`."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        result = gw.pap.task(task_id)
+        if caller is not None:
+            task = result.get("task") or {}
+            if str(caller.get("agent_id") or "") not in (
+                str(task.get("source_agent_id") or ""),
+                str(task.get("target_agent_id") or ""),
+            ):
+                # The caller is neither the signer nor the assignee: refuse
+                # without confirming the task exists.
+                raise not_found("task_not_found", "no task %r for this agent" % task_id)
+        return result
+
+    @app.post("/api/v1/pap/callback")
+    async def pap_callback(request: Request) -> Dict[str, Any]:
+        """Record the target agent's signed verdict; completion happens once."""
+        caller = pap_caller(request)
+        if caller is None:
+            admin_required(request)
+        body = await json_body(request)
+        return gw.pap.callback(body, agent_id=(caller or {}).get("agent_id"))
+
+    # ── agent credentials (root only) ───────────────────────────────────────
+    #
+    # A `pxag_` token is minted here, shown once, and stored as a SHA-256 hash.
+    # Revocation is immediate: the next presentation resolves to a named 401.
+    # The audit trail records lifecycle actions and dead-token presentations,
+    # never token material.
+
+    @app.get("/api/v1/pap/agent-credentials")
+    async def pap_agent_credentials(request: Request) -> Dict[str, Any]:
+        """List credentials (hashes' prefixes only), optionally filtered by agent."""
+        admin_required(request, root_only=True)
+        agent_id = str(request.query_params.get("agent_id") or "")
+        return {"ok": True, "credentials": agent_identity.list_credentials(gw.db, agent_id)}
+
+    @app.post("/api/v1/pap/agent-credentials")
+    async def pap_agent_credential_mint(request: Request) -> Dict[str, Any]:
+        """Mint one agent credential; the plaintext token appears in this reply only."""
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        try:
+            minted = agent_identity.mint(
+                gw.db,
+                agent_id=str(body.get("agent_id") or ""),
+                scopes=body.get("scopes"),
+                label=str(body.get("label") or ""),
+                org_id=str(body.get("org_id") or ""),
+                actor=request_principal(request),
+            )
+        except ValueError as exc:
+            raise bad_request("agent_credential_invalid", str(exc)) from exc
+        return {"ok": True, "token": minted["token"], "credential": minted["credential"]}
+
+    @app.post("/api/v1/pap/agent-credentials/{credential_id}/revoke")
+    async def pap_agent_credential_revoke(credential_id: str, request: Request) -> Dict[str, Any]:
+        """Revoke one credential; revoking twice is the same state."""
+        admin_required(request, root_only=True)
+        credential = agent_identity.revoke(gw.db, credential_id, actor=request_principal(request))
+        if credential is None:
+            raise not_found("credential_not_found", "no credential %r" % credential_id)
+        return {"ok": True, "credential": credential}
+
+    @app.get("/api/v1/pap/agent-credentials/audit")
+    async def pap_agent_credential_audit(request: Request) -> Dict[str, Any]:
+        """Credential lifecycle and dead-token presentations, newest first."""
+        admin_required(request, root_only=True)
+        try:
+            limit = int(request.query_params.get("limit") or 100)
+        except ValueError:
+            raise bad_request("limit_invalid", "limit must be an integer") from None
+        return {"ok": True, "audit": agent_identity.list_audit(gw.db, limit)}
+
     # ── diagnostics ─────────────────────────────────────────────────────────
 
     @app.get("/api/v1/diagnostics")
@@ -5225,6 +6241,8 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 "gateway_port": gw.config.gateway_port,
                 "node_ws_url": gw.config.node.ws_url,
                 "public_base_url": gw.config.public_base_url,
+                "privacy_no_ip_log": bool(gw.config.privacy_no_ip_log),
+                "auto_reply_enabled": gw.auto_reply.enabled(),
                 "plugins": {spec.toggle: bool(getattr(gw.config.plugins, spec.toggle)) for spec in PLUGIN_SPEC},
                 "warnings": list(getattr(gw.config, "warnings", []) or []),
             },
@@ -5242,8 +6260,17 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
     def catalog_local_only(request: Request) -> None:
         if not gw.config.catalog_local_writes:
             return
-        host = request.client.host if request.client else ""
-        if not is_loopback_host(host):
+        scope = request.scope
+        if scope.get(SCOPE_REDACTED_KEY):
+            # Privacy mode erased the peer address; the decision rests on the
+            # loopback fact captured before redaction, never on the 0.0.0.0
+            # placeholder (which would read as "not local" and break the
+            # documented default of loopback-only catalog writes).
+            local = bool(scope.get(SCOPE_LOOPBACK_KEY))
+        else:
+            host = request.client.host if request.client else ""
+            local = is_loopback_host(host)
+        if not local:
             raise GatewayError(
                 403,
                 "local_writes_only",
@@ -5617,6 +6644,1710 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
         admin_required(request)
         return gw.docs.pull(receiver_id)
 
+    # ── the self-hosted store node (v9) ─────────────────────────────────────
+    #
+    # Public by design: the catalogue, the signed quote/order flow, the
+    # one-shot delivery pull, the payment provider's HMAC callback, the MCP
+    # endpoint and the federation directory. Everything that administers the
+    # store (profile, products, stock, settlement, refunds, payment config)
+    # carries `admin_required(request)`. There is no consumer registration on
+    # this surface: the only caller identity is the caller-chosen
+    # `pairwise_uid`.
+
+    @app.get("/api/v1/store/catalog")
+    async def store_catalog() -> Dict[str, Any]:
+        return {"ok": True, **gw.storefront.catalog()}
+
+    @app.get("/api/v1/store/identity")
+    async def store_identity() -> Dict[str, Any]:
+        return {"ok": True, "identity": gw.storefront.identity()}
+
+    @app.get("/api/v1/store/manifest")
+    async def store_manifest() -> Dict[str, Any]:
+        return {"ok": True, **gw.storefront.manifest()}
+
+    @app.post("/api/v1/store/quote")
+    async def store_quote(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.create_quote(body)}
+
+    @app.post("/api/v1/store/orders")
+    async def store_order_create(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        result = gw.trading.submit_order(body)
+        if result.get("created") and result["order"].get("payment_instructions"):
+            await gw.push_store_progress("direct_payment", result["order"])
+        return {"ok": True, **result}
+
+    @app.get("/api/v1/store/orders/{order_id}")
+    async def store_order_get(order_id: str, request: Request) -> Dict[str, Any]:
+        pairwise = str(request.query_params.get("pairwise_uid") or "")
+        return {"ok": True, "order": gw.trading.order_public(order_id, pairwise)}
+
+    @app.get("/api/v1/store/orders/{order_id}/delivery")
+    async def store_order_delivery(order_id: str, request: Request) -> Dict[str, Any]:
+        pairwise = str(request.query_params.get("pairwise_uid") or "")
+        return {"ok": True, **gw.trading.pull_delivery(order_id, pairwise)}
+
+    @app.post("/api/v1/store/orders/{order_id}/address")
+    async def store_order_address(order_id: str, request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        address = body.get("address") if isinstance(body.get("address"), dict) else {}
+        return gw.trading.submit_address(
+            order_id, str(body.get("pairwise_uid") or ""), address
+        )
+
+    @app.get("/api/v1/store/catalog/{product_id}/slots")
+    async def store_catalog_slots(product_id: str, request: Request) -> Dict[str, Any]:
+        """Public availability for a booking product: remaining capacity and price."""
+        query = dict(request.query_params)
+        return {"ok": True, **gw.trading.booking_slots(
+            product_id,
+            from_ms=int_or_none(query.get("from_ms")),
+            days=int_or_none(query.get("days")) or 14,
+            limit=clamp_limit(query.get("limit"), 120, 500),
+        )}
+
+    @app.post("/api/v1/store/gift-cards/claim")
+    async def store_gift_card_claim(request: Request) -> Dict[str, Any]:
+        """Bind an unclaimed card to the caller's pairwise_uid; the secret dies here."""
+        body = await json_body(request)
+        return {"ok": True, "card": gw.trading.claim_gift_card(
+            body.get("claim_secret"), body.get("pairwise_uid"))}
+
+    @app.get("/api/v1/store/gift-cards/{card_id}")
+    async def store_gift_card_get(card_id: str) -> Dict[str, Any]:
+        return {"ok": True, "card": gw.trading.gift_card(card_id)}
+
+    @app.post("/api/v1/store/orders/{order_id}/reschedule")
+    async def store_order_reschedule(order_id: str, request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.reschedule(
+            order_id, str(body.get("pairwise_uid") or ""), body)}
+
+    @app.post("/api/v1/store/orders/{order_id}/cancel")
+    async def store_order_cancel_booking(order_id: str, request: Request) -> Dict[str, Any]:
+        """Policy cancellation inside the free window: slot released, order refunded."""
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.cancel_booking(
+            order_id, str(body.get("pairwise_uid") or ""))}
+
+    @app.post("/api/v1/store/orders/{order_id}/pay-gift-card")
+    async def store_order_pay_gift_card(order_id: str, request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        return {"ok": True, **gw.trading.pay_with_gift_card(
+            order_id, str(body.get("pairwise_uid") or ""), body)}
+
+    @app.get("/api/v1/store/notifications")
+    async def store_notifications(request: Request) -> Dict[str, Any]:
+        """One-shot anonymous notifications: delivered rows never repeat."""
+        pairwise = str(request.query_params.get("pairwise_uid") or "")
+        if not pairwise:
+            raise bad_request("pairwise_uid_required", "pass pairwise_uid")
+        limit = clamp_limit(request.query_params.get("limit"), 50, 200)
+        return {"ok": True, "notifications": gw.trading.notifications(pairwise, limit)}
+
+    @app.post("/api/v1/store/payment/callback")
+    async def store_payment_callback(request: Request) -> Dict[str, Any]:
+        """A provider's settlement event: HMAC over the exact bytes, no admin token."""
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        return {"ok": True, **gw.trading.handle_payment_callback(
+            raw,
+            request.headers.get("X-Popopx-Signature", ""),
+            btcpay_signature=request.headers.get("BTCPay-Sig", ""),
+        )}
+
+    @app.post("/api/v1/store/mcp")
+    async def store_mcp_endpoint(request: Request) -> Dict[str, Any]:
+        """JSON-RPC 2.0: initialize / tools/list / tools/call over the store engine."""
+        body = await json_body(request)
+        return store_mcp.handle(
+            body, storefront=gw.storefront, trading=gw.trading, db=gw.db
+        )
+
+    @app.get("/api/v1/directory/stores")
+    async def directory_stores(request: Request) -> Dict[str, Any]:
+        limit = clamp_limit(request.query_params.get("limit"), 100, 500)
+        return {"ok": True, "stores": gw.directory.list_stores(limit)}
+
+    @app.get("/api/v1/directory/stores/{store_id}")
+    async def directory_store_get(store_id: str) -> Dict[str, Any]:
+        return {"ok": True, "store": gw.directory.get_store(store_id)}
+
+    @app.post("/api/v1/directory/stores")
+    async def directory_store_ingest(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        profile = gw.storefront.profile() or {}
+        return {"ok": True, **gw.directory.ingest(
+            body, own_store_id=str(profile.get("store_id") or ""))}
+
+    @app.get("/api/v1/store/admin/profile")
+    async def store_admin_profile(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "profile": gw.storefront.profile()}
+
+    @app.put("/api/v1/store/admin/profile")
+    async def store_admin_profile_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "profile": gw.storefront.set_profile(body)}
+
+    @app.get("/api/v1/store/admin/products")
+    async def store_admin_products(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "products": gw.storefront.products()}
+
+    @app.post("/api/v1/store/admin/products")
+    async def store_admin_product_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "product": gw.storefront.upsert_product(body)}
+
+    @app.get("/api/v1/store/admin/products/{product_id}")
+    async def store_admin_product_get(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        product = gw.storefront.product(product_id)
+        if product is None:
+            raise not_found("product_not_found", "no product %r" % product_id)
+        return {"ok": True, "product": product}
+
+    @app.put("/api/v1/store/admin/products/{product_id}")
+    async def store_admin_product_update(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "product": gw.storefront.upsert_product(body, product_id)}
+
+    @app.post("/api/v1/store/admin/products/{product_id}/stock")
+    async def store_admin_product_stock(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "product": gw.storefront.set_stock(product_id, body)}
+
+    @app.get("/api/v1/store/admin/orders")
+    async def store_admin_orders(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = dict(request.query_params)
+        limit = clamp_limit(query.get("limit"), 100, 1000)
+        return {"ok": True, "orders": gw.trading.orders(limit, str(query.get("status") or ""))}
+
+    @app.get("/api/v1/store/admin/orders/{order_id}")
+    async def store_admin_order_get(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "order": gw.trading.order(order_id)}
+
+    @app.get("/api/v1/store/admin/orders/{order_id}/events")
+    async def store_admin_order_events(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "events": gw.trading.events(order_id)}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/pay")
+    async def store_admin_order_pay(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        payment_ref = str(body.get("payment_ref") or "").strip()
+        if not payment_ref:
+            raise bad_request("payment_ref_required", "pass the provider's payment reference")
+        result = gw.trading.record_payment(
+            order_id, payment_ref=payment_ref, provider=str(body.get("provider") or "admin"))
+        if not result.get("idempotent"):
+            await gw.push_store_progress("paid", result["order"])
+        return {"ok": True, **result}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/fulfill")
+    async def store_admin_order_fulfill(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        delivery = body.get("delivery") if isinstance(body.get("delivery"), dict) else body
+        result = gw.trading.fulfill(order_id, delivery)
+        if not result.get("idempotent"):
+            gift_card = str(result["order"].get("fulfillment") or "") == "gift_card"
+            await gw.push_store_progress("fulfilled", result["order"], gift_card=gift_card)
+        return {"ok": True, **result}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/refund")
+    async def store_admin_order_refund(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        result = gw.trading.refund(order_id, reason=str(body.get("reason") or ""))
+        if not result.get("idempotent"):
+            await gw.push_store_progress("refunded", result["order"])
+        return {"ok": True, **result}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/cancel")
+    async def store_admin_order_cancel(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        result = gw.trading.cancel(order_id)
+        if not result.get("idempotent"):
+            await gw.push_store_progress("cancelled", result["order"])
+        return {"ok": True, **result}
+
+    @app.get("/api/v1/store/admin/products/{product_id}/schedule")
+    async def store_admin_product_schedule(product_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "schedule": gw.trading.booking_schedule(product_id)}
+
+    @app.put("/api/v1/store/admin/products/{product_id}/schedule")
+    async def store_admin_product_schedule_set(
+        product_id: str, request: Request
+    ) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "schedule": gw.trading.set_booking_schedule(product_id, body)}
+
+    @app.post("/api/v1/store/admin/checkin")
+    async def store_admin_checkin(request: Request) -> Dict[str, Any]:
+        """Venue-side redemption of the buyer's one-time check-in credential."""
+        admin_required(request)
+        body = await json_body(request)
+        token = str(body.get("token") or "").strip()
+        if not token:
+            raise bad_request("token_required", "pass the one-time check-in token")
+        return {"ok": True, **gw.trading.checkin(token)}
+
+    @app.get("/api/v1/store/admin/gift-cards")
+    async def store_admin_gift_cards(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = dict(request.query_params)
+        limit = clamp_limit(query.get("limit"), 100, 1000)
+        return {"ok": True, "cards": gw.trading.gift_cards(
+            status=str(query.get("status") or "") or None, limit=limit)}
+
+    @app.post("/api/v1/store/admin/orders/{order_id}/address/reveal")
+    async def store_admin_order_address_reveal(order_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.trading.reveal_address(order_id)}
+
+    @app.get("/api/v1/store/admin/payment-config")
+    async def store_admin_payment_config(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "payment": gw.storefront.payment_config()}
+
+    @app.put("/api/v1/store/admin/payment-config")
+    async def store_admin_payment_config_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "payment": gw.storefront.set_payment_config(body)}
+
+    @app.post("/api/v1/store/admin/payment/btcpay/auto-provision")
+    async def store_admin_btcpay_auto_provision(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.btcpay.auto_provision(body)}
+
+    @app.get("/api/v1/store/admin/payment/btcpay/wallet")
+    async def store_admin_btcpay_wallet(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "wallet": gw.btcpay.wallet()}
+
+    @app.put("/api/v1/store/admin/payment/btcpay/wallet")
+    async def store_admin_btcpay_wallet_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "wallet": gw.btcpay.update_wallet(body)}
+
+    @app.get("/api/v1/store/admin/payment/btcpay/invoices")
+    async def store_admin_btcpay_invoices(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "invoices": gw.btcpay.invoices()}
+
+    @app.get("/api/v1/store/admin/summary")
+    async def store_admin_summary(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "summary": gw.storefront.summary()}
+
+    # The ledger is internal minor-unit bookkeeping (see docs/BILLING_AND_LEDGER.md);
+    # the grant route issues quota credits, never money, and is root-only.
+    @app.get("/api/v1/ledger/summary")
+    async def ledger_summary(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.platform_ledger.summary()}
+
+    @app.get("/api/v1/ledger/transactions")
+    async def ledger_transactions(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = dict(request.query_params)
+        limit = clamp_limit(query.get("limit"), 100, 1000)
+        offset = max(0, int_or_none(query.get("offset")) or 0)
+        return {"ok": True, "transactions": gw.platform_ledger.transactions(limit, offset)}
+
+    @app.get("/api/v1/ledger/transactions/{txn_id}/entries")
+    async def ledger_transaction_entries(txn_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "entries": gw.platform_ledger.entries(txn_id)}
+
+    @app.get("/api/v1/ledger/wallets")
+    async def ledger_wallets(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        limit = clamp_limit(request.query_params.get("limit"), 100, 500)
+        return {"ok": True, "wallets": gw.platform_ledger.wallets(limit)}
+
+    @app.post("/api/v1/ledger/wallets")
+    async def ledger_wallet_create(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        wallet = gw.platform_ledger.ensure_wallet(
+            str(body.get("wallet_id") or ""),
+            owner=str(body.get("owner") or ""),
+            currency=str(body.get("currency") or ""),
+        )
+        return {"ok": True, "wallet": wallet}
+
+    @app.post("/api/v1/ledger/grants")
+    async def ledger_grant(request: Request) -> Dict[str, Any]:
+        admin_required(request, root_only=True)
+        body = await json_body(request)
+        wallet_id = str(body.get("wallet_id") or "")
+        amount = int_or_none(body.get("amount_minor"))
+        key = str(body.get("idempotency_key") or "")
+        if not wallet_id or amount is None or not key:
+            raise bad_request("grant_fields_required",
+                              "wallet_id, amount_minor and idempotency_key are required")
+        return {"ok": True, **gw.platform_ledger.grant(
+            wallet_id, int(amount), idempotency_key=key,
+            detail={"source": str(body.get("detail") or "console_grant")})}
+
+    # ── Service Suite 2.0 ────────────────────────────────────────────────────
+    # Independent service identity, marketplace registry, subscriptions,
+    # entitlements, metering, secure channels, adapters and credentials. Every
+    # write stays behind `admin_required`; the public doors authenticate by
+    # signature (payment webhook, credential and entitlement verification) or
+    # are read-only marketplace surfaces (service card, directory, plans).
+    # Nothing here dials out: the whole suite answers with the node down.
+
+    @app.get("/api/v1/suite/overview")
+    async def suite_overview(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        services = gw.suite_identity.list_services(limit=500)
+        packages = gw.suite_registry.list_packages(limit=500)
+        plans = gw.suite_subscriptions.plans(include_retired=True, limit=500)
+        subscriptions = gw.suite_subscriptions.subscriptions(limit=500)
+        entitlements = gw.suite_entitlements.list_entitlements(limit=500)
+        sub_states: Dict[str, int] = {}
+        for row in subscriptions:
+            sub_states[row["state"]] = sub_states.get(row["state"], 0) + 1
+        ent_status: Dict[str, int] = {}
+        for row in entitlements:
+            ent_status[row["status"]] = ent_status.get(row["status"], 0) + 1
+        return {
+            "ok": True,
+            "identity": {
+                "services": len(services),
+                "active": sum(1 for s in services
+                              if s["lifecycle_state"] == "active"),
+            },
+            "marketplace": {
+                "packages": len(packages),
+                "published": sum(1 for p in packages if p["status"] == "published"),
+            },
+            "subscriptions": {"count": len(subscriptions), "by_state": sub_states},
+            "entitlements": {"count": len(entitlements), "by_status": ent_status},
+            "plans": {
+                "count": len(plans),
+                "active": sum(1 for p in plans if p["status"] == "active"),
+            },
+            "metering": gw.suite_metering.summary(),
+            "adapters": gw.suite_adapters.health_snapshot(),
+            "entitlement_issuer_public_key": gw.suite_entitlements.public_key,
+            "credential_issuer_public_key": gw.suite_credentials.public_key,
+        }
+
+    # ── identity: services, keys, operators, clients, sessions ──────────────
+
+    @app.post("/api/v1/suite/identity/services")
+    async def suite_service_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "service": gw.suite_identity.create_service(body)}
+
+    @app.get("/api/v1/suite/identity/services")
+    async def suite_service_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        state = str(request.query_params.get("state") or "") or None
+        limit = clamp_limit(request.query_params.get("limit"), 100, 500)
+        return {"ok": True,
+                "services": gw.suite_identity.list_services(state=state, limit=limit)}
+
+    @app.get("/api/v1/suite/identity/services/{service_id}")
+    async def suite_service_card(service_id: str) -> Dict[str, Any]:
+        """The public service card: identity, capabilities, public key. No auth."""
+        return {"ok": True, "service": gw.suite_identity.get_service(service_id)}
+
+    @app.post("/api/v1/suite/identity/services/{service_id}/state")
+    async def suite_service_state(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        target = str(body.get("state") or "")
+        if not target:
+            raise bad_request("state_required", "state is required")
+        return {"ok": True, "service": gw.suite_identity.set_state(
+            service_id, target, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/identity/services/{service_id}/keys/rotate")
+    async def suite_service_key_rotate(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        overlap = int_or_none(body.get("overlap_ms"))
+        return {"ok": True, "key": gw.suite_identity.rotate_key(
+            service_id, body.get("public_key"),
+            overlap_ms=3600 * 1000 if overlap is None else int(overlap),
+            note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/identity/services/{service_id}/keys/revoke")
+    async def suite_service_key_revoke(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        version = int_or_none(body.get("key_version"))
+        if version is None:
+            raise bad_request("key_version_required", "key_version is required")
+        return {"ok": True, "key": gw.suite_identity.revoke_key(
+            service_id, int(version), reason=str(body.get("reason") or ""))}
+
+    @app.get("/api/v1/suite/identity/services/{service_id}/keys")
+    async def suite_service_keys(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "keys": gw.suite_identity.keys(service_id)}
+
+    @app.post("/api/v1/suite/identity/operators")
+    async def suite_operator_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "operator": gw.suite_identity.create_operator(
+            body.get("operator_id"), body.get("display_name"),
+            public_key=body.get("public_key") or "")}
+
+    @app.post("/api/v1/suite/identity/clients")
+    async def suite_client_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "client": gw.suite_identity.create_client(
+            body.get("client_id"), body.get("display_name"),
+            operator_id=str(body.get("operator_id") or ""),
+            public_key=body.get("public_key") or "")}
+
+    @app.post("/api/v1/suite/identity/sessions")
+    async def suite_identity_session_open(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        scopes = body.get("scopes")
+        ttl = int_or_none(body.get("ttl_ms"))
+        return {"ok": True, "session": gw.suite_identity.open_session(
+            body.get("client_id"), str(body.get("service_id") or ""),
+            scopes if isinstance(scopes, list) else None,
+            ttl_ms=3600 * 1000 if ttl is None else int(ttl))}
+
+    @app.post("/api/v1/suite/identity/sessions/{session_id}/revoke")
+    async def suite_identity_session_revoke(session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "session": gw.suite_identity.revoke_session(session_id)}
+
+    @app.get("/api/v1/suite/identity/events")
+    async def suite_identity_events(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "events": gw.suite_identity.events(
+            subject_kind=str(query.get("subject_kind") or "") or None,
+            subject_id=str(query.get("subject_id") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    # ── registry: package lifecycle and the public directory ────────────────
+
+    @app.post("/api/v1/suite/registry/packages")
+    async def suite_package_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        manifest = body.get("manifest") if isinstance(body.get("manifest"), dict) else body
+        return {"ok": True, "package": gw.suite_registry.create_package(manifest)}
+
+    @app.get("/api/v1/suite/registry/packages")
+    async def suite_package_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "packages": gw.suite_registry.list_packages(
+            service_id=str(query.get("service_id") or "") or None,
+            status=str(query.get("status") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    @app.get("/api/v1/suite/registry/packages/{package_id}")
+    async def suite_package_get(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "package": gw.suite_registry.get_package(package_id)}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/submit")
+    async def suite_package_submit(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "package": gw.suite_registry.submit(package_id)}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/review")
+    async def suite_package_review(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        approve = body.get("approve")
+        if not isinstance(approve, bool):
+            raise bad_request("approve_required", "approve must be true or false")
+        return {"ok": True, "package": gw.suite_registry.review(
+            package_id, approve=approve, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/publish")
+    async def suite_package_publish(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.publish(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/suspend")
+    async def suite_package_suspend(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.suspend(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/deprecate")
+    async def suite_package_deprecate(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.deprecate(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/retire")
+    async def suite_package_retire(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.retire(
+            package_id, note=str(body.get("note") or ""))}
+
+    @app.post("/api/v1/suite/registry/packages/{package_id}/health")
+    async def suite_package_health(package_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "package": gw.suite_registry.set_health(
+            package_id, str(body.get("health_status") or ""))}
+
+    @app.post("/api/v1/suite/registry/services/{service_id}/rollback")
+    async def suite_registry_rollback(service_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "registry": gw.suite_registry.rollback(
+            service_id, str(body.get("target_package_id") or ""))}
+
+    @app.get("/api/v1/suite/registry/events")
+    async def suite_registry_events(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        package_id = str(request.query_params.get("package_id") or "")
+        if not package_id:
+            raise bad_request("package_id_required", "package_id is required")
+        return {"ok": True, "events": gw.suite_registry.events(
+            package_id, limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.get("/api/v1/suite/directory")
+    async def suite_directory(request: Request) -> Dict[str, Any]:
+        """Published packages with their identity cards. Public, read-only."""
+        return {"ok": True, "directory": gw.suite_registry.public_directory(
+            limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    # ── subscriptions: plans, the state machine, the payment webhook ────────
+
+    @app.post("/api/v1/suite/plans")
+    async def suite_plan_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "plan": gw.suite_subscriptions.create_plan(body)}
+
+    @app.get("/api/v1/suite/plans")
+    async def suite_plan_list(request: Request) -> Dict[str, Any]:
+        """Active plans only; this is the marketplace price list. Public."""
+        return {"ok": True, "plans": gw.suite_subscriptions.plans(
+            service_id=str(request.query_params.get("service_id") or "") or None,
+            limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/plans/{plan_id}/retire")
+    async def suite_plan_retire(plan_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "plan": gw.suite_subscriptions.retire_plan(plan_id)}
+
+    @app.post("/api/v1/suite/subscriptions")
+    async def suite_subscribe(request: Request) -> Dict[str, Any]:
+        """Self-serve subscribe (free/trial activate at once; paid waits for the
+        signed webhook). Idempotent on `idempotency_key`. No admin token."""
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_subscriptions.subscribe(body)}
+
+    @app.get("/api/v1/suite/subscriptions")
+    async def suite_subscription_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "subscriptions": gw.suite_subscriptions.subscriptions(
+            subject_id=str(query.get("subject_id") or "") or None,
+            state=str(query.get("state") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/subscriptions/sweep")
+    async def suite_subscription_sweep(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "changes": gw.suite_subscriptions.sweep()}
+
+    @app.get("/api/v1/suite/subscriptions/{subscription_id}")
+    async def suite_subscription_get(subscription_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "subscription": gw.suite_subscriptions.get(subscription_id)}
+
+    @app.post("/api/v1/suite/subscriptions/{subscription_id}/cancel")
+    async def suite_subscription_cancel(subscription_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "subscription": gw.suite_subscriptions.cancel(
+            subscription_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/subscriptions/{subscription_id}/change-plan")
+    async def suite_subscription_change_plan(subscription_id: str,
+                                             request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        plan_id = str(body.get("plan_id") or "")
+        if not plan_id:
+            raise bad_request("plan_id_required", "plan_id is required")
+        return {"ok": True, "subscription": gw.suite_subscriptions.change_plan(
+            subscription_id, plan_id)}
+
+    @app.get("/api/v1/suite/subscriptions/{subscription_id}/events")
+    async def suite_subscription_events(subscription_id: str,
+                                        request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "events": gw.suite_subscriptions.events(
+            subscription_id, limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/webhooks/payment")
+    async def suite_payment_webhook(request: Request) -> Dict[str, Any]:
+        """A payment provider's callback: HMAC over the exact bytes, no admin
+        token. Verify -> transition -> entitlement sync, in that order."""
+        raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        signature = str(request.headers.get("X-Popopx-Signature")
+                        or request.headers.get("Stripe-Signature") or "")
+        return {"ok": True, **gw.suite_subscriptions.payment_event(raw, signature)}
+
+    # ── entitlements ────────────────────────────────────────────────────────
+
+    @app.post("/api/v1/suite/entitlements")
+    async def suite_entitlement_issue(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.issue(body)}
+
+    @app.get("/api/v1/suite/entitlements")
+    async def suite_entitlement_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        query = request.query_params
+        return {"ok": True, "entitlements": gw.suite_entitlements.list_entitlements(
+            subject_id=str(query.get("subject_id") or "") or None,
+            service_id=str(query.get("service_id") or "") or None,
+            status=str(query.get("status") or "") or None,
+            limit=clamp_limit(query.get("limit"), 100, 500))}
+
+    @app.post("/api/v1/suite/entitlements/verify")
+    async def suite_entitlement_verify_wire(request: Request) -> Dict[str, Any]:
+        """Stateless verification of a signed entitlement — the offline story."""
+        body = await json_body(request)
+        wire = body.get("wire") if isinstance(body.get("wire"), dict) else body
+        return gw.suite_entitlements.verify(wire=wire)
+
+    @app.get("/api/v1/suite/entitlements/{entitlement_id}")
+    async def suite_entitlement_get(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.get(entitlement_id)}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/revoke")
+    async def suite_entitlement_revoke(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.revoke(
+            entitlement_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/suspend")
+    async def suite_entitlement_suspend(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "entitlement": gw.suite_entitlements.suspend(
+            entitlement_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/delegate")
+    async def suite_entitlement_delegate(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        quota = int_or_none(body.get("quota_total"))
+        expires = int_or_none(body.get("expires_at_ms"))
+        return {"ok": True, "entitlement": gw.suite_entitlements.delegate(
+            entitlement_id, str(body.get("to_service_id") or ""),
+            capability_id=str(body.get("capability_id") or "") or None,
+            scope=str(body.get("scope") or "") or None,
+            quota_total=None if quota is None else int(quota),
+            expires_at_ms=None if expires is None else int(expires))}
+
+    @app.post("/api/v1/suite/entitlements/{entitlement_id}/consume")
+    async def suite_entitlement_consume(entitlement_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        quantity = int_or_none(body.get("quantity"))
+        return {"ok": True, "entitlement": gw.suite_entitlements.consume(
+            entitlement_id, 1 if quantity is None else int(quantity))}
+
+    # ── metering: prices, usage, reservations, settlement ───────────────────
+
+    @app.put("/api/v1/suite/metering/prices")
+    async def suite_metering_price_set(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "price": gw.suite_metering.set_price(
+            body.get("service_id"), body.get("meter"), body.get("unit_price_minor"),
+            currency=str(body.get("currency") or "POPX-CP"))}
+
+    @app.get("/api/v1/suite/metering/prices")
+    async def suite_metering_price_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        service_id = str(request.query_params.get("service_id") or "") or None
+        return {"ok": True, "prices": gw.suite_metering.prices(service_id=service_id)}
+
+    @app.post("/api/v1/suite/metering/usage")
+    async def suite_metering_record(request: Request) -> Dict[str, Any]:
+        """One usage event. The amount is priced server-side; the caller's
+        number is ignored on purpose. Idempotent on `idempotency_key`."""
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_metering.record(body)}
+
+    @app.get("/api/v1/suite/metering/summary")
+    async def suite_metering_summary(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        service_id = str(request.query_params.get("service_id") or "") or None
+        return {"ok": True, "summary": gw.suite_metering.summary(service_id=service_id)}
+
+    @app.post("/api/v1/suite/metering/reservations")
+    async def suite_metering_reserve(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_metering.reserve(body)}
+
+    @app.post("/api/v1/suite/metering/reservations/{reservation_id}/capture")
+    async def suite_metering_capture(reservation_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "reservation": gw.suite_metering.capture(reservation_id)}
+
+    @app.post("/api/v1/suite/metering/reservations/{reservation_id}/release")
+    async def suite_metering_release(reservation_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "reservation": gw.suite_metering.release(reservation_id)}
+
+    @app.post("/api/v1/suite/metering/reservations/{reservation_id}/refund")
+    async def suite_metering_refund(reservation_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "reservation": gw.suite_metering.refund(
+            reservation_id, reason=str(body.get("reason") or ""))}
+
+    @app.post("/api/v1/suite/metering/settle")
+    async def suite_metering_settle(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        start = int_or_none(body.get("period_start_ms"))
+        end = int_or_none(body.get("period_end_ms"))
+        if start is None or end is None:
+            raise bad_request("period_required",
+                              "period_start_ms and period_end_ms are required")
+        return {"ok": True, **gw.suite_metering.settle(
+            period_start_ms=int(start), period_end_ms=int(end))}
+
+    @app.post("/api/v1/suite/metering/reconcile")
+    async def suite_metering_reconcile(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        service_id = str(body.get("service_id") or "") or None
+        return {"ok": True, **gw.suite_metering.reconcile(service_id=service_id)}
+
+    # ── secure channels: sessions, epochs, rotation, revocation ─────────────
+
+    @app.post("/api/v1/suite/channels/sessions")
+    async def suite_channel_open(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        ttl = int_or_none(body.get("ttl_ms"))
+        return {"ok": True, "session": gw.suite_channels.open_session(
+            body.get("channel_kind"), body.get("initiator_id"),
+            body.get("responder_id"),
+            ttl_ms=3600 * 1000 if ttl is None else int(ttl))}
+
+    @app.get("/api/v1/suite/channels/sessions")
+    async def suite_channel_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "sessions": gw.suite_channels.sessions(
+            limit=clamp_limit(request.query_params.get("limit"), 100, 500))}
+
+    @app.get("/api/v1/suite/channels/sessions/{channel_session_id}")
+    async def suite_channel_get(channel_session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "session": gw.suite_channels.get_session(channel_session_id)}
+
+    @app.post("/api/v1/suite/channels/sessions/{channel_session_id}/close")
+    async def suite_channel_close(channel_session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "session": gw.suite_channels.close_session(
+            channel_session_id, revoke=bool(body.get("revoke")))}
+
+    @app.post("/api/v1/suite/channels/sessions/{channel_session_id}/rotate")
+    async def suite_channel_rotate(channel_session_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "epoch": gw.suite_channels.rotate_epoch(channel_session_id)}
+
+    @app.post("/api/v1/suite/channels/sessions/{channel_session_id}/epochs/{epoch}/revoke")
+    async def suite_channel_revoke_epoch(channel_session_id: str, epoch: str,
+                                         request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        epoch_value: Any = int(epoch) if epoch.isdigit() else epoch
+        return {"ok": True, "epoch": gw.suite_channels.revoke_epoch(
+            channel_session_id, epoch_value)}
+
+    # ── integration adapters: Chat / Bot Studio / Mac Node ──────────────────
+
+    @app.get("/api/v1/suite/adapters")
+    async def suite_adapter_list(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "adapters": gw.suite_adapters.rows(),
+                "health": gw.suite_adapters.health_snapshot()}
+
+    @app.post("/api/v1/suite/adapters/{adapter_id}/state")
+    async def suite_adapter_state(adapter_id: str, request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        action = str(body.get("action") or "")
+        if action == "enable":
+            adapter = gw.suite_adapters.enable(adapter_id)
+        elif action == "disable":
+            adapter = gw.suite_adapters.disable(adapter_id)
+        elif action == "revoke":
+            adapter = gw.suite_adapters.revoke(adapter_id)
+        else:
+            raise bad_request("invalid_action", "action must be enable, disable or revoke")
+        return {"ok": True, "adapter": adapter}
+
+    @app.post("/api/v1/suite/adapters/probe")
+    async def suite_adapter_probe(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        adapter_id = str(body.get("adapter_id") or "")
+        if adapter_id:
+            return {"ok": True, "probed": [gw.suite_adapters.probe(adapter_id)]}
+        probed = []
+        for row in gw.suite_adapters.rows():
+            if row["status"] == "enabled" and gw.suite_adapters.probe_due(row["adapter_id"]):
+                probed.append(gw.suite_adapters.probe(row["adapter_id"]))
+        return {"ok": True, "probed": probed}
+
+    # ── signed service credentials (S8) ─────────────────────────────────────
+
+    @app.post("/api/v1/suite/credentials")
+    async def suite_credential_issue(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.suite_credentials.issue(body)}
+
+    @app.post("/api/v1/suite/credentials/{credential_id}/revoke")
+    async def suite_credential_revoke(credential_id: str,
+                                      request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "credential": gw.suite_credentials.revoke(credential_id)}
+
+    @app.post("/api/v1/suite/credentials/verify")
+    async def suite_credential_verify(request: Request) -> Dict[str, Any]:
+        """Signature, window, audience, revocation and service state. No auth:
+        possession of a valid credential is the claim, and this proves it."""
+        body = await json_body(request)
+        credential = body.get("credential") if isinstance(body.get("credential"), dict) else body
+        expected = str(body.get("audience") or "") if credential is not body else ""
+        return gw.suite_credentials.verify(credential, audience=expected or None)
+
+    @app.get("/api/v1/suite/credentials/public-key")
+    async def suite_credential_public_key() -> Dict[str, Any]:
+        return {"ok": True, "schema": "popopx.service.credential.v1",
+                "public_key": gw.suite_credentials.public_key}
+
+    # ── signed release updates ──────────────────────────────────────────────
+    # The memory resident half of `popopx-suite update` (docs/UPDATE_PROTOCOL.md).
+    # `status` never touches the network; `check` fetches, verifies the detached
+    # Ed25519 signature and reports, still without changing anything; `apply`
+    # spawns the detached transaction process and answers 202 so the request
+    # survives the restart it is asking for.
+
+    @app.get("/api/v1/admin/update/status")
+    async def update_status(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return gw.updater.status()
+
+    @app.post("/api/v1/admin/update/check")
+    async def update_check(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        result = await asyncio.to_thread(gw.updater.check, "manual")
+        return {"ok": True, "check": result}
+
+    @app.post("/api/v1/admin/update/apply")
+    async def update_apply(request: Request) -> JSONResponse:
+        admin_required(request)
+        body = await json_body(request)
+        if body.get("confirm") is not True:
+            raise bad_request(
+                "confirmation_required",
+                'send {"confirm": true}; the update restarts the gateway and '
+                "rolls back automatically if the new version fails /healthz",
+            )
+        started = gw.updater.start_apply(trigger="manual")
+        return JSONResponse(started, status_code=202)
+
+    # ── Business Commerce & Workflow ────────────────────────────────────────
+    # Customer doors authenticate with the pairwise session token minted by
+    # `/connect/redeem`; the gateway never sees a phone number, email or global
+    # user id, and every query is scoped by that pairwise id plus an active
+    # consent. Admin doors stay behind `admin_required` and drive the console
+    # wizard, catalog, orders, after-sales, AI tasks and the sandbox.
+
+    def business_session(request: Request) -> "Tuple[str, Dict[str, Any]]":
+        pairwise = str(request.headers.get("X-Business-Pairwise") or "").strip()
+        session = str(request.headers.get("X-Business-Session") or "").strip()
+        if not pairwise or not session:
+            raise GatewayError(
+                401, "business_session_required",
+                "send X-Business-Pairwise and X-Business-Session from /connect/redeem")
+        if not gw.business.merchants.verify_session(pairwise, session):
+            raise GatewayError(
+                401, "business_session_invalid",
+                "the pairwise session is revoked or does not belong to this connection")
+        hint = str(request.headers.get("X-Business-Merchant") or "").strip()
+        merchant = gw.business.merchants.merchant_for_pairwise(pairwise, hint or None)
+        return pairwise, merchant
+
+    def business_order_owned(pairwise: str, order_id: str) -> Dict[str, Any]:
+        order = gw.business.commerce.get_order(order_id)
+        if order["pairwise_connection_id"] != pairwise:
+            raise GatewayError(403, "order_not_yours",
+                               "order %r does not belong to this connection" % order_id)
+        return order
+
+    @app.post("/api/v1/business/connect/redeem")
+    async def business_connect_redeem(request: Request) -> Dict[str, Any]:
+        body = await json_body(request)
+        redeemed = gw.business.merchants.redeem(
+            str(body.get("token") or ""), str(body.get("client_nonce") or ""))
+        return {"ok": True, **redeemed}
+
+    @app.get("/api/v1/business/merchant")
+    async def business_merchant(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        return {"ok": True, "merchant": merchant,
+                "card": gw.business.merchants.identity_card(merchant["merchant_id"]),
+                "pairwise_connection_id": pairwise}
+
+    @app.get("/api/v1/business/catalog")
+    async def business_catalog(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        return {"ok": True, **gw.business.video.catalog_feed(
+            pairwise, merchant["merchant_id"])}
+
+    @app.get("/api/v1/business/videos/{video_id}")
+    async def business_video(request: Request, video_id: str) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        return {"ok": True, **gw.business.video.open_video(
+            pairwise, video_id, merchant_id=merchant["merchant_id"])}
+
+    @app.post("/api/v1/business/cart")
+    async def business_cart(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        cart = gw.business.commerce.put_cart(
+            pairwise, body.get("items"), merchant_id=merchant["merchant_id"])
+        return {"ok": True, "cart": cart}
+
+    @app.post("/api/v1/business/orders")
+    async def business_order_place(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        order = gw.business.commerce.place_order(
+            pairwise, cart_id=str(body.get("cart_id") or ""),
+            merchant_id=merchant["merchant_id"],
+            delivery_address=body.get("delivery_address"),
+            vault=gw.business.vault)
+        return {"ok": True, "order": order,
+                "card": gw.business.commerce.order_card(order)}
+
+    @app.get("/api/v1/business/orders")
+    async def business_orders(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        orders = gw.business.commerce.orders_for_pairwise(pairwise)
+        return {"ok": True, "orders": orders,
+                "cards": [gw.business.commerce.order_card(order) for order in orders]}
+
+    @app.post("/api/v1/business/orders/confirm")
+    async def business_order_confirm(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        order = business_order_owned(pairwise, str(body.get("order_id") or ""))
+        confirmed = gw.business.commerce.confirm_order(order["order_id"], pairwise)
+        return {"ok": True, "order": confirmed,
+                "card": gw.business.commerce.order_card(confirmed)}
+
+    @app.post("/api/v1/business/orders/cancel")
+    async def business_order_cancel(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        order = business_order_owned(pairwise, str(body.get("order_id") or ""))
+        cancelled = gw.business.commerce.transition_order(
+            order["order_id"], "cancelled", actor="customer")
+        return {"ok": True, "order": cancelled,
+                "card": gw.business.commerce.order_card(cancelled)}
+
+    @app.get("/api/v1/business/bookings/slots")
+    async def business_booking_slots(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        item_id = str(request.query_params.get("item_id") or "").strip()
+        return {"ok": True, **gw.business.workflows.slot_cards(
+            pairwise, merchant_id=merchant["merchant_id"],
+            item_id=item_id or None)}
+
+    @app.post("/api/v1/business/bookings")
+    async def business_book(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        booking = gw.business.workflows.book(
+            pairwise, str(body.get("slot_id") or ""),
+            merchant_id=merchant["merchant_id"])
+        return {"ok": True, "booking": booking,
+                "card": gw.business.workflows.workflow_card(booking)}
+
+    @app.post("/api/v1/business/bookings/cancel")
+    async def business_booking_cancel(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        cancelled = gw.business.workflows.cancel(
+            str(body.get("workflow_id") or ""), pairwise)
+        return {"ok": True, "booking": cancelled,
+                "card": gw.business.workflows.workflow_card(cancelled)}
+
+    @app.post("/api/v1/business/bookings/reschedule")
+    async def business_booking_reschedule(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        moved = gw.business.workflows.reschedule(
+            str(body.get("workflow_id") or ""), pairwise,
+            str(body.get("slot_id") or ""))
+        return {"ok": True, "booking": moved,
+                "card": gw.business.workflows.workflow_card(moved)}
+
+    @app.post("/api/v1/business/quotes")
+    async def business_quote(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        quote = gw.business.workflows.create_quote(
+            pairwise, str(body.get("item_id") or ""),
+            note=str(body.get("note") or ""), merchant_id=merchant["merchant_id"])
+        return {"ok": True, "quote": quote,
+                "card": gw.business.workflows.workflow_card(quote)}
+
+    @app.post("/api/v1/business/quotes/decide")
+    async def business_quote_decide(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        decided = gw.business.workflows.decide(
+            str(body.get("workflow_id") or ""), pairwise,
+            approve=bool(body.get("approve")), note=str(body.get("note") or ""))
+        return {"ok": True, "workflow": decided,
+                "card": gw.business.workflows.workflow_card(decided)}
+
+    @app.get("/api/v1/business/workflows")
+    async def business_workflows(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        return {"ok": True, "workflows":
+                gw.business.workflows.workflows_for_pairwise(pairwise)}
+
+    @app.post("/api/v1/business/files")
+    async def business_file_submit(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        body = await json_body(request)
+        submitted = gw.business.workflows.submit_file(
+            pairwise, filename=str(body.get("filename") or ""),
+            digest=str(body.get("digest") or ""),
+            size_bytes=body.get("size_bytes"),
+            xftp_path=str(body.get("xftp_path") or ""),
+            order_id=str(body.get("order_id") or ""),
+            workflow_id=str(body.get("workflow_id") or ""))
+        return {"ok": True, **submitted}
+
+    @app.get("/api/v1/business/after-sales")
+    async def business_after_sales_list(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        tickets = gw.business.service_management.my_tickets(pairwise)
+        return {"ok": True, "tickets": tickets}
+
+    @app.post("/api/v1/business/after-sales")
+    async def business_after_sales_open(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        ticket = gw.business.service_management.create_ticket(
+            pairwise, kind=str(body.get("kind") or ""),
+            reason=str(body.get("reason") or ""),
+            order_id=str(body.get("order_id") or ""),
+            merchant_id=merchant["merchant_id"])
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.post("/api/v1/business/after-sales/cancel")
+    async def business_after_sales_cancel(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        ticket = gw.business.service_management.cancel_ticket(
+            str(body.get("ticket_id") or ""), pairwise)
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.get("/api/v1/business/after-sales/progress")
+    async def business_after_sales_progress(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        ticket = gw.business.service_management.ticket_for_pairwise(
+            str(request.query_params.get("ticket_id") or ""), pairwise)
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.post("/api/v1/business/ai/support")
+    async def business_ai_support(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.ai.support(
+            pairwise, str(body.get("message") or ""),
+            merchant_id=merchant["merchant_id"])}
+
+    @app.get("/api/v1/business/ai/task")
+    async def business_ai_task(request: Request) -> Dict[str, Any]:
+        pairwise, merchant = business_session(request)
+        task = gw.business.ai.task_for_pairwise(
+            str(request.query_params.get("task_id") or ""), pairwise)
+        return {"ok": True, "task": task,
+                "card": gw.business.ai.task_card(merchant, task)}
+
+    @app.get("/api/v1/business/mine")
+    async def business_mine(request: Request) -> Dict[str, Any]:
+        pairwise, _merchant = business_session(request)
+        return {"ok": True, **gw.business.my_services(pairwise)}
+
+    @app.post("/api/v1/business/connect/disconnect")
+    async def business_connect_disconnect(request: Request) -> Dict[str, Any]:
+        # Deliberately not `business_session`: a retry after the first
+        # disconnect must still authenticate, or the client could never read
+        # its own receipt. The resolver accepts an already-revoked row, a
+        # forged token is a 401, and a token issued for another pair is a 403
+        # before any mutation — the handler only ever acts on the token's pair.
+        pairwise = str(request.headers.get("X-Business-Pairwise") or "").strip()
+        session = str(request.headers.get("X-Business-Session") or "").strip()
+        if not pairwise or not session:
+            raise GatewayError(
+                401, "business_session_required",
+                "send X-Business-Pairwise and X-Business-Session from /connect/redeem")
+        body = await json_body(request)
+        reason = body.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise GatewayError(400, "invalid_disconnect_reason",
+                               "reason must be a string")
+        gw.business.merchants.resolve_session(pairwise, session)
+        receipt = gw.business.disconnect_connection(pairwise,
+                                                    reason=str(reason or ""))
+        return {"ok": True, **receipt}
+
+    @app.post("/api/v1/business/erp/inbound/{merchant_id}")
+    async def business_erp_inbound(merchant_id: str, request: Request) -> Dict[str, Any]:
+        try:
+            raw = await read_bounded(request, BODY_LIMIT_WEBHOOK)
+        except BodyTooLarge:
+            raise GatewayError(413, "body_too_large",
+                               "an ERP callback may not exceed %d bytes"
+                               % BODY_LIMIT_WEBHOOK) from None
+        signature = str(request.headers.get("X-Popopx-Signature") or "")
+        return {"ok": True, **gw.business.erp.handle_inbound(
+            merchant_id, raw, signature)}
+
+    # ── Business admin: wizard, catalog, orders, ERP, sandbox ──────────────
+
+    @app.get("/api/v1/admin/business/overview")
+    async def business_admin_overview(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.overview()}
+
+    @app.get("/api/v1/admin/business/onboarding")
+    async def business_admin_onboarding(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.onboarding_status()}
+
+    @app.post("/api/v1/admin/business/merchants")
+    async def business_admin_merchant_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True,
+                "merchant": gw.business.create_merchant(body)}
+
+    @app.get("/api/v1/admin/business/merchants")
+    async def business_admin_merchants(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        industry = str(request.query_params.get("industry") or "").strip()
+        merchants = gw.business.merchants.list(industry=industry or None)
+        return {"ok": True, "merchants": merchants}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}")
+    async def business_admin_merchant(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        merchant = gw.business.merchants.get(merchant_id)
+        return {"ok": True, "merchant": merchant,
+                "card": gw.business.merchants.identity_card(merchant["merchant_id"])}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/complete")
+    async def business_admin_merchant_complete(request: Request,
+                                               merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        gateway = body.get("gateway", None)
+        if gateway is None:
+            gateway = request.query_params.get("gateway")
+        if gateway is None and gw.business.merchants.gateway_base_url is None:
+            # No configured base anywhere: publish the origin this caller
+            # reached the gateway on, normalized. An operator who switched the
+            # parameter off ("") lands here with gateway="" and stays off.
+            gateway = request_origin(str(request.url))
+        return {"ok": True, **gw.business.complete_merchant(merchant_id,
+                                                            gateway=gateway)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/update")
+    async def business_admin_merchant_update(request: Request,
+                                             merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        fields = {key: body[key] for key in
+                  ("display_name", "description", "routing_mode", "availability",
+                   "welcome_message") if key in body}
+        return {"ok": True, "merchant": gw.business.merchants.update(
+            merchant_id, **fields)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/templates")
+    async def business_admin_merchant_template(request: Request,
+                                               merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        industry = str(body.get("industry") or "").strip() or None
+        return {"ok": True, **gw.business.merchants.apply_template(
+            merchant_id, industry)}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/catalog")
+    async def business_admin_catalog(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "items": gw.business.commerce.list_items(
+            merchant_id, limit=500)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/catalog")
+    async def business_admin_catalog_create(request: Request,
+                                            merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "item": gw.business.commerce.create_item(
+            merchant_id, body)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/catalog/sync")
+    async def business_admin_catalog_sync(request: Request,
+                                          merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.commerce.sync_items(
+            merchant_id, body.get("items"))}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/catalog/{item_id}")
+    async def business_admin_catalog_update(request: Request, merchant_id: str,
+                                            item_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "item": gw.business.commerce.update_item(
+            merchant_id, item_id, body)}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/videos")
+    async def business_admin_videos(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "videos": gw.business.video.list_videos(
+            merchant_id, limit=500)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/videos")
+    async def business_admin_video_create(request: Request,
+                                          merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "video": gw.business.video.create(merchant_id, body)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/videos/{video_id}")
+    async def business_admin_video_update(request: Request, merchant_id: str,
+                                          video_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "video": gw.business.video.update(
+            merchant_id, video_id, body)}
+
+    @app.get("/api/v1/admin/business/orders")
+    async def business_admin_orders(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        merchant_id = str(request.query_params.get("merchant_id") or "").strip()
+        state = str(request.query_params.get("state") or "").strip()
+        return {"ok": True, "orders": gw.business.commerce.list_orders(
+            merchant_id=merchant_id or None, state=state or None, limit=500)}
+
+    @app.post("/api/v1/admin/business/orders/{order_id}/transition")
+    async def business_admin_order_transition(request: Request,
+                                              order_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        order = gw.business.commerce.transition_order(
+            order_id, str(body.get("state") or ""), actor="merchant",
+            detail=body.get("detail") if isinstance(body.get("detail"), dict) else None)
+        return {"ok": True, "order": order,
+                "card": gw.business.commerce.order_card(order)}
+
+    @app.post("/api/v1/admin/business/orders/{order_id}/external")
+    async def business_admin_order_external(request: Request,
+                                            order_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        order = gw.business.commerce.set_external_order(
+            order_id, str(body.get("external_order_id") or ""))
+        return {"ok": True, "order": order}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/erp")
+    async def business_admin_erp_configure(request: Request,
+                                           merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.erp.configure(
+            merchant_id, webhook_url=str(body.get("webhook_url") or ""),
+            enabled=bool(body.get("enabled", True)))}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/erp/flush")
+    async def business_admin_erp_flush(request: Request,
+                                       merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.erp.flush(
+            gw.business.merchants.get(merchant_id)["merchant_id"])}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/deliveries")
+    async def business_admin_deliveries(request: Request,
+                                        merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        merchant = gw.business.merchants.get(merchant_id)
+        return {"ok": True, "deliveries": gw.business.erp.list_deliveries(
+            merchant_id=merchant["merchant_id"],
+            direction=str(request.query_params.get("direction") or "") or None,
+            status=str(request.query_params.get("status") or "") or None,
+            limit=500)}
+
+    @app.get("/api/v1/admin/business/merchants/{merchant_id}/after-sales")
+    async def business_admin_tickets(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        merchant = gw.business.merchants.get(merchant_id)
+        return {"ok": True, "tickets": gw.business.service_management.list_tickets(
+            merchant_id=merchant["merchant_id"],
+            state=str(request.query_params.get("state") or "") or None,
+            limit=500)}
+
+    @app.post("/api/v1/admin/business/after-sales/{ticket_id}/update")
+    async def business_admin_ticket_update(request: Request,
+                                           ticket_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        resolution = body.get("resolution")
+        ticket = gw.business.service_management.update_ticket(
+            ticket_id, str(body.get("state") or ""),
+            resolution=resolution if isinstance(resolution, dict) else None)
+        merchant = gw.business.merchants.get(ticket["merchant_id"])
+        return {"ok": True, "ticket": ticket,
+                "card": gw.business.service_management.ticket_card(merchant, ticket)}
+
+    @app.post("/api/v1/admin/business/after-sales/{ticket_id}/refund")
+    async def business_admin_refund_complete(request: Request,
+                                             ticket_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        ticket = gw.business.service_management.get_ticket(ticket_id)
+        if not ticket["order_id"]:
+            raise bad_request("ticket_has_no_order",
+                              "a refund completion needs a ticket bound to an order")
+        return {"ok": True, **gw.business.service_management.complete_refund(
+            ticket["order_id"])}
+
+    @app.get("/api/v1/admin/business/ai/tasks")
+    async def business_admin_ai_tasks(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        merchant_id = str(request.query_params.get("merchant_id") or "").strip()
+        state = str(request.query_params.get("state") or "").strip()
+        return {"ok": True, "tasks": gw.business.ai.list_tasks(
+            merchant_id=merchant_id or None, state=state or None, limit=500)}
+
+    @app.post("/api/v1/admin/business/ai/tasks/{task_id}/approve")
+    async def business_admin_ai_approve(request: Request,
+                                        task_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        task = gw.business.ai.approve_task(task_id)
+        merchant = gw.business.merchants.get(task["merchant_id"])
+        return {"ok": True, "task": task,
+                "card": gw.business.ai.task_card(merchant, task)}
+
+    @app.post("/api/v1/admin/business/ai/tasks/{task_id}/complete")
+    async def business_admin_ai_complete(request: Request,
+                                         task_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        result = body.get("result")
+        task = gw.business.ai.complete_task(
+            task_id, ok=bool(body.get("ok", True)),
+            result=result if isinstance(result, dict) else {})
+        merchant = gw.business.merchants.get(task["merchant_id"])
+        return {"ok": True, "task": task,
+                "card": gw.business.ai.task_card(merchant, task)}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/kb")
+    async def business_admin_kb(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, "doc": gw.business.ai.add_kb(
+            merchant_id, title=str(body.get("title") or ""),
+            body=str(body.get("body") or ""))}
+
+    @app.post("/api/v1/admin/business/merchants/{merchant_id}/slots")
+    async def business_admin_slots(request: Request, merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.workflows.publish_slots(
+            merchant_id, body.get("slots"))}
+
+    @app.get("/api/v1/admin/business/sandbox/{merchant_id}/start")
+    async def business_admin_sandbox_start(request: Request,
+                                           merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, **gw.business.sandbox_start(merchant_id)}
+
+    @app.post("/api/v1/admin/business/sandbox/{merchant_id}/step")
+    async def business_admin_sandbox_step(request: Request,
+                                          merchant_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        return {"ok": True, **gw.business.sandbox_step(
+            merchant_id, str(body.get("step") or ""),
+            pairwise_connection_id=str(body.get("pairwise_connection_id") or ""),
+            item_id=str(body.get("item_id") or ""),
+            slot_id=str(body.get("slot_id") or ""),
+            message=str(body.get("message") or ""))}
+
+    # ── chat automation admin: connect cards, auto-reply, broadcast ─────────
+
+    @app.post("/api/v1/admin/business/connect-card")
+    async def business_admin_connect_card(request: Request) -> Dict[str, Any]:
+        """Mint a connect card for one follower and push it into their chat.
+
+        The mint is bound to the contact (`biz_connect_contacts`) *before* the
+        frame leaves, because the redeem handshake never sees a chat contact;
+        the token itself is not echoed — it lives only inside the URI the
+        follower was just sent, matching the wizard's shown-once rule.
+        ``open_url`` actions reject non-http(s) targets on the phone, so the
+        URI travels as plain text, the same way the quickstart hands it out.
+        """
+        admin_required(request)
+        body = await json_body(request)
+        merchant_id = str(body.get("merchant_id") or "").strip()
+        try:
+            contact_id = int(body.get("contact_id"))
+        except (TypeError, ValueError):
+            raise bad_request("contact_id_invalid", "contact_id must be an integer") from None
+        merchant = gw.business.merchants.get(merchant_id)
+        issued = gw.business.merchants.issue_connection_token(merchant_id)
+        uri = gw.business.merchants.connection_uri(
+            issued["token"], merchant=merchant, merchant_id=merchant_id)
+        gw.notify.record_issued(issued["token_id"], merchant_id, contact_id)
+        text = ("来自「%s」的服务连接卡片：在 POPOPX Chat 中打开下面的连接地址，"
+                "即可浏览商城、预约并接收订单通知。\n%s"
+                % (merchant["display_name"], uri))
+        delivered, queued = await gw.eco.send_frame_outcome(contact_id, text)
+        return {"ok": True, "token_id": issued["token_id"],
+                "token_prefix": issued["token_prefix"], "contact_id": contact_id,
+                "delivered": delivered, "queued": queued,
+                "card": gw.business.merchants.identity_card(merchant_id)}
+
+    @app.get("/api/v1/admin/auto-reply")
+    async def auto_reply_status(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        return {"ok": True, "enabled": gw.auto_reply.enabled(),
+                "rules": gw.auto_reply.rules()}
+
+    @app.post("/api/v1/admin/auto-reply")
+    async def auto_reply_update(request: Request) -> Dict[str, Any]:
+        """Toggle and/or replace the keyword table (the console's editor)."""
+        admin_required(request)
+        body = await json_body(request)
+        if "enabled" in body:
+            gw.auto_reply.set_enabled(bool(body.get("enabled")))
+        if "rules" in body:
+            try:
+                gw.auto_reply.replace(body.get("rules"))
+            except auto_reply_engine.AutoReplyError as exc:
+                raise bad_request(exc.code, str(exc)) from exc
+        return {"ok": True, "enabled": gw.auto_reply.enabled(),
+                "rules": gw.auto_reply.rules()}
+
+    @app.get("/api/v1/admin/notify/events")
+    async def notify_events(request: Request) -> Dict[str, Any]:
+        """Recent follower pushes and their delivery outcomes, newest first.
+
+        `detail_json` stays here: it carries the pairwise id, which is the
+        customer's pseudonymous identity and has no business in a console
+        table.
+        """
+        admin_required(request)
+        try:
+            limit = int(request.query_params.get("limit") or 100)
+        except ValueError:
+            raise bad_request("limit_invalid", "limit must be an integer") from None
+        rows = gw.db.query(
+            "SELECT event_key, kind, merchant_id, subject_id, contact_id, status,"
+            " created_at_ms FROM notify_events"
+            " ORDER BY created_at_ms DESC, event_key LIMIT ?",
+            (max(1, min(limit, 500)),))
+        counts = {str(row["status"]): int(row["n"]) for row in gw.db.query(
+            "SELECT status, COUNT(*) AS n FROM notify_events GROUP BY status")}
+        return {"ok": True,
+                "counts": counts,
+                "events": [{"event_key": str(row["event_key"]),
+                            "kind": str(row["kind"]),
+                            "merchant_id": str(row["merchant_id"]),
+                            "subject_id": str(row["subject_id"]),
+                            "contact_id": int(row["contact_id"] or 0),
+                            "status": str(row["status"]),
+                            "created_at_ms": int(row["created_at_ms"])}
+                           for row in rows]}
+
+    @app.get("/api/v1/admin/broadcast")
+    async def broadcast_campaigns(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        # Snapshots, not bare rows: the console table shows delivery counts,
+        # and those come from the per-contact rows (never from `total`).
+        return {"ok": True, "campaigns": [
+            gw.broadcast.snapshot(str(row["campaign_id"]))
+            for row in gw.broadcast.campaigns()]}
+
+    @app.post("/api/v1/admin/broadcast")
+    async def broadcast_create(request: Request) -> Dict[str, Any]:
+        admin_required(request)
+        body = await json_body(request)
+        card_json = ""
+        card_merchant = str(body.get("merchant_id") or "").strip()
+        card_kind = str(body.get("card_type") or "").strip()
+        subject_id = str(body.get("subject_id") or body.get("video_id")
+                         or body.get("item_id") or "").strip()
+        if card_kind or subject_id:
+            if card_kind in ("video", "video_content"):
+                video = gw.business.video.get(subject_id)
+                card_merchant = card_merchant or video["merchant_id"]
+                merchant = gw.business.merchants.get(card_merchant)
+                if video["merchant_id"] != merchant["merchant_id"]:
+                    raise GatewayError(
+                        403, "card_belongs_to_another_merchant",
+                        "video %r does not belong to %r" % (subject_id, card_merchant))
+                if video["listing_state"] != "listed":
+                    raise GatewayError(409, "video_not_listed",
+                                       "video %r is not listed" % subject_id)
+                card = gw.business.video.video_card(merchant, video)
+            elif card_kind in ("product", "catalog_item"):
+                item = gw.business.commerce.get_item(subject_id)
+                card_merchant = card_merchant or item["merchant_id"]
+                merchant = gw.business.merchants.get(card_merchant)
+                if item["merchant_id"] != merchant["merchant_id"]:
+                    raise GatewayError(
+                        403, "card_belongs_to_another_merchant",
+                        "item %r does not belong to %r" % (subject_id, card_merchant))
+                if item["listing_state"] != "listed":
+                    raise GatewayError(409, "item_not_listed",
+                                       "item %r is not listed" % subject_id)
+                card = gw.business.commerce.item_card(merchant, item)
+            else:
+                raise bad_request("invalid_card_type",
+                                  "card_type must be video or product")
+            card_merchant = merchant["merchant_id"]
+            card_json = json.dumps(card, ensure_ascii=False, sort_keys=True,
+                                   separators=(",", ":"))
+        try:
+            campaign = gw.broadcast.create(
+                str(body.get("title") or ""),
+                str(body.get("body_text") or ""),
+                audience_tags=body.get("audience_tags")
+                if isinstance(body.get("audience_tags"), list) else None,
+                rate_per_minute=body.get("rate_per_minute", 30),
+                contact_ids=body.get("contact_ids")
+                if isinstance(body.get("contact_ids"), list) else None,
+                merchant_id=card_merchant,
+                card_json=card_json,
+            )
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+        return {"ok": True, "campaign": campaign}
+
+    @app.get("/api/v1/admin/broadcast/{campaign_id}")
+    async def broadcast_detail(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.snapshot(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise not_found(exc.code, str(exc)) from exc
+
+    @app.post("/api/v1/admin/broadcast/{campaign_id}/pause")
+    async def broadcast_pause(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.pause(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+
+    @app.post("/api/v1/admin/broadcast/{campaign_id}/resume")
+    async def broadcast_resume(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.resume(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+
+    @app.post("/api/v1/admin/broadcast/{campaign_id}/cancel")
+    async def broadcast_cancel(request: Request, campaign_id: str) -> Dict[str, Any]:
+        admin_required(request)
+        try:
+            return {"ok": True, "campaign": gw.broadcast.cancel(campaign_id)}
+        except broadcast_engine.BroadcastError as exc:
+            raise bad_request(exc.code, str(exc)) from exc
+
+    # ── setup-mode remnants ─────────────────────────────────────────────────
+    # The wizard itself lives in `app.setup_app`, served only while the
+    # deployment is unconfigured. A configured gateway keeps the three shapes
+    # answering so an old tab or bookmark gets an honest result instead of a
+    # credential error: the page redirects to the console, status says
+    # initialized, and apply is the permanent lock.
+    @app.get("/setup")
+    async def setup_page() -> Any:
+        """A configured deployment has no wizard; send the browser to the console."""
+        return RedirectResponse("/", status_code=302)
+
+    @app.get("/api/v1/setup/status")
+    async def setup_status() -> Dict[str, Any]:
+        """One honest answer: this deployment finished setup already."""
+        return {"ok": True, "setup_mode": False, "initialized": True,
+                "version": app.version}
+
+    @app.post("/api/v1/setup/apply")
+    async def setup_apply() -> Any:
+        """Permanently locked: rewriting .env under running state is not a repair."""
+        return JSONResponse(
+            {"ok": False, "error": "setup_already_completed",
+             "detail": "this deployment is already initialized; the setup wizard "
+                       "is a first-boot surface only"},
+            status_code=403,
+        )
+
     # The last thing that happens to the route table is the check on it, so every
     # launch path — `uvicorn app.main:create_app`, `python -m app.main`, a test
     # client built straight on this function — refuses an unguarded endpoint. The
@@ -5630,26 +8361,113 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
 # ─────────────────────────────────────────────────────────────────────────────
 
 #: The only routes that answer without `X-Admin-Token`, and why each is allowed to:
-#: `/healthz` carries no data, `/` is the static console shell, `/h5` and
+#: `/healthz` carries no data, `/health/live` and `/health/ready` are the
+#: launcher/load-balancer probes (live: process answers; ready: SQLite answers and
+#: the schema version matches — both fail closed without touching credentials),
+#: `/` is the static console shell, `/h5` and
 #: `/api/v1/verifyH5Auth` authenticate the caller with the per-follower H5 HMAC,
 #: `/api/v1/workflows/trigger` authenticates with a scoped workflow token that
 #: an operator mints and can revoke, the two `GET /api/catalog/services…`
 #: routes are the read-only directory the open-catalog brief publishes on
-#: purpose (registration stays admin + loopback), and the two connector webhooks
+#: purpose (registration stays admin + loopback), the two connector webhooks
 #: authenticate with an HMAC over the exact request body — the payment provider
-#: and Shopify/WooCommerce hold only the webhook secret, never an admin token.
-#: Anything added here is a decision to publish, so it is written out.
+#: and Shopify/WooCommerce hold only the webhook secret, never an admin token —
+#: and the store surface is public by design: quotes and orders authenticate
+#: with a merchant-signed quote plus a one-shot approval token bound to the
+#: anonymous `pairwise_uid`, deliveries are pulled by that same uid, the
+#: payment callback carries the provider HMAC, the MCP endpoint carries only
+#: the tools above, and the directory ingests self-signed manifests and lists
+#: public summaries. The booking extras keep the same shape: slot availability
+#: is public pricing, a reschedule/cancel/pay-gift-card call is authorized by
+#: the order's own pairwise_uid, a claim is authorized by the one-time claim
+#: secret, card reads and one-shot notifications are keyed by that same
+#: anonymous uid. Anything added here is a decision to publish, so it is
+#: written out.
 PUBLIC_ROUTE_KEYS = frozenset(
     {
         ("GET", "/healthz"),
+        ("GET", "/health/live"),
+        ("GET", "/health/ready"),
         ("GET", "/"),
         ("GET", "/h5/{article_id}"),
+        ("GET", "/h5/video/{video_id}"),
         ("POST", "/api/v1/verifyH5Auth"),
         ("POST", "/api/v1/workflows/trigger"),
         ("GET", "/api/catalog/services"),
         ("GET", "/api/catalog/services/{service_id}"),
         ("POST", "/api/v1/connectors/payment/webhook"),
         ("POST", "/api/v1/connectors/commerce/webhook"),
+        ("GET", "/api/v1/store/catalog"),
+        ("GET", "/api/v1/store/identity"),
+        ("GET", "/api/v1/store/manifest"),
+        ("POST", "/api/v1/store/quote"),
+        ("POST", "/api/v1/store/orders"),
+        ("GET", "/api/v1/store/orders/{order_id}"),
+        ("GET", "/api/v1/store/orders/{order_id}/delivery"),
+        ("POST", "/api/v1/store/orders/{order_id}/address"),
+        ("GET", "/api/v1/store/catalog/{product_id}/slots"),
+        ("POST", "/api/v1/store/gift-cards/claim"),
+        ("GET", "/api/v1/store/gift-cards/{card_id}"),
+        ("POST", "/api/v1/store/orders/{order_id}/reschedule"),
+        ("POST", "/api/v1/store/orders/{order_id}/cancel"),
+        ("POST", "/api/v1/store/orders/{order_id}/pay-gift-card"),
+        ("GET", "/api/v1/store/notifications"),
+        ("POST", "/api/v1/store/payment/callback"),
+        ("POST", "/api/v1/store/mcp"),
+        ("GET", "/api/v1/directory/stores"),
+        ("GET", "/api/v1/directory/stores/{store_id}"),
+        ("POST", "/api/v1/directory/stores"),
+        # Service Suite 2.0 public doors: marketplace reads and
+        # signature-authenticated wires. All writes stay behind the admin token.
+        ("GET", "/api/v1/suite/identity/services/{service_id}"),
+        ("GET", "/api/v1/suite/directory"),
+        ("GET", "/api/v1/suite/plans"),
+        ("POST", "/api/v1/suite/subscriptions"),
+        ("POST", "/api/v1/suite/webhooks/payment"),
+        ("POST", "/api/v1/suite/entitlements/verify"),
+        ("POST", "/api/v1/suite/credentials/verify"),
+        ("GET", "/api/v1/suite/credentials/public-key"),
+        # Business Commerce & Workflow customer doors: redeem exchanges a
+        # scanned channel token for a pairwise session; every other path is
+        # authenticated by that session plus an active per-merchant consent,
+        # and scoped by the pairwise id so no global customer identity exists.
+        ("POST", "/api/v1/business/connect/redeem"),
+        ("POST", "/api/v1/business/connect/disconnect"),
+        ("GET", "/api/v1/business/merchant"),
+        ("GET", "/api/v1/business/catalog"),
+        ("GET", "/api/v1/business/videos/{video_id}"),
+        ("POST", "/api/v1/business/cart"),
+        ("POST", "/api/v1/business/orders"),
+        ("GET", "/api/v1/business/orders"),
+        ("POST", "/api/v1/business/orders/confirm"),
+        ("POST", "/api/v1/business/orders/cancel"),
+        ("GET", "/api/v1/business/bookings/slots"),
+        ("POST", "/api/v1/business/bookings"),
+        ("POST", "/api/v1/business/bookings/cancel"),
+        ("POST", "/api/v1/business/bookings/reschedule"),
+        ("POST", "/api/v1/business/quotes"),
+        ("POST", "/api/v1/business/quotes/decide"),
+        ("GET", "/api/v1/business/workflows"),
+        ("POST", "/api/v1/business/files"),
+        ("GET", "/api/v1/business/after-sales"),
+        ("POST", "/api/v1/business/after-sales"),
+        ("POST", "/api/v1/business/after-sales/cancel"),
+        ("GET", "/api/v1/business/after-sales/progress"),
+        ("POST", "/api/v1/business/ai/support"),
+        ("GET", "/api/v1/business/ai/task"),
+        ("GET", "/api/v1/business/mine"),
+        # The ERP callbacks authenticate with the per-merchant HMAC signature, not
+        # a bearer token; a forged signature is a 401 in the handler.
+        ("POST", "/api/v1/business/erp/inbound/{merchant_id}"),
+        # The setup remnants: a configured deployment answers the wizard page
+        # with a redirect, status with a constant body and apply with 403 —
+        # none of them reads or writes anything, so an old /setup tab or
+        # bookmark keeps answering honestly without a credential it could
+        # never hold. The live wizard (unconfigured boot) is `app.setup_app`,
+        # which is not this route table at all.
+        ("GET", "/setup"),
+        ("GET", "/api/v1/setup/status"),
+        ("POST", "/api/v1/setup/apply"),
     }
 )
 
@@ -5877,7 +8695,9 @@ def plugin_route_paths() -> Dict[str, List[str]]:
 #: the follower's phone renders the signed page. They belong to the console's `LINKS`
 #: table rather than its `API` table, and the check below requires the two lists to
 #: agree — an exemption list that can only be widened is not a check.
-CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /h5/{article_id}")
+CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /setup",
+                                            "GET /h5/{article_id}",
+                                            "GET /h5/video/{video_id}")
 
 #: Two decorators, one handler: the alert list is registered at both
 #: `/api/v1/plugins/alerts` and `/api/v1/plugins/alerts/` (see
@@ -5889,6 +8709,14 @@ CONSOLE_NAVIGATION_ONLY: Tuple[str, ...] = ("GET /", "GET /h5/{article_id}")
 CONSOLE_ROUTE_ALIASES: Dict[str, str] = {
     "GET /api/v1/plugins/alerts/": "GET /api/v1/plugins/alerts",
 }
+
+#: Routes the console is deliberately *not* meant to call. Both health probes are
+#: machine surfaces — Docker health checks and load balancers call them — while the
+#: console already renders the same underlying state from `GET /healthz`. Naming
+#: them here keeps `every_registered_route_is_reachable_from_the_console` meaningful
+#: (it still demands a panel for every operator-facing route) without inventing
+#: console buttons for endpoints no operator is supposed to click.
+CONSOLE_MACHINE_ONLY: Tuple[str, ...] = ("GET /health/live", "GET /health/ready")
 
 
 def _console_block(source: str, name: str) -> str:
@@ -5976,6 +8804,8 @@ def console_drift_checks(source: str, server_routes: Sequence[str]) -> Dict[str,
     linked = set(console_link_sites(source))
     unreachable = set()
     for route in sorted(served - declared):
+        if route in CONSOLE_MACHINE_ONLY:
+            continue
         stands_for = CONSOLE_ROUTE_ALIASES.get(route)
         if stands_for is not None and stands_for in declared:
             continue
@@ -6303,6 +9133,12 @@ def self_test() -> List[str]:
     check("normalize_base_url_trims", normalize_base_url("https://a.test//") == "https://a.test")
     raises("normalize_base_url_rejects_ftp", ValueError, lambda: normalize_base_url("ftp://a.test"))
     raises("normalize_base_url_rejects_empty", ValueError, lambda: normalize_base_url("   "))
+    check("request_origin_keeps_scheme_host_and_port",
+          request_origin("https://suite.popopx.chat/api/v1/x?q=1") == "https://suite.popopx.chat"
+          and request_origin("http://127.0.0.1:8080/") == "http://127.0.0.1:8080")
+    check("request_origin_refuses_what_is_not_an_http_origin",
+          request_origin("suite.popopx.chat/x") == ""
+          and request_origin("ws://127.0.0.1:1/") == "" and request_origin("") == "")
 
     # A monotonic `ut` is the difference between an update and a dropped update.
     same = 1_700_000_000_000
@@ -6599,7 +9435,7 @@ def self_test() -> List[str]:
           ["every_console_link_is_used"] is False)
     check("the_drift_suite_notices_a_navigation_route_that_moved",
           console_drift_checks(
-              console_edited('home:    ["GET", "/"],', 'home:    ["GET", "/console"],'),
+              console_edited('home:     ["GET", "/"],', 'home:     ["GET", "/console"],'),
               served_routes)["console_navigation_routes_are_exactly_the_declared_ones"] is False)
     # `GET /api/v1/plugins/alerts/` is the same handler as `GET /api/v1/plugins/alerts`,
     # so the alias excuses it — but only while the route it stands for is reachable.
@@ -6709,6 +9545,19 @@ def self_test() -> List[str]:
     check("h5_shell_renders_two_paragraphs", shell.count("<p>") == 2)
     check("h5_shell_error_branch_names_the_reason", "expired" in _h5_shell("a1", "", "t", error="expired"))
     check("h5_shell_has_no_third_party_request", "http://" not in shell and "//cdn" not in shell and "<script" not in shell)
+    video_shell = _h5_video_shell("vid_1", "新视频", merchant_name="创作者",
+                                  duration_ms=90000, media_ref="vref_abc",
+                                  description="第一集", ticket_expires_at_ms=1700000000000)
+    check("h5_video_shell_shows_the_video_and_sealed_ref",
+          "vid_1" in video_shell and "vref_abc" in video_shell
+          and "1:30" in video_shell and "创作者" in video_shell)
+    check("h5_video_shell_error_branch_names_the_reason",
+          "video_locked" in _h5_video_shell("vid_1", "t", error="video_locked"))
+    check("h5_video_shell_escapes_its_title",
+          "&lt;b&gt;" in _h5_video_shell("vid_1", "<b>x</b>"))
+    check("h5_video_shell_has_no_third_party_request",
+          "http://" not in video_shell and "https://" not in video_shell
+          and "<script" not in video_shell)
 
     def payload_of(text: str) -> Dict[str, Any]:
         """The ECO JSON inside a frame, or a loud failure.
@@ -7251,9 +10100,13 @@ def self_test() -> List[str]:
         run(gw.router.on_event("contact_request", contact_request(5)))
         check("auto_accept_off_leaves_the_request_for_the_console", bridge.accepted == [])
         db.set_setting(SETTING_AUTO_ACCEPT, 1)
+        sent_before_accept = len(bridge.sent)
         run(gw.router.on_event("contact_request", contact_request(6)))
-        check("a_contact_request_is_accepted_then_handshaken",
-              bridge.accepted == [6] and payload_of(bridge.sent[-1][1]).get("t") == "sh")
+        accept_frames = [text for _cid, text in bridge.sent[sent_before_accept:]]
+        check("a_contact_request_is_accepted_then_handshaken_and_welcomed",
+              bridge.accepted == [6] and len(accept_frames) == 2
+              and payload_of(accept_frames[0]).get("t") == "sh"
+              and accept_frames[1] == auto_reply_engine.DEFAULT_WELCOME_TEXT)
         sent_before_event = len(bridge.sent)
         run(gw.router.on_event("contact_request", {"type": "contactRequest", "contactRequest": {}}))
         run(gw.router.on_event("msgReceived", {}))
@@ -7693,22 +10546,72 @@ def http_self_test() -> List[str]:
         missing_approval = client.post(
             "/api/v1/compute/allocate",
             json={"workspace_id": "http-ws-compute", "node_id": "http-node",
-                  "policy_id": "zero_retention", "capabilities": ["gpu"]},
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_1"},
             headers=headers,
         )
-        check("allocation_without_user_approval_is_refused_over_HTTP",
+        check("allocation_without_a_signed_approval_is_refused_over_HTTP",
               missing_approval.status_code == 403
               and missing_approval.json().get("error") == "approval_required")
+        old_approval = client.post(
+            "/api/v1/compute/allocate",
+            json={"workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_1",
+                  "approval": {"approved": True, "approval_id": "http-approval-1"}},
+            headers=headers,
+        )
+        check("the_approved_true_object_is_no_longer_an_approval_over_HTTP",
+              old_approval.status_code == 403
+              and old_approval.json().get("error") == "approval_required")
+        unauth_mint = client.post(
+            "/api/v1/compute/approvals",
+            json={"task_id": "http_compute_task_1", "capability": "gpu",
+                  "workspace_id": "http-ws-compute", "node_id": "http-node"},
+        )
+        check("the_approval_mint_needs_the_admin_token", unauth_mint.status_code == 401)
+        minted_approval = client.post(
+            "/api/v1/compute/approvals",
+            json={"task_id": "http_compute_task_1", "capability": "gpu",
+                  "workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "ttl_seconds": 120},
+            headers=headers,
+        )
+        approval_token = str(
+            (minted_approval.json() if minted_approval.status_code == 200 else {}).get("token") or ""
+        )
+        check("the_signed_approval_is_minted_over_HTTP",
+              minted_approval.status_code == 200 and approval_token.startswith("pxca1."))
+        wrong_task_alloc = client.post(
+            "/api/v1/compute/allocate",
+            json={"workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_2", "approval_token": approval_token},
+            headers=headers,
+        )
+        check("an_approval_for_another_task_is_refused_over_HTTP",
+              wrong_task_alloc.status_code == 403
+              and wrong_task_alloc.json().get("error") == "approval_task_mismatch")
         allowed_alloc = client.post(
             "/api/v1/compute/allocate",
             json={"workspace_id": "http-ws-compute", "node_id": "http-node",
                   "policy_id": "zero_retention", "capabilities": ["gpu"],
-                  "approval": {"approved": True, "approval_id": "http-approval-1"}},
+                  "task_id": "http_compute_task_1", "approval_token": approval_token},
             headers=headers,
         )
-        check("policy_capability_and_approval_together_allocate_over_HTTP",
+        check("policy_capability_and_a_signed_approval_together_allocate_over_HTTP",
               allowed_alloc.status_code == 200
               and allowed_alloc.json()["decision"]["allocation"]["allocation_id"].startswith("cal_"))
+        reused_approval = client.post(
+            "/api/v1/compute/allocate",
+            json={"workspace_id": "http-ws-compute", "node_id": "http-node",
+                  "policy_id": "zero_retention", "capabilities": ["gpu"],
+                  "task_id": "http_compute_task_1", "approval_token": approval_token},
+            headers=headers,
+        )
+        check("a_consumed_approval_is_refused_on_the_second_use_over_HTTP",
+              reused_approval.status_code == 409
+              and reused_approval.json().get("error") == "approval_consumed")
         nodes_list = client.get("/api/v1/compute/nodes", headers=headers)
         check("the_node_list_reports_the_live_allocation",
               nodes_list.status_code == 200
@@ -7720,6 +10623,267 @@ def http_self_test() -> List[str]:
               and compute_registry.allocation_count(gateway.db, "http-node") == 0)
         unknown_beat = client.post("/api/v1/compute/nodes/nobody/heartbeat", json={}, headers=headers)
         check("a_heartbeat_for_an_unknown_node_is_a_404", unknown_beat.status_code == 404)
+
+        # PAP: register one agent of each of two products, dispatch a signed
+        # envelope, read the task back, replay it idempotently, refuse a
+        # tampered payload and complete the task with a signed callback. The
+        # delivery transport is replaced so this proves the registry, routing
+        # and HTTP plumbing without a real agent process on the other end.
+        from app.pap import encode_public_key, sign_envelope
+
+        pap_source_key = Ed25519PrivateKey.generate()
+        pap_target_key = Ed25519PrivateKey.generate()
+        delivered_pap: List[Dict[str, Any]] = []
+
+        def pap_fetcher(method: str, url: str, headers: Any, body: bytes) -> Any:
+            delivered_pap.append({"url": url, "body": body})
+            return 200, b'{"accepted":true}'
+
+        gateway.pap.fetcher = pap_fetcher
+        pap_now = now_ms()
+        registered_source = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-bot-studio", "product": "bot-studio",
+                  "public_key": encode_public_key(pap_source_key.public_key().public_bytes_raw()),
+                  "capabilities": ["bot-studio.bot.execute"],
+                  "endpoint": "https://bot-studio.example/pap"},
+            headers=headers,
+        )
+        registered_target = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-mac-node", "product": "mac-node",
+                  "public_key": encode_public_key(pap_target_key.public_key().public_bytes_raw()),
+                  "capabilities": ["mac-node.llm.inference"],
+                  "endpoint": "https://mac-node.example/pap"},
+            headers=headers,
+        )
+        check("two_products_register_over_HTTP",
+              registered_source.status_code == 200 and registered_target.status_code == 200
+              and registered_target.json()["agent"]["health"] == "healthy")
+        pap_envelope = sign_envelope({
+            "pap_version": "1.0",
+            "task_id": "http-pap-task-1",
+            "source_product": "bot-studio",
+            "target_capability": "mac-node.llm.inference",
+            "payload": {"model": "popopx-small", "max_tokens": 32},
+            "issued_at": pap_now - 1_000,
+            "expires_at": pap_now + 120_000,
+            "nonce": "http_pap_nonce_0001",
+        }, pap_source_key.private_bytes_raw())
+        dispatched = client.post("/api/v1/pap/dispatch", json=pap_envelope, headers=headers)
+        check("a_signed_envelope_dispatches_over_HTTP",
+              dispatched.status_code == 200
+              and dispatched.json()["task"]["status"] == "dispatched"
+              and dispatched.json()["task"]["target_agent_id"] == "http-mac-node"
+              and len(delivered_pap) == 1)
+        read_back = client.get("/api/v1/pap/tasks/http-pap-task-1", headers=headers)
+        check("the_task_view_reports_state_without_the_envelope",
+              read_back.status_code == 200
+              and read_back.json()["task"]["status"] == "dispatched"
+              and "envelope" not in read_back.json()["task"])
+        replayed = client.post("/api/v1/pap/dispatch", json=pap_envelope, headers=headers)
+        check("an_identical_HTTP_dispatch_is_idempotent",
+              replayed.status_code == 200 and replayed.json()["idempotent"] is True
+              and len(delivered_pap) == 1)
+        tampered = dict(pap_envelope, payload={"model": "other"})
+        refused_tamper = client.post("/api/v1/pap/dispatch", json=tampered, headers=headers)
+        check("a_tampered_HTTP_envelope_is_refused",
+              refused_tamper.status_code == 401
+              and refused_tamper.json()["error"] == "signature_invalid")
+        pap_callback = sign_envelope({
+            "pap_version": "1.0",
+            "task_id": "http-pap-task-1",
+            "source_product": "mac-node",
+            "target_capability": "pap.callback",
+            "payload": {"status": "succeeded", "result": {"text": "ok"}},
+            "issued_at": pap_now - 1_000,
+            "expires_at": pap_now + 120_000,
+            "nonce": "http_pap_callback_01",
+        }, pap_target_key.private_bytes_raw())
+        completed = client.post("/api/v1/pap/callback", json=pap_callback, headers=headers)
+        check("a_signed_callback_completes_the_task_over_HTTP",
+              completed.status_code == 200
+              and completed.json()["task"]["status"] == "succeeded"
+              and completed.json()["task"]["result"]["result"] == {"text": "ok"})
+        unauthenticated_pap = client.get("/api/v1/pap/agents")
+        check("the_PAP_registry_needs_the_admin_token", unauthenticated_pap.status_code == 401)
+
+        # Agent identity and the pull queue: a `pxag_` credential is minted by
+        # the root, narrowed to `pap:*` scopes, and can only act for its own
+        # agent. The pull transport parks a task until that agent leases it.
+        pap_pull_key = Ed25519PrivateKey.generate()
+        pull_public_key = encode_public_key(pap_pull_key.public_key().public_bytes_raw())
+        registered_pull = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-pull-node", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull"],
+                  "endpoint": "https://pull-node.example/pap",
+                  "transport": "pull"},
+            headers=headers,
+        )
+        check("a_pull_agent_registers_with_its_transport_over_HTTP",
+              registered_pull.status_code == 200
+              and registered_pull.json()["agent"]["transport"] == "pull")
+        minted_agent = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node",
+                  "scopes": ["pap:heartbeat", "pap:lease", "pap:status"],
+                  "label": "http pull node"},
+            headers=headers,
+        )
+        minted_agent_body = minted_agent.json() if minted_agent.status_code == 200 else {}
+        agent_token = str(minted_agent_body.get("token") or "")
+        agent_credential_id = str((minted_agent_body.get("credential") or {}).get("credential_id") or "")
+        agent_headers = {"x-admin-token": agent_token}
+        check("the_root_mints_a_pxag_credential_over_HTTP",
+              minted_agent.status_code == 200 and agent_token.startswith("pxag_")
+              and agent_credential_id.startswith("agc_"))
+        check("an_agent_credential_cannot_read_the_capability_view",
+              client.get("/api/v1/pap/agents", headers=agent_headers).status_code == 403)
+        check("an_agent_credential_cannot_manage_credentials",
+              client.get("/api/v1/pap/agent-credentials", headers=agent_headers).status_code == 403)
+        scoped_creds = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node", "scopes": ["pap:status"]},
+            headers=lifecycle_headers,
+        )
+        check("a_scoped_admin_token_cannot_mint_an_agent_credential",
+              scoped_creds.status_code == 403)
+        self_beat = client.post("/api/v1/pap/heartbeat", json={}, headers=agent_headers)
+        check("an_agent_credential_heartbeats_its_own_agent_over_HTTP",
+              self_beat.status_code == 200
+              and self_beat.json()["agent"]["agent_id"] == "http-pull-node")
+        foreign_beat = client.post(
+            "/api/v1/pap/heartbeat", json={"agent_id": "http-mac-node"}, headers=agent_headers
+        )
+        check("an_agent_credential_cannot_heartbeat_another_agent",
+              foreign_beat.status_code == 403
+              and foreign_beat.json().get("error") == "agent_credential_mismatch")
+
+        register_cred = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node", "scopes": ["pap:register"],
+                  "label": "http pull node register"},
+            headers=headers,
+        )
+        register_token = str(
+            (register_cred.json() if register_cred.status_code == 200 else {}).get("token") or ""
+        )
+        register_headers = {"x-admin-token": register_token}
+        self_register = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-pull-node", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull"],
+                  "endpoint": "https://pull-node.example/pap",
+                  "transport": "pull"},
+            headers=register_headers,
+        )
+        check("an_agent_credential_may_refresh_its_own_registration",
+              self_register.status_code == 200
+              and self_register.json()["agent"]["agent_id"] == "http-pull-node")
+        widened = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-pull-node", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull", "mac-node.llm.inference"],
+                  "endpoint": "https://pull-node.example/pap"},
+            headers=register_headers,
+        )
+        check("an_agent_credential_cannot_widen_its_own_capabilities",
+              widened.status_code == 409
+              and widened.json().get("error") == "capabilities_locked")
+        new_agent = client.post(
+            "/api/v1/pap/register",
+            json={"agent_id": "http-new-agent", "product": "mac-node",
+                  "public_key": pull_public_key,
+                  "capabilities": ["mac-node.llm.pull"],
+                  "endpoint": "https://pull-node.example/pap"},
+            headers=register_headers,
+        )
+        check("an_agent_credential_cannot_register_another_agent",
+              new_agent.status_code == 403
+              and new_agent.json().get("error") == "agent_credential_mismatch")
+
+        pull_envelope = sign_envelope({
+            "pap_version": "1.0",
+            "task_id": "http-pap-pull-1",
+            "source_product": "bot-studio",
+            "target_capability": "mac-node.llm.pull",
+            "payload": {"model": "popopx-small", "max_tokens": 16},
+            "issued_at": pap_now - 1_000,
+            "expires_at": pap_now + 120_000,
+            "nonce": "http_pap_pull_nonce_1",
+        }, pap_source_key.private_bytes_raw())
+        pull_dispatch = client.post("/api/v1/pap/dispatch", json=pull_envelope, headers=headers)
+        check("a_pull_dispatch_parks_the_task_for_its_agent",
+              pull_dispatch.status_code == 200
+              and pull_dispatch.json()["task"]["status"] == "queued"
+              and pull_dispatch.json()["task"]["target_agent_id"] == "http-pull-node"
+              and len(delivered_pap) == 1)
+        leased = client.post("/api/v1/pap/lease", json={}, headers=agent_headers)
+        leased_body = leased.json() if leased.status_code == 200 else {}
+        lease = leased_body.get("lease") or {}
+        check("the_pull_agent_leases_its_task_with_its_own_credential",
+              leased.status_code == 200
+              and lease.get("task_id") == "http-pap-pull-1"
+              and str(lease.get("lease_id") or "").startswith("pls_")
+              and (lease.get("envelope") or {}).get("task_id") == "http-pap-pull-1")
+        acknowledged = client.post(
+            "/api/v1/pap/tasks/http-pap-pull-1/ack",
+            json={"lease_id": lease.get("lease_id"), "status": "succeeded",
+                  "result": {"text": "pulled"}},
+            headers=agent_headers,
+        )
+        check("the_lease_is_acknowledged_with_its_id_over_HTTP",
+              acknowledged.status_code == 200
+              and acknowledged.json()["task"]["status"] == "succeeded"
+              and acknowledged.json()["task"]["result"]["result"] == {"text": "pulled"})
+        own_read = client.get("/api/v1/pap/tasks/http-pap-pull-1", headers=agent_headers)
+        foreign_read = client.get("/api/v1/pap/tasks/http-pap-task-1", headers=agent_headers)
+        check("an_agent_reads_its_own_task_and_not_a_foreign_one",
+              own_read.status_code == 200 and foreign_read.status_code == 404)
+
+        # The dispatcher's own credential must name the envelope's signer.
+        source_cred = client.post(
+            "/api/v1/pap/agent-credentials",
+            json={"agent_id": "http-pull-node", "scopes": ["pap:dispatch"],
+                  "label": "mismatch probe"},
+            headers=headers,
+        )
+        source_cred_token = str(
+            (source_cred.json() if source_cred.status_code == 200 else {}).get("token") or ""
+        )
+        mismatch = client.post(
+            "/api/v1/pap/dispatch", json=pull_envelope,
+            headers={"x-admin-token": source_cred_token},
+        )
+        check("a_dispatch_signed_by_another_agent_is_refused",
+              mismatch.status_code == 403
+              and mismatch.json().get("error") == "agent_credential_mismatch")
+
+        agent_audit = client.get("/api/v1/pap/agent-credentials/audit?limit=200", headers=headers)
+        audit_actions = [row.get("action") for row in
+                         ((agent_audit.json() if agent_audit.status_code == 200 else {}).get("audit") or [])]
+        check("the_credential_audit_records_mint_and_denials_without_tokens",
+              agent_audit.status_code == 200
+              and audit_actions.count("minted") == 3
+              and agent_token not in agent_audit.text
+              and register_token not in agent_audit.text)
+        revoked_agent = client.post(
+            "/api/v1/pap/agent-credentials/%s/revoke" % agent_credential_id, headers=headers
+        )
+        dead_lease = client.post("/api/v1/pap/lease", json={}, headers=agent_headers)
+        check("a_revoked_agent_credential_is_a_401_on_the_next_request",
+              revoked_agent.status_code == 200
+              and revoked_agent.json()["credential"]["status"] == "revoked"
+              and dead_lease.status_code == 401)
+        dead_audit = client.get("/api/v1/pap/agent-credentials/audit?limit=200", headers=headers)
+        check("the_revoked_presentation_lands_in_the_audit",
+              dead_audit.status_code == 200
+              and any(row.get("action") == "auth"
+                      for row in (dead_audit.json().get("audit") or [])))
 
         served = client.get("/")
         check("the_console_is_served_at_the_root",
@@ -8091,10 +11255,18 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "app.data_lifecycle.cleanup",
     "app.compute.registry",
     "app.compute.authorizer",
+    "app.compute.approvals",
     "app.vault",
+    "app.node_pool",
+    "app.node_pool_preset",
+    "app.runtime_config",
+    "app.pap",
     "app.crypto_service",
     "app.billing_service",
     "app.agent_bridge",
+    "app.notify_hub",
+    "app.broadcast",
+    "app.auto_reply",
     "app.connectors",
     "app.plugins",
     "app.plugins.ai_agent_plugin",
@@ -8113,10 +11285,44 @@ SELF_TEST_MODULES: Tuple[str, ...] = (
     "marketplace.metering",
     "presets.booking_concierge",
     "security.scoped_acl",
+    "security.agent_identity",
     "presets.action_approval",
     "connectors.payment_adapter",
     "connectors.commerce_adapter",
     "connectors.docs_adapter",
+    "commerce.ed25519",
+    "commerce.storefront",
+    "commerce.btcpay",
+    "commerce.trading",
+    "commerce.booking",
+    "commerce.giftcards",
+    "commerce.directory",
+    "commerce.mcp",
+    "suite.identity",
+    "suite.registry",
+    "suite.subscriptions",
+    "suite.entitlements",
+    "suite.metering",
+    "suite.channel",
+    "suite.adapters",
+    "suite.credentials",
+    "updater.manifest",
+    "updater.audit",
+    "updater.manager",
+    "app.bootstrap",
+    "app.setup_mode",
+    "app.privacy_mode",
+    "business.signing",
+    "business.cards",
+    "business.consents",
+    "business.merchants",
+    "business.commerce",
+    "business.workflows",
+    "business.ai_services",
+    "business.service_management",
+    "business.erp_bridge",
+    "business.video_channel",
+    "business.engine",
 )
 
 
@@ -8263,6 +11469,125 @@ def _self_test_extra(protocol_checks: List[str]) -> int:
     return 0
 
 
+def _serve_setup_mode(
+    args: Any,
+    root: Path,
+    env_target: Path,
+    decision: Mapping[str, Any],
+) -> int:
+    """Serve the browser wizard until it writes a bootable ``.env``.
+
+    The switch back to the full gateway is in-process on purpose: after
+    ``apply`` the wizard stops its own uvicorn server, this function re-runs
+    ``load_config`` on the file it just wrote and serves ``create_app`` on the
+    same PID. No supervisor, no external restart, and a failed reload exits
+    with the loader's own message instead of leaving a half-configured
+    listener behind.
+    """
+    try:
+        import uvicorn
+    except ImportError as exc:  # pragma: no cover — deployment step, not a code fault
+        sys.stderr.write(
+            "uvicorn is not installed; run ./install.sh or install gateway/requirements.txt "
+            "into the venv first (%s)\n" % exc
+        )
+        return 2
+    from app.setup_app import create_setup_app
+
+    state = setup_mode.SetupState.load_or_create(env_target.parent)
+    if state.completed:
+        # The state file says a wizard ran, but no usable .env was found —
+        # deleted, truncated or on an unmounted volume. Re-arming silently
+        # would mint a second token over a deployment that thinks it is done.
+        sys.stderr.write(
+            "POPOPX gateway cannot start: setup was completed earlier (%s) but no usable "
+            "environment file was found at %s. Restore it from a .env.bak-* copy, or "
+            "delete %s to run the wizard again.\n"
+            % (state.path, env_target, state.path)
+        )
+        return 3
+    listen_host = args.host or os.environ.get(setup_mode.ENV_PREFIX + "GATEWAY_HOST") or "127.0.0.1"
+    listen_port = int(args.port or os.environ.get(setup_mode.ENV_PREFIX + "GATEWAY_PORT") or 8787)
+    address = setup_mode.lan_ip()
+    probes = setup_mode.detect_environment()
+    banner_host = "127.0.0.1" if listen_host in ("0.0.0.0", "::") else listen_host
+
+    sys.stdout.write(
+        "POPOPX gateway is starting in SETUP MODE: %s\n"
+        % ", ".join("missing %s" % gap for gap in decision.get("gaps") or []) or "unconfigured"
+    )
+    sys.stdout.write("POPOPX setup wizard: http://%s:%d/setup\n" % (banner_host, listen_port))
+    if address:
+        sys.stdout.write("POPOPX setup wizard (LAN): http://%s:%d/setup\n" % (address, listen_port))
+    if state.token is not None:
+        # The one time this secret is ever written to a log; the 0600 state
+        # file carries it for the operator who missed the line.
+        sys.stdout.write(
+            "POPOPX setup code (shown once, also in %s, 0600): %s\n" % (state.path, state.token)
+        )
+    sys.stdout.write("POPOPX setup will write: %s\n" % env_target)
+    sys.stdout.flush()
+
+    holder: Dict[str, Any] = {"server": None, "complete": False}
+
+    def on_complete() -> None:
+        holder["complete"] = True
+        server = holder["server"]
+        if server is not None:
+            server.should_exit = True
+
+    app = create_setup_app(
+        state=state,
+        root=root,
+        env_target=env_target,
+        host=listen_host,
+        port=listen_port,
+        lan_address=address,
+        version=SUITE_VERSION,
+        on_complete=on_complete,
+        probes=probes,
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=listen_host, port=listen_port, log_level="info", loop="asyncio", access_log=False)
+    )
+    holder["server"] = server
+    server.run()
+    if not holder["complete"]:
+        # SIGINT/SIGTERM before the wizard finished. The token persists in the
+        # state file, so the next boot continues instead of minting a new one.
+        return 0
+
+    try:
+        config = load_config(env_target)
+    except ConfigError as exc:
+        sys.stderr.write("POPOPX gateway cannot start: setup wrote %s but it does not boot: %s\n" % (env_target, exc))
+        return 3
+    if args.host:
+        config.gateway_host = args.host
+    if args.port:
+        config.gateway_port = int(args.port)
+    sys.stdout.write(
+        "POPOPX setup complete: starting the configured gateway "
+        "(env=%s base=%s)\n" % (config.environment, config.public_base_url)
+    )
+    sys.stdout.flush()
+    full_app = create_app(config=config)
+    proxy_configured = bool(config.trusted_proxies)
+    uvicorn.Server(
+        uvicorn.Config(
+            full_app,
+            host=config.gateway_host,
+            port=int(config.gateway_port),
+            log_level=config.log_level.lower(),
+            loop="asyncio",
+            access_log=False,
+            proxy_headers=proxy_configured,
+            forwarded_allow_ips=",".join(config.trusted_proxies) if proxy_configured else None,
+        )
+    ).run()
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Serve the gateway, or answer the two questions an installer asks first.
 
@@ -8357,6 +11682,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write("routes: %d, all guarded or explicitly public\n" % count)
         return 0
 
+    # ── first boot: the browser wizard replaces the silent bootstrap ───────
+    # Decided before `load_config` runs so an unconfigured deployment never
+    # reaches it. The decision is the stdlib overlay in `app.setup_mode`:
+    # only `POPOPX_ZERO_CONFIG=auto` (the default) with a missing/weak admin
+    # token or public base URL enters Setup Mode. An explicit `on` keeps the
+    # old zero-config minting and `off` keeps the old loud refusal, so every
+    # deployment that *was* configured boots exactly as before.
+    root = Path(__file__).resolve().parents[2]
+    env_path = Path(args.env) if args.env else None
+    _source, _env_file = setup_mode.load_env_source(env_path, root)
+    _decision = setup_mode.decide(_source)
+    if _decision["setup"]:
+        return _serve_setup_mode(args, root, _env_file or (root / ".env"), _decision)
+
     try:
         config = load_config(Path(args.env)) if args.env else load_config()
     except ConfigError as exc:
@@ -8370,6 +11709,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.gateway_host = args.host
     if args.port:
         config.gateway_port = int(args.port)
+        if config.zero_config.get("public_base_url_generated"):
+            config.public_base_url = "http://127.0.0.1:%d" % config.gateway_port
+    if config.zero_config:
+        if config.zero_config.get("admin_token_generated"):
+            # The one time this secret is ever written to a log. The file is
+            # 0600 and the next boot stays quiet; an operator who loses this
+            # line reads the file, not the logs.
+            sys.stdout.write(
+                "POPOPX zero-config admin token (shown once): %s\n"
+                % config.admin_token)
+        sys.stdout.write(
+            "POPOPX zero-config data: %s (generated: %s)\n"
+            % (config.zero_config["data_dir"],
+               ", ".join(config.zero_config["generated"]) or "nothing"))
+        sys.stdout.write(
+            "POPOPX console: %s/\n" % config.public_base_url.rstrip("/"))
+        # A redirected stdout (docker logs, systemd journal, nohup) buffers;
+        # the token must reach the log before the long-running server starts,
+        # not when the process finally exits.
+        sys.stdout.flush()
 
     # Printed before the import that can fail: when a deployment has no uvicorn
     # wheel — the exact state of a machine right after the installer synced the

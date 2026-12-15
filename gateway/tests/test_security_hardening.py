@@ -78,7 +78,7 @@ def _safe_production_config(db_path: Path) -> SimpleNamespace:
     """Everything ``production_findings`` looks at, all in the safe state."""
     return SimpleNamespace(
         environment="production",
-        vault_key="k" * 64,
+        vault_key=os.urandom(32).hex(),
         admin_token="t" * 32,
         log_level="INFO",
         trusted_proxies=[],
@@ -147,6 +147,26 @@ def test_production_findings_refuse_missing_vault_key(tmp_path):
     config.vault_key = ""
     problems, _ = production_findings(config)
     assert any("POPOPX_VAULT_KEY" in item for item in problems)
+
+
+def test_production_findings_refuse_placeholder_vault_key(tmp_path):
+    config = _safe_production_config(tmp_path / "gateway.db")
+    config.vault_key = "00" * 32
+    problems, _ = production_findings(config)
+    assert any("placeholder" in item for item in problems)
+
+
+def test_placeholder_vault_key_is_refused_in_production(tmp_path, monkeypatch):
+    extra = "POPOPX_ENV=production\nPOPOPX_VAULT_KEY=%s\n" % ("00" * 32)
+    with pytest.raises(ConfigError) as caught:
+        _make_config(tmp_path, monkeypatch, extra=extra, public="https://svc.example.test")
+    assert "placeholder" in str(caught.value)
+    assert "00" * 32 not in str(caught.value)
+
+
+def test_placeholder_vault_key_warns_in_development(tmp_path, monkeypatch):
+    config = _make_config(tmp_path, monkeypatch, extra="POPOPX_VAULT_KEY=%s\n" % ("00" * 32))
+    assert any("placeholder" in warning for warning in config.warnings)
 
 
 def test_production_findings_refuse_plain_http_public_origin(tmp_path):
@@ -220,7 +240,7 @@ def test_config_refuses_remote_wss_without_opt_in_in_production(tmp_path, monkey
         "POPOPX_ENV=production\n"
         "POPOPX_VAULT_KEY=%s\n"
         "POPOPX_NODE_WS_URL=wss://node.example.test:443\n"
-        % ("a" * 64)
+        % (os.urandom(32).hex(),)
     )
     with pytest.raises(ConfigError) as caught:
         _make_config(tmp_path, monkeypatch, extra=extra, public="https://svc.example.test")

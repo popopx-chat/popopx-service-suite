@@ -1,5 +1,9 @@
 # 自动化执行基线（2026-12-08 轮次）
 
+> **2026-12-08 状态补注：D1 已由项目所有者签署（`SIGNED_BY_OWNER` @ `5aa8308`）。**
+> 本文中的 `PENDING_OWNER_SIGNATURE` 与“未签署”表述均为签署前历史快照；当前一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
+
 - 读取时间（UTC）：2026-12-07T17:55:44Z
 - 读取时本地 HEAD：`3664dd3`（`governance/d1-required-checks-staging-gate`）
 - 仓库：`popopx-chat/popopx-service-suite`（远端 `https://github.com/popopx-chat/popopx-service-suite.git`）

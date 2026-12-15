@@ -1,7 +1,7 @@
 {
   "name": "popopx-console",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "POPOPX service console — React + Glisse (Liquid Glass) UI, built into gateway/app/static/index.html",
   "license": "AGPL-3.0-only",
   "type": "module",

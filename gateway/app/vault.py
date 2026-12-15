@@ -61,9 +61,11 @@ __all__ = [
     "VaultError",
     "VaultUnavailable",
     "is_sealed",
+    "key_id_of",
     "migrate_secrets",
     "parse_vault_key",
     "vault_for",
+    "weak_key_reason",
 ]
 
 VAULT_PREFIX = "vault1:"
@@ -134,8 +136,39 @@ def parse_vault_key(raw: Any) -> bytes:
     )
 
 
+_WEAK_KEY_MAX_PERIOD = 16
+
+
+def weak_key_reason(raw: bytes) -> Optional[str]:
+    """Why ``raw`` is a placeholder rather than a key, or ``None``.
+
+    A 32-byte key whose bytes are one short unit repeated (all-same, ``0123…``,
+    ``password`` or any other template string) seals every secret under
+    something an attacker can recover from the template that produced it.
+
+    The rule is periodic instead of a word list, so it is objective and names
+    no key material in its answer: a *random* 32-byte key repeats a unit of at
+    most 16 bytes with probability around 2⁻¹²⁸. Applied to the active key
+    only; old keys are read-only and refusing one would strand ciphertext
+    mid-rotation.
+    """
+    if not raw:
+        return None
+    for period in range(1, min(_WEAK_KEY_MAX_PERIOD, len(raw)) + 1):
+        if len(raw) % period == 0 and raw == raw[:period] * (len(raw) // period):
+            if period == 1:
+                return "every byte is identical"
+            return "it repeats one %d-byte unit" % period
+    return None
+
+
 def _key_id_of(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()[:_KEY_ID_CHARS]
+
+
+def key_id_of(raw: bytes) -> str:
+    """Public key-id helper for envelopes that share the vault key but not the format."""
+    return _key_id_of(raw)
 
 
 def is_sealed(value: Any) -> bool:

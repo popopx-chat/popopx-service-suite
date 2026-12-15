@@ -1871,6 +1871,11 @@ def find_open_alert_for_contact(deps: PluginDeps, contact_id: int) -> Optional[A
     return AlertRecord.from_row(rows[0])
 
 
+def _runtime_alert_settings(deps: PluginDeps) -> Any:
+    runtime = getattr(deps, "runtime", None)
+    return runtime.alert_settings() if runtime is not None else None
+
+
 async def resolve_by_keyword(
     deps: PluginDeps, contact_id: int, text: str, keywords: Optional[Sequence[str]] = None
 ) -> Optional[Dict[str, Any]]:
@@ -1887,7 +1892,13 @@ async def resolve_by_keyword(
     the 确认 button remain the two paths to `acknowledged`, and the state machine
     allows `firing → acknowledged → resolved` either way.
     """
-    configured = keywords if keywords is not None else getattr(deps.config, "alert_resolve_keywords", [])
+    runtime_settings = _runtime_alert_settings(deps)
+    if keywords is not None:
+        configured = keywords
+    elif runtime_settings is not None:
+        configured = runtime_settings.resolve_keywords
+    else:
+        configured = getattr(deps.config, "alert_resolve_keywords", [])
     matched = resolve_keyword_match(text, list(configured or ()))
     if matched is None:
         return None
@@ -1930,7 +1941,12 @@ async def ingest_webhook(deps: PluginDeps, body: Any, *, source_hint: str = "") 
     events, warnings, detected = normalize_webhook_body(body)
     source = _label_text(source_hint) or detected
     results: List[Dict[str, Any]] = []
-    minimum = getattr(deps.config, "alert_min_severity", "warning")
+    runtime_settings = _runtime_alert_settings(deps)
+    minimum = (
+        runtime_settings.min_severity
+        if runtime_settings is not None
+        else getattr(deps.config, "alert_min_severity", "warning")
+    )
     targets, target_warnings = read_targets(deps)
     warnings.extend(target_warnings)
     if not targets:
@@ -2317,14 +2333,24 @@ def create_router(deps: PluginDeps) -> "APIRouter":
         mandatory timestamped HMAC over the exact bytes, which also makes a captured
         request unusable after its 300 s window.
         """
-        ok, reason = authorize_webhook_token(request.headers, getattr(deps.config, "alert_webhook_token", ""))
+        runtime_settings = _runtime_alert_settings(deps)
+        webhook_token = (
+            runtime_settings.webhook_token
+            if runtime_settings is not None
+            else getattr(deps.config, "alert_webhook_token", "")
+        )
+        ok, reason = authorize_webhook_token(request.headers, webhook_token)
         if not ok:
             LOG.warning("alert webhook refused: %s", reason)
             return json_response(401, {"ok": False, "plugin": PLUGIN_ID, "reason": "unauthorized", "detail": reason})
         raw, error = await read_raw(request)
         if error is not None:
             return error
-        signing_secret = str(getattr(deps.config, "alert_webhook_secret", "") or "").strip()
+        signing_secret = (
+            runtime_settings.webhook_secret
+            if runtime_settings is not None
+            else str(getattr(deps.config, "alert_webhook_secret", "") or "").strip()
+        )
         if signing_secret:
             signed, reason = verify_webhook_signature(
                 request.headers, raw, signing_secret, replay_cache=WEBHOOK_REPLAY_CACHE
@@ -2506,7 +2532,13 @@ def create_router(deps: PluginDeps) -> "APIRouter":
                 "total": sum(counts.values()),
             },
             "targets": len(targets),
-            "webhook_token_configured": bool(str(getattr(deps.config, "alert_webhook_token", "") or "").strip()),
+            "webhook_token_configured": bool(
+                (
+                    _runtime_alert_settings(deps).webhook_token
+                    if _runtime_alert_settings(deps) is not None
+                    else str(getattr(deps.config, "alert_webhook_token", "") or "")
+                ).strip()
+            ),
         })
 
     @router.get("/{alert_id}")

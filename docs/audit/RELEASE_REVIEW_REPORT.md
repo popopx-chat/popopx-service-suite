@@ -1,5 +1,9 @@
 # 正式发布审查报告（Release Review）— POPOPX Service Suite
 
+> **2026-12-08 状态补注：D1 已由项目所有者签署（`SIGNED_BY_OWNER` @ `5aa8308`），
+> PR #3/#2 已合并。** 本文中的 `PENDING_OWNER_SIGNATURE` 为历史快照；当前一致性记录见
+> `docs/audit/D1_SIGNATURE_CONSISTENCY_ADDENDUM.md`。
+
 日期：2026-12-07 · 阶段：正式发布审查（任务书 §二–§九）· 分支：`release/rc-2026-12-07`
 补充轮：2026-12-08（AnyIO CVE 专项 / CI 门禁 RC 重应用 / Python 3.9 支持政策）
 
