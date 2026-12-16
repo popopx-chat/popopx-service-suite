@@ -47,6 +47,18 @@ STATE_FILENAME = ".setup-state.json"
 #: Access modes the wizard offers, in the order the page shows them.
 MODES = ("public_domain", "tunnel", "lan")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+#: Exported by the one-click installers for the bundled loopback payment engine.
+#: The wizard persists these process-level values into .env so the credentials
+#: survive a restart and match the engine the installer started.
+LOCAL_PAYMENT_ENV_KEYS = (
+    ENV_PREFIX + "CRYPTO_ENGINE_PORT",
+    ENV_PREFIX + "CRYPTO_GATEWAY_URL",
+    ENV_PREFIX + "CRYPTO_GATEWAY_API_KEY",
+    ENV_PREFIX + "CRYPTO_GATEWAY_WEBHOOK_SECRET",
+    ENV_PREFIX + "CRYPTO_GATEWAY_PAYOUT_SECRET",
+    ENV_PREFIX + "CRYPTO_GATEWAY_ADMIN_USER",
+    ENV_PREFIX + "CRYPTO_GATEWAY_ENABLED_ASSETS",
+)
 MAX_BODY_BYTES = 32 * 1024
 
 _ORDER_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
@@ -356,6 +368,13 @@ def build_overrides(
         ENV_PREFIX + "BTCPAY_STORE_ID": "",
         ENV_PREFIX + "BTCPAY_API_KEY": "",
     }
+    # The one-click installer exports the freshly generated local payment-engine
+    # settings in this process environment. Persist them verbatim; values only,
+    # never echoed in the response or logs.
+    for key in LOCAL_PAYMENT_ENV_KEYS:
+        env_value = (os.environ.get(key) or "").strip()
+        if env_value:
+            overrides[key] = env_value
 
     existing_token = (existing.get(ENV_PREFIX + "ADMIN_TOKEN") or "").strip()
     keep_token = len(existing_token) >= 24 and existing_token.lower() not in _WEAK_TOKENS

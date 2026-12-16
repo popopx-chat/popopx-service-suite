@@ -17,7 +17,9 @@ tests and self-tests run without network or FastAPI.
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
@@ -32,8 +34,10 @@ __all__ = [
     "CryptoGatewayService",
     "DEFAULT_GATEWAY_ASSETS",
     "normalize_assets",
+    "normalize_wallets",
     "payment_uri_for",
     "sanitize_status",
+    "validate_wallet_address",
 ]
 
 CRYPTO_CALLBACK_PATH = "/api/v1/store/payment/crypto-gateway/callback"
@@ -50,12 +54,70 @@ ASSET_CATALOG: Dict[str, Dict[str, str]] = {
 }
 DEFAULT_GATEWAY_ASSETS: Tuple[str, ...] = ("USDT-TRC20", "USDT-POLYGON", "BTC", "LTC")
 
-_STATUS_LABELS = {
-    "ready": "节点就绪",
-    "syncing": "区块同步中",
-    "offline": "节点离线",
+_WALLET_PATTERNS: Dict[str, Tuple[re.Pattern, str]] = {
+    "USDT-TRC20": (re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$"),
+                   "TRC20 地址应以 T 开头，共 34 位"),
+    "TRX": (re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$"),
+            "TRON 地址应以 T 开头，共 34 位"),
+    "USDT-POLYGON": (re.compile(r"^0x[0-9a-fA-F]{40}$"),
+                     "Polygon 地址应为 0x 开头的 42 位十六进制"),
+    "USDT-ERC20": (re.compile(r"^0x[0-9a-fA-F]{40}$"),
+                   "Ethereum 地址应为 0x 开头的 42 位十六进制"),
+    "ETH": (re.compile(r"^0x[0-9a-fA-F]{40}$"),
+            "Ethereum 地址应为 0x 开头的 42 位十六进制"),
+    "BTC": (re.compile(r"^(bc1[ac-hj-np-z02-9]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$"),
+            "Bitcoin 地址应为 bc1 开头或 1/3 开头的传统地址"),
+    "LTC": (re.compile(r"^(ltc1[ac-hj-np-z02-9]{11,71}|[LM3][1-9A-HJ-NP-Za-km-z]{25,34})$"),
+            "Litecoin 地址应为 ltc1 开头或 L/M/3 开头的传统地址"),
 }
-_GATEWAY_UNAVAILABLE = "链上收款网关暂时不可用，请稍后重试"
+
+
+def validate_wallet_address(asset: Any, value: Any) -> str:
+    """Check one merchant receiving-wallet address in the asset's own format.
+
+    Empty is allowed here so a merchant can enable the channel first and paste
+    the wallet later; every non-empty value must match the coin's address shape
+    before it is stored or shown on the checkout page.
+    """
+    asset_key = str(asset or "").strip().upper()
+    spec = _WALLET_PATTERNS.get(asset_key)
+    if spec is None:
+        raise StoreError(400, "invalid_enabled_assets",
+                         "unsupported asset %r" % str(asset or ""))
+    address = re.sub(r"[\x00-\x1f\x7f]", "", str(value or "")).strip()
+    if not address:
+        return ""
+    if len(address) > 200 or not spec[0].match(address):
+        raise StoreError(
+            400, "invalid_wallet_address",
+            "%s 收款钱包地址格式不正确：%s" % (asset_key, spec[1]),
+        )
+    return address
+
+
+def normalize_wallets(value: Any, assets: Any = None) -> Dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise StoreError(400, "invalid_gateway_wallets", "gateway_wallets must be an object")
+    allowed_assets = list(assets) if assets is not None else list(ASSET_CATALOG)
+    out: Dict[str, str] = {}
+    for key, raw in value.items():
+        asset = str(key or "").strip().upper()
+        if asset not in ASSET_CATALOG or asset not in allowed_assets:
+            raise StoreError(400, "invalid_gateway_wallets",
+                             "unsupported wallet asset %r" % str(key or ""))
+        address = validate_wallet_address(asset, raw)
+        if address:
+            out[asset] = address
+    return out
+
+_STATUS_LABELS = {
+    "ready": "收款就绪",
+    "syncing": "同步中",
+    "offline": "暂不可用",
+}
+_GATEWAY_UNAVAILABLE = "安全收款服务暂时不可用，请稍后重试"
 _GATEWAY_TIMEOUT = 4.0
 
 
@@ -146,9 +208,12 @@ class CryptoGatewayService:
     # ── transport ───────────────────────────────────────────────────────────
 
     def _request(self, binding: Dict[str, Any], method: str, path: str,
-                 payload: Optional[Dict[str, Any]] = None) -> Any:
+                 payload: Optional[Dict[str, Any]] = None, *,
+                 auth: str = "") -> Any:
         url = str(binding.get("base_url") or "").rstrip("/") + path
         headers = {"Accept": "application/json", "X-Shkeeper-Api-Key": str(binding.get("api_key") or "")}
+        if auth:
+            headers["Authorization"] = auth
         body = b""
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -161,7 +226,7 @@ class CryptoGatewayService:
             raise StoreError(502, "gateway_unavailable", _GATEWAY_UNAVAILABLE) from None
         status = _response_status(resp)
         if status in (401, 403):
-            raise StoreError(502, "gateway_auth_failed", "链上收款网关拒绝了访问密钥，请检查后重试")
+            raise StoreError(502, "gateway_auth_failed", "安全收款服务未通过凭据校验，请更新安全凭据后重试")
         if status >= 400:
             raise StoreError(502, "gateway_unavailable", _GATEWAY_UNAVAILABLE)
         data = _response_json(resp)
@@ -171,11 +236,11 @@ class CryptoGatewayService:
             message = str(data.get("message") or "").lower()
             if "api key" in message or "auth" in message or "permission" in message:
                 raise StoreError(502, "gateway_auth_failed",
-                                 "链上收款网关拒绝了访问密钥，请检查后重试")
+                                 "安全收款服务未通过凭据校验，请更新安全凭据后重试")
             if "unavailable" in message or "not enabled" in message:
                 raise StoreError(409, "asset_unavailable",
                                  "所选币种在该收款节点上暂不可用")
-            raise StoreError(502, "gateway_request_failed", "链上收款网关未能完成请求")
+            raise StoreError(502, "gateway_request_failed", "安全收款服务未能完成请求，请稍后重试")
         return data
 
     # ── probes and invoice capability ───────────────────────────────────────
@@ -275,7 +340,7 @@ class CryptoGatewayService:
         address = str(data.get("wallet") or "").strip()
         amount_crypto = str(data.get("amount") or "").strip()
         if not address or not amount_crypto:
-            raise StoreError(502, "gateway_request_failed", "链上收款网关未能生成收款地址")
+            raise StoreError(502, "gateway_request_failed", "安全收款服务未能生成收款信息，请稍后重试")
         try:
             hours = int(data.get("recalculate_after") or 0)
         except (TypeError, ValueError):
@@ -299,17 +364,17 @@ class CryptoGatewayService:
         health = self.health()
         if not health.get("configured"):
             return {"ok": False, "code": "gateway_not_configured",
-                    "message": "请先保存内网收款节点地址与访问密钥",
+                    "message": "请先完成安全收款通道配置",
                     "assets": health.get("assets", []),
                     "invoice_capability": False}
         if health.get("last_error_code") == "gateway_auth_failed":
             return {"ok": False, "code": "gateway_auth_failed",
-                    "message": "访问密钥未通过收款节点校验",
+                    "message": "安全凭据未通过校验，请更新后重试",
                     "assets": health.get("assets", []),
                     "invoice_capability": False}
         if health.get("overall") == "offline":
             return {"ok": False, "code": "gateway_unavailable",
-                    "message": "无法连接内网收款节点",
+                    "message": "安全收款服务暂时无法连接，请稍后重试",
                     "assets": health.get("assets", []),
                     "invoice_capability": False}
         profile = self.storefront.profile() or {}
@@ -329,31 +394,149 @@ class CryptoGatewayService:
         return {
             "ok": bool(invoice_capability and health.get("overall") != "offline"),
             "code": code,
-            "message": "连接与发票能力自检通过" if invoice_capability else "报价能力自检未通过",
+            "message": "收款服务连接自检通过" if invoice_capability else "收款能力自检未通过",
             "assets": health.get("assets", []),
             "overall": health.get("overall", "offline"),
             "invoice_capability": invoice_capability,
             "last_error_code": health.get("last_error_code", ""),
         }
 
-    def sweep_capability(self) -> Dict[str, Any]:
-        """The upstream sweep controls require a browser session, not an API key.
+    def payout(self, asset: str, amount: str, destination: str,
+               *, external_id: str = "") -> Dict[str, Any]:
+        """Submit a payout task from the engine balance to the merchant wallet.
 
-        We keep the merchant's cold-wallet address and threshold locally for the
-        operator checklist and tell the console honestly that applying it is a
-        node-side step; no unauthenticated session call is attempted.
+        The isolated engine's payout endpoint uses HTTP Basic auth with the
+        per-install admin credential minted by the installer; it is never the
+        merchant-facing API key and is stored vault-sealed.
         """
+        asset = str(asset or "").upper()
+        if asset not in ASSET_CATALOG:
+            raise StoreError(400, "invalid_enabled_assets", "unsupported asset %r" % asset)
+        destination = validate_wallet_address(asset, destination)
+        if not destination:
+            raise StoreError(400, "invalid_wallet_address",
+                             "%s 收款钱包地址尚未填写" % asset)
+        binding = self._require_binding()
+        secret = str(binding.get("payout_secret") or "")
+        if not secret:
+            raise StoreError(409, "payout_credentials_missing",
+                             "收款服务的自动转入凭据尚未初始化，请重新运行一键安装脚本")
+        user = str(binding.get("payout_user") or "admin")
+        token = base64.b64encode(("%s:%s" % (user, secret)).encode("utf-8")).decode("ascii")
+        spec = ASSET_CATALOG[asset]
+        data = self._request(
+            binding, "POST",
+            "/api/v1/%s/payout" % urllib.parse.quote(spec["crypto"], safe=""),
+            {"amount": str(amount), "destination": destination, "fee": "",
+             "external_id": external_id or ("payout:%s" % asset)},
+            auth="Basic " + token,
+        )
+        task_id = str(data.get("task_id") or "").strip()
+        if not task_id:
+            raise StoreError(502, "gateway_request_failed", "收款服务未能创建转入任务")
         return {
-            "applied": False,
-            "capability": "manual_node_setup",
-            "message": "冷钱包归集地址与阈值已在本端保存；请在独立收款节点面板内确认自动归集策略",
+            "asset": asset,
+            "coin": spec["crypto"],
+            "amount": str(amount),
+            "destination": destination,
+            "task_id": task_id,
+            "external_id": external_id or ("payout:%s" % asset),
+        }
+
+    def sweep(self, asset: Optional[str] = None) -> Dict[str, Any]:
+        """Move the engine's available balance into the merchant's wallets now."""
+        binding = self.storefront.gateway_binding()
+        if binding is None or not binding.get("api_key"):
+            raise StoreError(409, "gateway_not_configured",
+                             "安全收款服务尚未启用，请点击一键启用")
+        wallets = dict(binding.get("wallets") or {})
+        if not wallets:
+            raise StoreError(409, "wallet_not_configured",
+                             "请先填写收款钱包地址")
+        chosen: List[str] = []
+        if asset:
+            key = str(asset).upper()
+            if key not in wallets:
+                raise StoreError(409, "wallet_not_configured",
+                                 "%s 尚未填写收款钱包地址" % key)
+            chosen = [key]
+        else:
+            chosen = [a for a in (binding.get("enabled_assets") or wallets.keys())
+                      if a in wallets]
+        if not chosen:
+            raise StoreError(409, "wallet_not_configured",
+                             "请先填写收款钱包地址")
+        transfers: List[Dict[str, Any]] = []
+        errors: List[Dict[str, str]] = []
+        for item in chosen:
+            spec = ASSET_CATALOG[item]
+            try:
+                bal = self._request(
+                    binding, "GET",
+                    "/api/v1/%s/balance" % urllib.parse.quote(spec["crypto"], safe=""),
+                )
+                raw_amount = str(
+                    bal.get("amount_crypto") or bal.get("balance") or bal.get("amount") or "0"
+                )
+                try:
+                    due = Decimal(raw_amount)
+                except InvalidOperation:
+                    due = Decimal("0")
+                if due <= 0:
+                    continue
+                transfer = self.payout(
+                    item, format(due, "f"), wallets[item],
+                    external_id="sweep:%s:%s" % (item, self.clock()),
+                )
+                transfers.append({**transfer, "status": "submitted"})
+            except StoreError as exc:
+                errors.append({"asset": item, "code": exc.code, "message": exc.detail})
+        if not transfers and errors:
+            first = errors[0]
+            raise StoreError(409 if first["code"].startswith(("payout_", "wallet_"))
+                             else 502, first["code"], first["message"])
+        message = (
+            "已发起转入，款项将进入您填写的收款钱包"
+            if transfers else "当前暂无可转入余额，到账后可再次点击"
+        )
+        return {"ok": True, "transfers": transfers, "errors": errors, "message": message}
+
+    def auto_payout(self, order_id: str, asset: str, amount: str) -> Optional[Dict[str, Any]]:
+        """Best-effort transfer into the merchant's wallet after settlement."""
+        binding = self.storefront.gateway_binding()
+        if binding is None:
+            return None
+        wallets = dict(binding.get("wallets") or {})
+        destination = wallets.get(str(asset or "").upper(), "")
+        if not destination or not binding.get("payout_secret"):
+            return None
+        try:
+            due = Decimal(str(amount or "0"))
+        except InvalidOperation:
+            return None
+        if due <= 0:
+            return None
+        try:
+            return self.payout(str(asset).upper(), format(due, "f"), destination,
+                               external_id="order:%s:%s" % (order_id, asset))
+        except StoreError:
+            return None
+
+    def sweep_capability(self) -> Dict[str, Any]:
+        config = self.storefront.payment_config()
+        wallets = config.get("gateway_wallets") or {}
+        applied = bool(wallets) and bool(config.get("gateway_payout_secret_set"))
+        return {
+            "applied": applied,
+            "capability": "auto_wallet_payout",
+            "message": "顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预",
         }
 
     def _require_binding(self) -> Dict[str, Any]:
         binding = self.storefront.gateway_binding()
         if binding is None or not binding.get("api_key"):
             raise StoreError(409, "gateway_not_configured",
-                             "请先保存内网收款节点地址与访问密钥")
+                             "安全收款服务尚未启用，请点击一键启用")
         return binding
 
 
@@ -483,7 +666,7 @@ def self_test() -> List[str]:
             check("health_maps_synced_to_ready_label",
                   health["overall"] == "ready"
                   and health["assets"][0]["status"] == "ready"
-                  and health["assets"][0]["label"] == "节点就绪")
+                  and health["assets"][0]["label"] == "收款就绪")
             mode["balance"] = "Offline"
             check("health_maps_offline_to_offline_label",
                   service.health()["assets"][0]["status"] == "offline")
@@ -518,8 +701,8 @@ def self_test() -> List[str]:
                   failed["ok"] is False and failed["code"] == "gateway_auth_failed"
                   and "secret-traceback-marker" not in json.dumps(failed)
                   and "Bad API key" not in json.dumps(failed))
-            check("sweep_proxy_is_honest_about_manual_node_setup",
-                  service.sweep_capability()["capability"] == "manual_node_setup")
+            check("sweep_capability_names_automatic_wallet_payout",
+                  service.sweep_capability()["capability"] == "auto_wallet_payout")
         finally:
             db.close()
     return checks

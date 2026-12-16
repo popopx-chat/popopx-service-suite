@@ -16,9 +16,12 @@
 # create/reuse .venv, install gateway/requirements.txt, provision the chat
 # node when POPOPX_INSTALL_CLI_NODE is true (the default: the official
 # popopx-chat CLI binary, SHA-256 verified, kept in ./bin and supervised on
-# 127.0.0.1:5225 with its state in ./data/cli-node), then run
-# `python -m app.main` in the foreground — Ctrl-C stops the node too. No .env
-# is written here. An unconfigured boot starts Setup Mode: the browser wizard
+# 127.0.0.1:5225 with its state in ./data/cli-node), provision and start the
+# bundled loopback-only payment engine on 127.0.0.1:5005 with freshly
+# generated credentials exported to the gateway (the setup wizard writes them
+# into .env and the gateway seals them into its database), then run
+# `python -m app.main` in the foreground — Ctrl-C stops the node and engine too.
+# No .env is written here. An unconfigured boot starts Setup Mode: the browser wizard
 # at /setup writes the 0600 .env (and a backup of any previous one), and the
 # same process hot-switches into the full gateway — no second command, no
 # manual restart. The one-time setup code prints in this terminal and lives
@@ -76,6 +79,11 @@ Chat node (on by default; this is what makes pushes work out of the box):
   POPOPX_NODE_VERSION            Release tag to pin (default latest).
   POPOPX_CLI_NODE_DISPLAY_NAME   First-run node identity; defaults to
                         POPOPX_SERVICE_NAME from .env when present.
+
+Local payment engine (on by default, loopback only):
+  POPOPX_CRYPTO_ENGINE_PORT      Loopback port for the bundled engine (default
+                        5005). Credentials are generated once, stored 0600 under
+                        <data-dir>/payment-engine and exported to the gateway.
 USAGE
 }
 
@@ -107,6 +115,13 @@ if [ -z "$ROOT" ]; then
   [ -f "$ROOT/gateway/app/main.py" ] || die "the downloaded tree has no gateway/app/main.py"
 fi
 log "source: $ROOT"
+
+# Shared with scripts/quickstart.sh: generates/loads the loopback payment-engine
+# credentials and supervises the bundled stdlib engine.
+PAY_ENGINE_HELPER="$ROOT/scripts/payment_engine_local.sh"
+[ -f "$PAY_ENGINE_HELPER" ] || die "the downloaded tree has no scripts/payment_engine_local.sh"
+# shellcheck disable=SC1090
+. "$PAY_ENGINE_HELPER"
 
 # ── pick an interpreter (3.10+, 3.11 preferred) ────────────────────────────
 version_of() {
@@ -155,6 +170,20 @@ CLI_NODE_NAME="${POPOPX_CLI_NODE_DISPLAY_NAME:-}"
 CLI_NODE_STATE="$ROOT/data/cli-node"
 NODE_REPO="popopx-chat/popopx-chat"
 NODE_PID=""
+PAY_ENGINE_PID=""
+
+cleanup_local_processes() {
+  local status=$?
+  trap - EXIT
+  if [ -n "${PAY_ENGINE_PID:-}" ]; then
+    kill "$PAY_ENGINE_PID" 2>/dev/null || true
+  fi
+  if [ -n "${NODE_PID:-}" ]; then
+    kill "$NODE_PID" 2>/dev/null || true
+  fi
+  exit "$status"
+}
+trap cleanup_local_processes EXIT
 
 # port_listening: 0 when something answers on 127.0.0.1:$1.
 port_listening() {
@@ -332,7 +361,6 @@ else
           --user-display-name "$CLI_NODE_NAME" \
           >>"$CLI_NODE_STATE/node.log" 2>&1 </dev/null ) &
       NODE_PID=$!
-      trap 'kill "$NODE_PID" 2>/dev/null || true' EXIT
       i=0
       while [ "$i" -lt 60 ] && ! port_listening "$CLI_NODE_PORT"; do
         i=$((i + 1))
@@ -351,6 +379,19 @@ else
   fi
 fi
 
+# ── local loopback payment engine: auto-provisioned, zero operator input ───
+# The engine binds 127.0.0.1 only; its port is chosen to avoid the gateway and
+# node ports. Credentials are generated in Python (never bash argv/stdout),
+# persisted 0600, exported into this process so the gateway seals them into
+# its database on boot, and the setup wizard writes them into .env.
+PAY_ENGINE_PORT="${POPOPX_CRYPTO_ENGINE_PORT:-5005}"
+provision_local_payment_engine_env \
+  "$VENV/bin/python" "$DATA_DIR/payment-engine/engine.env" "$PAY_ENGINE_PORT" \
+  "$PORT,$CLI_NODE_PORT" "$ROOT/.env"
+start_local_payment_engine \
+  "$VENV/bin/python" "$ROOT" "$DATA_DIR/payment-engine/engine.env" \
+  "$DATA_DIR/payment-engine/state.json" "$DATA_DIR/payment-engine/engine.log"
+
 # ── hand over to the gateway (an unconfigured boot IS the wizard) ──────────
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
@@ -366,6 +407,7 @@ log ""
 
 cd "$ROOT/gateway"
 # Foreground, not exec: the shell has to outlive the gateway so its EXIT trap
-# can stop the node. Ctrl-C reaches both anyway (one process group), but a
-# crashed gateway must not leave an orphan node holding port 5225.
+# can stop the node and payment engine. Ctrl-C reaches all of them anyway (one
+# process group), but a crashed gateway must not leave orphans holding 5225 or
+# the loopback payment port.
 "$VENV/bin/python" -m app.main --host "$HOST" --port "$PORT"

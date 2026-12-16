@@ -80,7 +80,9 @@ __all__ = ["Database", "now_ms", "SCHEMA_VERSION"]
 #: callback keys, enabled assets, neutral status cache and local sweep policy on
 #: the singleton row, and two additive tables for per-order channels and
 #: sanitized webhook audit rows.
-SCHEMA_VERSION = 17
+#: v18 adds per-coin receiving wallets and the sealed payout credential used to
+#: transfer settled funds into the merchant's own wallet automatically.
+SCHEMA_VERSION = 18
 
 
 #: One source of truth for the catalog table: the fresh schema and the v2→v3
@@ -1463,6 +1465,8 @@ CREATE TABLE IF NOT EXISTS store_payment_config (
     gateway_status_json TEXT NOT NULL DEFAULT '{}',
     gateway_checked_at_ms INTEGER NOT NULL DEFAULT 0,
     gateway_sweep_json  TEXT NOT NULL DEFAULT '{}',
+    gateway_wallets_json TEXT NOT NULL DEFAULT '{}',
+    gateway_payout_secret_sealed TEXT NOT NULL DEFAULT '',
     updated_at_ms       INTEGER NOT NULL
 );
 
@@ -3484,7 +3488,9 @@ class Database:
                         "btcpay_webhook_id", "btcpay_public_url", "gateway_base_url",
                         "gateway_api_key_sealed", "gateway_webhook_secret_sealed",
                         "enabled_assets_json", "gateway_status_json",
-                        "gateway_checked_at_ms", "gateway_sweep_json", "updated_at_ms",
+                        "gateway_checked_at_ms", "gateway_sweep_json",
+                        "gateway_wallets_json", "gateway_payout_secret_sealed",
+                        "updated_at_ms",
                     )
                     present = set()
                     if row is not None:
@@ -3522,6 +3528,8 @@ class Database:
                             " gateway_status_json TEXT NOT NULL DEFAULT '{}',"
                             " gateway_checked_at_ms INTEGER NOT NULL DEFAULT 0,"
                             " gateway_sweep_json TEXT NOT NULL DEFAULT '{}',"
+                            " gateway_wallets_json TEXT NOT NULL DEFAULT '{}',"
+                            " gateway_payout_secret_sealed TEXT NOT NULL DEFAULT '',"
                             " updated_at_ms INTEGER NOT NULL)"
                         )
                         if present:
@@ -3542,6 +3550,45 @@ class Database:
                             % len(violations)
                         )
                     conn.execute("PRAGMA user_version=17")
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        if from_version < 18:
+            # v18 keeps each merchant coin's receiving wallet address and the
+            # sealed payout credential on the singleton payment row. Additive
+            # columns, so no table rebuild is needed; a v17 file upgraded in the
+            # same connection already has them and the check is a no-op.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    columns = {
+                        str(info[1])
+                        for info in conn.execute(
+                            "PRAGMA table_info(store_payment_config)"
+                        ).fetchall()
+                    }
+                    if "gateway_wallets_json" not in columns:
+                        conn.execute(
+                            "ALTER TABLE store_payment_config ADD COLUMN"
+                            " gateway_wallets_json TEXT NOT NULL DEFAULT '{}'"
+                        )
+                    if "gateway_payout_secret_sealed" not in columns:
+                        conn.execute(
+                            "ALTER TABLE store_payment_config ADD COLUMN"
+                            " gateway_payout_secret_sealed TEXT NOT NULL DEFAULT ''"
+                        )
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            "schema v18 migration left %d foreign key violation(s)"
+                            % len(violations)
+                        )
+                    conn.execute("PRAGMA user_version=18")
                     conn.execute("COMMIT")
                 except Exception:
                     conn.execute("ROLLBACK")

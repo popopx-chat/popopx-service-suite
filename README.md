@@ -55,9 +55,16 @@ startup and lives `0600` in `.setup-state.json`; a direct-loopback browser may s
 proxied request never may. The whole flow is described in
 [Browser setup wizard](#browser-setup-wizard-setup).
 
+The one-command paths (`install.sh`, `scripts/quickstart.sh`, `install_ubuntu22.sh` and
+`install_macos.sh`) also auto-provision and start the bundled loopback-only payment engine on
+`127.0.0.1:5005` (configurable with `POPOPX_CRYPTO_ENGINE_PORT` / `--crypto-engine-port`):
+high-entropy API, callback and payout credentials are generated into a `0600` file (never
+printed), exported to the gateway, and sealed into SQLite on boot, so a fresh merchant console
+opens with 「安全收款通道已就绪」 and needs no manual intranet address or key entry.
+
 The release-1.x zero-config bootstrap is unchanged and still one flag away: setting
 `POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
-signing seed and the v17 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
+signing seed and the v18 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
 files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
 pinned `v1.2.0` quickstart script does, because that release predates the wizard.
 Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
@@ -130,7 +137,7 @@ and the node address must be a `ws(s)://` URL — production demands `wss://` fo
 node and records the remote opt-in. Every one of these is optional: skipping them writes
 the safe defaults and nothing degrades at boot.
 
-**Apply is the only write.** `POST /api/v1/setup/apply` composes the *entire* 103-key
+**Apply is the only write.** `POST /api/v1/setup/apply` composes the *entire* 110-key
 `.env` from the template (operator values and comments preserved, unknown non-POPOPX extras
 never carried in), runs the text through the real `load_config` on a temporary file before
 committing (a composed file the loader would refuse can never land as `.env`), then writes
@@ -244,10 +251,12 @@ popopx-service-suite/
 ├── install_macos.sh         production install (macOS, launchd native, no docker mode)
 ├── install.sh               one-command launch → browser setup wizard at /setup (checkout or curl | bash)
 ├── start_macos.sh           one-command dev start (macOS, venv + local node)
-├── docker-compose.yml       gateway + node, two services
+├── docker-compose.yml       gateway + node + crypto-engine (payments profile, loopback only)
 ├── .env.example             every configuration key, commented; copy to .env
+├── deploy/payment-engine/   bundled lightweight loopback payment engine (Dockerfile + stdlib engine.py)
 ├── scripts/
 │   ├── popopx-suite         operator CLI: popopx-suite update status|check|apply|update|daemon
+│   ├── payment_engine_local.sh  shared credential provisioning + engine supervisor (install.sh / quickstart.sh)
 │   └── quickstart.sh        30-second zero-config launch (checkout, or pinned curl | bash)
 ├── official_tools/
 │   ├── gen_voucher.py       offline POPX-CP voucher minting and verification
@@ -284,7 +293,7 @@ popopx-service-suite/
   the `ImportError`
   text appended (`gateway/app/main.py:3916`). What a standard-library-only machine *can* do is
   run 80 of the 83 self-test groups, because the runner names the three that need those wheels
-  as `SKIPPED` — that is what the **4567 checks across 80 groups** figure below is, and it is
+  as `SKIPPED` — that is what the **4568 checks across 80 groups** figure below is, and it is
   not a gateway answering requests.
 - Python 3.11 is the **only supported production interpreter** (decision D1,
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`). Python 3.9 remains in CI as a
@@ -293,6 +302,11 @@ popopx-service-suite/
   is retired.
 - A running `popopx-agent` / `popopx-chat` node exposing its WebSocket control API on
   `127.0.0.1:5225`.
+- On Ubuntu, Docker Engine + the Compose plugin when using the default `--mode docker`; the
+  installer installs `docker.io`, `containerd`, `runc` and `docker-compose-plugin` from the
+  Ubuntu archive unless `--skip-apt` is given. The bundled payment engine runs under the
+  `payments` Compose profile or as a native systemd/launchd service, and always binds loopback
+  only (`127.0.0.1`).
 
 ## Quick start — macOS (development, iPhone debugging)
 
@@ -332,10 +346,21 @@ the file exists, not that the two containers come up.
 sudo ./install_macos.sh                 # launchd native; binds 127.0.0.1 only by default
 sudo ./install_macos.sh --lan           # explicit opt-in to 0.0.0.0 — see divergence 2 below
 sudo ./install_macos.sh --with-node     # adds a second LaunchDaemon for the node (_popopx-node)
+sudo ./install_macos.sh --crypto-engine-port 5005   # loopback payment engine port (default 5005)
 ./install_macos.sh --check              # read-only preflight: zero writes, needs no root
 ./install_macos.sh --dry-run            # renders both plists and the env file to a temp dir
 sudo ./install_macos.sh --uninstall     # service, account, code and config go; the state dir stays
 ```
+
+Both modes also set up the bundled loopback payment engine automatically. On macOS it is a
+dedicated `com.popopx.payment-engine` LaunchDaemon under `_popopx-pay` (UID 452):
+`install_payment_engine_unit` renders a `0600` `payment-engine.conf` (`ENGINE_BIND=127.0.0.1`,
+loopback port, state under `/usr/local/var/popopx-service-suite-payments`), installs a wrapper
+that refuses any non-loopback bind before `exec`, bootstraps the job and waits for `/healthz`.
+`ensure_crypto_gateway_env` backfills the seven `POPOPX_CRYPTO_*` keys into the gateway env
+file without printing values; `--check` and `--dry-run` validate the port and lint the wrapper
+and plist; `--uninstall` removes the payment daemon and role account (state is kept unless
+`--purge-state`).
 
 `--with-node` on macOS now: detects the architecture (arm64/x86_64), downloads the matching
 `popopx-chat-macos-{aarch64,x86-64}` binary from the official `popopx-chat/popopx-chat` GitHub Releases,
@@ -387,7 +412,7 @@ Three choices **deliberately diverge from Ubuntu**, and the script prints all th
    only it set those headers, or you do not use `--lan`. The script never touches a firewall
    rule.
 3. `src` is installed as `root:wheel 0755` and **deliberately not chowned to the service
-   account** (diverging from `install_ubuntu22.sh:484`): a daemon should not be able to edit
+   account** (diverging from `install_ubuntu22.sh:577`): a daemon should not be able to edit
    its own code. The price is that the logs are private too — launchd creates
    `gateway.err.log`/`gateway.out.log` under `Umask 077`, owner `_popopx`, mode 0600, so
    reading them takes sudo, which is the same posture as reading the journal on Ubuntu.
@@ -456,8 +481,19 @@ git clone https://github.com/popopx-chat/popopx-service-suite
 cd popopx-service-suite
 sudo ./install_ubuntu22.sh                # default --mode docker: gateway (+ node) as containers
 sudo ./install_ubuntu22.sh --mode native  # venv + systemd unit, no containers
-./install_ubuntu22.sh --help              # --with-node / --port / --skip-apt
+./install_ubuntu22.sh --help              # --with-node / --port / --skip-apt / --crypto-engine-port
 ```
+
+Both modes auto-provision the bundled loopback payment engine. Docker mode installs
+`docker.io` and `docker-compose-plugin` from the Ubuntu archive unless `--skip-apt`, builds
+`crypto-engine`, and starts it with `--profile payments` on an isolated bridge publishing only
+`127.0.0.1:${POPOPX_CRYPTO_ENGINE_PORT:-5005}:8080`. Native mode writes
+`popopx-payment-engine.service` (`ENGINE_BIND=127.0.0.1`, state under
+`${STATE_DIR}/payment-engine/state.json`) and wires `Wants=`/`After=` into the gateway unit.
+`ensure_crypto_gateway_env` idempotently writes the seven `POPOPX_CRYPTO_*` settings into the
+`0600` env file (existing non-empty values always win; secrets are generated in Python and
+never printed); the engine starts first and the gateway seals the credentials into SQLite on
+boot.
 
 `--with-node` in native mode now: detects the architecture (x86_64/aarch64), downloads the matching
 `popopx-chat-ubuntu-22_04-{x86_64,aarch64}` binary from the official `popopx-chat/popopx-chat` GitHub
@@ -479,9 +515,9 @@ Clone it wherever you like — `/opt/popopx-service-suite/src` is the installer'
 your checkout: docker mode copies the compose file, `gateway/`, `official_tools/` and
 `LICENSE` into it, native mode copies the whole repo minus `.git` and keeps the previous copy
 as `src.prev`. It needs root, `curl`, `systemctl`, `python3` and (unless `--skip-apt`) apt.
-Both modes then write a per-host env file with three values
-— `POPOPX_ADMIN_TOKEN`, `POPOPX_ALERT_WEBHOOK_TOKEN`, `POPOPX_GATEWAY_PORT` — at mode 0600,
-values never displayed. If that file already exists the installer keeps it (the pre-run copy
+Both modes then write a per-host env file with the three bootstrap values
+(`POPOPX_ADMIN_TOKEN`, `POPOPX_ALERT_WEBHOOK_TOKEN`, `POPOPX_GATEWAY_PORT`) plus the seven
+loopback payment-engine settings (`POPOPX_CRYPTO_*`) at mode 0600, values never displayed. If that file already exists the installer keeps it (the pre-run copy
 goes to `.env.bak.<utc>`) and refuses to let `--port` overwrite what is in it, because the
 gateway reads its socket from that file and nothing else. Where the file lives is the one
 thing the modes differ on operationally: `src/.env` for compose to read in docker mode,
@@ -1315,8 +1351,11 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   `external_id` and `(order_id, asset)`) and `store_crypto_webhook_audit` (sanitized reason
   codes only), and widens the `store_payment_config` CHECK to `selfhosted_crypto` plus
   `gateway_base_url`, `gateway_api_key_sealed`, `gateway_webhook_secret_sealed`,
-  `enabled_assets_json`, `gateway_status_json`, `gateway_checked_at_ms` and
-  `gateway_sweep_json`.
+  `enabled_assets_json`, `gateway_status_json`, `gateway_checked_at_ms`,
+  `gateway_sweep_json`, `gateway_wallets_json` and `gateway_payout_secret_sealed`. **v18**
+  adds the last two columns through guarded additive `ALTER TABLE` statements (no table
+  rebuild), storing each merchant coin's receiving wallet address and the Vault-sealed payout
+  credential; the v17→v18 migration is idempotent and keeps legacy rows.
 - **Console**: 开放生态 → 「线上店铺与账本」 is the merchant workbench over all 52 store and
   ledger routes: a top strip answers open/closed plus chat funnelling (a one-click
   「设为营业中」, copyable trigger phrases, and a jump to the connect-card sender — a
@@ -1332,13 +1371,16 @@ pinned byte-exact test vector — lives in [`docs/PAP-PROTOCOL-V1.md`](docs/PAP-
   with the advanced manual endpoint/key fold; once BTCPay is configured, the 「我的 Store 与
   收款钱包（非托管只读）」 card shows the Store ID, masked pubkey, first three derived
   addresses with a verification prompt, a wallet-replacement dialog and the latest 20
-  invoices. The payment form also renders the folded four-step gateway wizard
-  (第 1 步 isolated intranet node and address rules; 第 2 步 API key and callback
-  verification key with masked-after-save fields and one-click copy of the merchant's
-  callback URL; 第 3 步 cold-wallet sweep destination/threshold and enabled-coin toggles;
-  第 4 步 one-click 测试连接 covering connectivity, per-coin 就绪 / 同步中 / 离线 badges
-  and test-invoice capability), plus a dashboard with per-coin status badges, a recent
-  invoice stream and a key-rotation dialog. The buyer drill, directory and ledger live under a folded developer-tools
+  invoices. With `selfhosted_crypto`, the payment panel defaults to a commercial
+  receiving-settings card: a top 「安全收款通道已就绪」 badge (or one-click
+  「一键启用收款服务」 when not yet initialized), per-coin checkboxes for
+  USDT-TRC20 / USDT-POLYGON / BTC / LTC with the merchant's own receiving-wallet address
+  (one-click 一键粘贴, format-friendly validation, save-and-take-effect) and the plain-language
+  note 「顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预」. Developer fields
+  (intranet endpoint, webhook callback URL, access keys) are tucked into the folded
+  「高级接入设置（一般无需修改）」. Below, the 「收款到账与自动转入」 card offers
+  「立即转入我的钱包」 and a 「更新安全凭据」 dialog, alongside per-coin 就绪 / 同步中 / 离线
+  badges and the recent invoice stream. The buyer drill, directory and ledger live under a folded developer-tools
   section. Every call is declared in the console API table, so the drift gate covers
   them like every other route.
 - **Tests**: `gateway/tests/test_federated_store.py` (15 cases) builds **two independent
@@ -1403,7 +1445,7 @@ command, legacy crash window, no downgrade path, the 2026-12-13 key ceremony) li
 
 ## API overview
 
-384 routes. The 314 declared in this file's tree are printed by
+386 routes. The 316 declared in this file's tree are printed by
 `python3 -m app.main --print-routes`, which also asserts that every admin route is covered by
 the token. The nine plugins add the other 70 (`workflow_webhook` 12, `alert_ops` 10,
 `web3_bridge` 9, `polls` 8, `ai_agent` 6, `privacy_sso` 6, `carddav_connector` 6,
@@ -1482,7 +1524,11 @@ the script-free public checkout page `GET /checkout/{order_id}`, the public prov
 authenticated callback `POST /api/v1/store/payment/crypto-gateway/callback`, and three
 admin routes — `GET /api/v1/store/admin/payment/gateway/status`, `POST
 /api/v1/store/admin/payment/gateway/test` and `POST
-/api/v1/store/admin/payment/gateway/rotate`. Seventy-one routes are public: the two catalog
+/api/v1/store/admin/payment/gateway/rotate`. The bundled payment-engine batch adds two
+root-token admin routes: `POST /api/v1/store/admin/payment/gateway/enable` (one-click enable
+from installer-provisioned credentials) and `POST
+/api/v1/store/admin/payment/gateway/payout` (immediate transfer of settled balance into the
+merchant's wallet). Seventy-one routes are public: the two catalog
 `GET`s, the twenty store/directory entries (anonymous pairwise trade, one-shot delivery,
 provider HMAC and self-signed manifests), the two connector webhooks authenticate with the
 provider's HMAC (no admin token), the eight Service Suite doors (three marketplace
@@ -1542,7 +1588,7 @@ internal function, so a failure still answers 200 and the body's `error` is the 
 
 ## Configuration
 
-Every key lives in the root [`.env.example`](.env.example) (103 keys, each commented — count
+Every key lives in the root [`.env.example`](.env.example) (110 keys, each commented — count
 them with `grep -cE '^[A-Z0-9_]+=' .env.example`);
 `cp .env.example .env` and edit that. Lookup order is `--env <path>` → `$POPOPX_ENV_FILE` →
 `.env` at the repository root, and process environment overrides keys from the file (the
@@ -1590,11 +1636,19 @@ store payment surface DB-configured as before). The store-payments batch adds tw
 auto-provision pipeline and wallet manager call) and `POPOPX_BTCPAY_PROVISION_ADMIN_KEY`
 (empty by default — auto-provision answers 503 `btcpay_provision_not_configured` with the
 message 「当前节点未配置公共 BTCPay 自动开通密钥，请使用手动填写或个人直连地址模式」 while
-manual and `direct_address` modes keep working; never echoed).
+manual and `direct_address` modes keep working; never echoed). The bundled payment-engine
+batch adds seven: `POPOPX_CRYPTO_ENGINE_PORT` (default 5005, loopback only),
+`POPOPX_CRYPTO_GATEWAY_URL` (default `http://127.0.0.1:5005`),
+`POPOPX_CRYPTO_GATEWAY_API_KEY`, `POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET` and
+`POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET` (installer-minted high-entropy secrets in the `0600`
+env file, never displayed), `POPOPX_CRYPTO_GATEWAY_ADMIN_USER` (default `admin`) and
+`POPOPX_CRYPTO_GATEWAY_ENABLED_ASSETS` (default `USDT-TRC20,USDT-POLYGON,BTC,LTC`). On boot
+the gateway seals them into `store_payment_config`; when they are absent the console offers
+the one-click enable button instead.
 
 Both production paths keep that file outside the working copy and **readable only by its
 owner**: Ubuntu's native mode at `/etc/popopx-service-suite/env` (the unit's `EnvironmentFile=`
-line, `install_ubuntu22.sh:602`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
+line, `install_ubuntu22.sh:747`), macOS at `/usr/local/etc/popopx-service-suite/env`. launchd
 has no `EnvironmentFile=` key, so the plist exports exactly one variable, `POPOPX_ENV_FILE`,
 pointing at it (`config.py:826` honours it), and never a port or an address — process env
 outranks the file's values (`config.py:833-836`), so a second copy in the plist would be a
@@ -1629,12 +1683,12 @@ copying as the last step by `start_macos.sh`, `install_macos.sh` and `install_ub
 
 The authoritative count is the last line that command prints. On this machine on 2026-12-15
 a wheel-less venv (3.11.18, `python -m venv --without-pip`, no `cryptography`, no `fastapi`)
-measured **4567 checks across 80 groups**: `app.crypto_service.crypto_self_test` (needs
+measured **4568 checks across 80 groups**: `app.crypto_service.crypto_self_test` (needs
 `cryptography`), `app.opaque_invite_codec.opaque_invite_self_test` (also `cryptography`) and
 `app.main.http_self_test` (needs `fastapi`) were named as `SKIPPED` by the runner, which prints
 "those paths are NOT verified here" — those three groups ran zero checks here, which is not the
 same as having run and not been counted. Re-running inside a venv that has
-`gateway/requirements.txt` installed measures **4849 checks across 83 groups**, and the
+`gateway/requirements.txt` installed measures **4850 checks across 83 groups**, and the
 difference is exactly those three groups, the vault's real-cryptography branch, the
 runtime-config service's 32 AES-GCM checks, the official channel's 18 wheel-only checks, the
 4+2 real-signature checks in `marketplace.manifest`/`marketplace.store`, the PAP group's
@@ -1650,7 +1704,7 @@ e2e dispatch/callback/replay checks collapse into one named `pap_crypto_unavaila
 assertion without the wheel), while `commerce.ed25519` is 15-versus-12 (its DER-encoded
 signature cross-check needs the wheel; the pure-Python RFC 8032 path itself runs both ways), so
 `4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639` → re-measured this batch as
-`4567 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4849`. The Phase 2.5 batch adds the
+`4568 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4850`. The Phase 2.5 batch adds the
 same 48 checks to both tiers (config field parity 2, `presets.booking_concierge` 1 — the
 tamper assertion now flips the signature's first character and proves it changed —,
 `commerce.booking` 27, `commerce.giftcards` 18). The Service Suite 2.0 batch adds the same
@@ -1719,11 +1773,13 @@ legacy options; none need a wheel. The self-hosted crypto gateway batch adds the
 one new stdlib group, `commerce.shkeeper_adapter` 22 (asset catalogue mapping,
 Synced/Syncing/Offline → neutral 节点就绪/区块同步中/节点离线 labels, payment URI
 schemes per asset, sanitized health/quote/invoice shapes that never echo an
-upstream error body); none need a wheel. The protocol layer is the same 323 checks on both
+upstream error body); none need a wheel. The bundled payment-engine batch adds one
+dynamic config check on both tiers (`app.config` 260→261) for the documented numeric
+default of `POPOPX_CRYPTO_ENGINE_PORT=5005`. The protocol layer is the same 323 checks on both
 interpreters: without `cryptography` the new invite assertions verify the named
 `invite_crypto_unavailable` degradation instead of being skipped. Every figure above was
-re-measured on 2026-12-15 in the repository `.venv`'s 3.9.6 (fastapi 0.128.8): **4849
-checks across 83 groups, exit 0** with the wheels installed and **4567 / 79** in
+re-measured on 2026-12-15 in the repository `.venv`'s 3.9.6 (fastapi 0.128.8): **4850
+checks across 83 groups, exit 0** with the wheels installed and **4568 / 80** in
 wheel-less venvs (measured on both 3.9.6 and 3.11.18);
 CI re-measures both 3.9 and 3.11 on every push.
 The three updater groups are `updater.manifest` (37), `updater.audit` (9) and
@@ -1920,21 +1976,27 @@ tamper/scope/expiry refusals and entitlement unlock, the ecommerce mixed physica
 order splits settlement and pushes verified fulfillment cards, admin broadcast builds
 signed video/product cards with validation refusals, a real loopback WebSocket fake node
 receives dual-frame text+card deliveries and idempotent `notify_events` rows, and a v15
-database migrates to v16 without losing legacy campaigns. The self-hosted crypto gateway batch adds `test_shkeeper_gateway.py` (5
+database migrates to v16 without losing legacy campaigns. The self-hosted crypto gateway batch adds `test_shkeeper_gateway.py` (8
 cases): safe intranet URL validation, vault sealing/masking and rotation,
-v16→v17 migration, multi-coin quote/order `payment_channels` over an injected
+v16→v17 and v17→v18 migrations, multi-coin quote/order `payment_channels` over an injected
 transport with a script-free CSP checkout shell, the webhook rejection matrix
 (missing/wrong API key, missing/expired timestamp, bad signature, tampered raw
 body, asset/currency/amount mismatch, unpaid, unknown invoice), idempotent
-settlement with sanitized audit rows, admin status/test/rotate auth boundaries,
-and zero upstream-brand leakage in the built console and API responses.
+settlement with sanitized audit rows, per-coin wallet validation and automatic payout,
+installer credential bootstrap and one-click enable, admin status/test/rotate/payout auth
+boundaries, and zero upstream-brand leakage in the built console and API responses. The
+bundled payment-engine batch adds `test_payment_engine.py` (2 cases): the stdlib engine over
+real loopback HTTP (quote, invoice, HMAC-signed settlement callback, payout and insufficient
+balance refusal) and `scripts/payment_engine_local.sh` provisioning/starting/stopping the
+engine with `0600` credentials that never appear in output; `test_setup_wizard.py` grows to
+14 cases with installer-exported `POPOPX_CRYPTO_*` values persisted verbatim into `.env`.
 
 ```bash
 # Still from the repository root (cd .. if the block above left you in gateway/)
 python3.11 -m venv .venv                      # 3.11 is the suite's target interpreter
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 groups green, no SKIPPED (4849 here)
-../.venv/bin/python -m pytest                                # 414 passed across 32 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 83, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 13, privacy no-IP 15, node autodeploy 6, store payments 13, video mall 7, crypto gateway 5
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 groups green, no SKIPPED (4850 here)
+../.venv/bin/python -m pytest                                # 420 passed across 33 files: lifecycle 9, compute 23, presets 13, catalog 7, booking 6, ACL 7, review 6, approval 8, payment 6, commerce 4, docs 6, security 38, outbound-IDNA 6, node pool 14, runtime config 11, PAP 32, PAP pull 6, PAP SSRF 6, agent identity 12, self-test gate 83, federated store E2E 15, booking+gift cards 7, Service Suite E2E 9, signed update E2E 7, business E2E 7, health probes 7, setup wizard 14, privacy no-IP 15, node autodeploy 6, store payments 13, video mall 7, crypto gateway 8, bundled payment engine 2
 ```
 
 ### Remote CI (GitHub Actions)
@@ -1944,11 +2006,11 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 groups green, n
 jobs:
 
 - `self-test` matrix on Python 3.9 and 3.11: installs `gateway/requirements-dev.txt`, then
-  requires the self-test line `4849 checks passed across 83 groups` with no
-  `group(s) skipped`, and pytest `414 passed`.
+  requires the self-test line `4850 checks passed across 83 groups` with no
+  `group(s) skipped`, and pytest `420 passed`.
 - `wheel-less`: on 3.11, creates an empty venv with `python -m venv --without-pip`, first
   asserts that `fastapi` and `cryptography` both fail to import, then requires
-  `4567 checks passed across 80 groups` with exactly 3 named SKIPPED groups
+  `4568 checks passed across 80 groups` with exactly 3 named SKIPPED groups
   (`crypto_self_test`, `opaque_invite_self_test`, `http_self_test`).
 - `compile-gate` matrix on 3.9 and 3.11: `python -m compileall -q gateway` over every `.py`
   file in the tree (refusing to pass on fewer than 50 files).

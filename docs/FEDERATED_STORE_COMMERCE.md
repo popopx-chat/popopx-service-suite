@@ -357,7 +357,10 @@ adds the video channel; **v17** adds `store_crypto_channels` (unique `external_i
 widens the `store_payment_config` provider CHECK to `selfhosted_crypto` with
 `gateway_base_url`, `gateway_api_key_sealed`, `gateway_webhook_secret_sealed`,
 `enabled_assets_json`, `gateway_status_json`, `gateway_checked_at_ms` and
-`gateway_sweep_json`. The v16→v17 migration is idempotent and keeps legacy rows.
+`gateway_sweep_json`. **v18** adds `gateway_wallets_json` (per-coin merchant receiving
+wallet addresses) and `gateway_payout_secret_sealed` (Vault-sealed payout credential)
+through guarded additive `ALTER TABLE` statements (no table rebuild); the v17→v18
+migration is idempotent and keeps legacy rows.
 
 ## 13. Refusal table
 
@@ -411,6 +414,8 @@ Self-hosted crypto gateway additions:
 | `unknown_invoice` | 404 | callback matches no active channel |
 | `asset_mismatch` / `currency_mismatch` / `amount_mismatch` | 400 | callback claims disagree with the channel |
 | `payment_not_complete` | 409 | callback reports unpaid |
+| `invalid_wallet_address` | 400 | wallet address malformed for the selected coin |
+| `payout_credentials_missing` | 409 | payout requested before the payout credential is sealed |
 
 ## 14. Threat notes
 
@@ -440,7 +445,7 @@ Self-hosted crypto gateway additions:
 
 ## 15. Measurement
 
-- `gateway/tests/test_federated_store.py` — 13 pytest cases over real HTTP with
+- `gateway/tests/test_federated_store.py` — 15 pytest cases over real HTTP with
   two independent Gateways (`node A` billing off, `node B` billing on) and two
   SQLite files: manifest sign/verify both ways, tamper/self-ingest/key-pinning
   refusals, database isolation, anonymous quote comparison, cross-node quote
@@ -459,20 +464,28 @@ Self-hosted crypto gateway additions:
   a tampered card record and a foreign-store card are refused; plus the
   one-shot anonymous check-in credential and the admin/public auth boundary.
 - Self-test groups on both interpreter tiers: `commerce.ed25519` (15 with the
-  `cryptography` wheel / 12 without), `commerce.storefront` 24,
-  `commerce.trading` 35, `commerce.booking` 27, `commerce.giftcards` 18,
-  `commerce.directory` 6, `commerce.mcp` 12.
-- `gateway/tests/test_shkeeper_gateway.py` (5 cases, 2026-12-15) covers config
-  validation/sealing/masking/rotation, the v16→v17 migration, multi-coin
+  `cryptography` wheel / 12 without), `commerce.storefront` 30, `commerce.btcpay` 15,
+  `commerce.trading` 41, `commerce.booking` 27, `commerce.giftcards` 18,
+  `commerce.directory` 6, `commerce.mcp` 12 and `commerce.shkeeper_adapter` 22.
+- `gateway/tests/test_shkeeper_gateway.py` (8 cases, 2026-12-16) covers config
+  validation/sealing/masking/rotation, the v16→v17 and v17→v18 migrations, multi-coin
   quote/order `payment_channels` over an injected transport with the CSP checkout shell,
   the webhook rejection matrix and idempotent settlement with sanitized audit rows,
-  admin auth boundaries, and zero upstream-brand leakage in the built console and API.
-- Self-test additions: `commerce.shkeeper_adapter` 22 on both tiers. The full suite
-  counts live in `README.md` and are re-measured by CI; at the 2026-12-15 merge:
-  **4849 checks / 83 groups wheeled, 4567 / 80 wheel-less (3 named SKIPPED), pytest
-  414 passed**, 314 declared routes (384 total, 71 public), schema v17.
-- Not measured here: live provider settlement against a real merchant account,
-  and browser-clicked console flows for the store panel (covered by the console
-  drift gate, not by a browser session in this delivery). The self-hosted crypto
-  gateway integration is verified over HTTP with an injected upstream transport, not
-  against a live upstream node, and its wizard/dashboard has not had a browser UI pass.
+  per-coin wallet validation and automatic payout, installer credential bootstrap and
+  one-click enable, admin auth boundaries, and zero upstream-brand leakage in the built
+  console and API. `gateway/tests/test_payment_engine.py` (2 cases) exercises the bundled
+  stdlib engine over real loopback HTTP and the `scripts/payment_engine_local.sh`
+  provisioning/start/stop flow with `0600` credentials that never appear in output;
+  `gateway/tests/test_setup_wizard.py` grows to 14 cases with installer-exported
+  `POPOPX_CRYPTO_*` values persisted verbatim into `.env`.
+- Self-test additions: `commerce.shkeeper_adapter` 22 on both tiers plus one dynamic
+  config check (`app.config` 260→261) pinning the `POPOPX_CRYPTO_ENGINE_PORT=5005`
+  default. The full suite counts live in `README.md` and are re-measured by CI; at the
+  2026-12-16 batch:
+  **4850 checks / 83 groups wheeled, 4568 / 80 wheel-less (3 named SKIPPED), pytest
+  420 passed**, 316 declared routes (386 total, 71 public), schema v18.
+- Not measured here: live provider settlement against a real merchant account or a live
+  upstream payment node, and browser-clicked console flows for the store panel (covered
+  by the console typecheck, build, drift gate and white-label scan, not by a browser
+  session in this delivery). The bundled loopback engine is exercised by real local
+  HTTP tests with a JSON state file, not against a live on-chain node or real wallet.

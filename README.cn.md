@@ -47,8 +47,14 @@ POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/a
 `.setup-state.json`；直连 loopback 的浏览器可免码，经代理的请求绝不免。完整流程见
 [浏览器初始化向导](#浏览器初始化向导setup)。
 
+一条命令路径（`install.sh`、`scripts/quickstart.sh`、`install_ubuntu22.sh` 与
+`install_macos.sh`）也会自动预置并拉起内置的仅回环收款引擎（默认 `127.0.0.1:5005`，可用
+`POPOPX_CRYPTO_ENGINE_PORT` / `--crypto-engine-port` 修改）：高强度 API、回调与出款凭据由
+Python 生成到 `0600` 文件（永不打印），导出给网关并在启动时封存进 SQLite，因此全新商户
+后台打开即显示「安全收款通道已就绪」，无需手工填写任何内网地址或密钥。
+
 1.x 版的零配置引导原样保留、只差一个显式开关：设置 `POPOPX_ZERO_CONFIG=on` 即生成管理员
-令牌、保险库主密钥、商户签名种子与 v17 SQLite 数据库，落在 `POPOPX_DATA_DIR`（默认
+令牌、保险库主密钥、商户签名种子与 v18 SQLite 数据库，落在 `POPOPX_DATA_DIR`（默认
 `~/.popopx`；目录 `0700`、文件 `0600`），并且只把管理员令牌打印一次——钉死的 `v1.2.0`
 quickstart 脚本走的正是这条路，因为那个 Release 早于本向导。无论哪条路径完成配置，都打开
 控制台（默认 `http://127.0.0.1:8080/#business`）：三步免费开店向导会从 8 个行业模板里
@@ -110,7 +116,7 @@ curl -fsSL https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/ma
 远程节点必须是 `wss://` 并记录远程放行。以上全部可跳过：不填就写安全默认值，启动时没有任何
 降级。
 
-**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 103 键 `.env`
+**apply 是唯一的写。** `POST /api/v1/setup/apply` 用模板组合出完整的 110 键 `.env`
 （保留操作者已有值与注释，绝不把非 POPOPX 杂项带进来），先让组合文本在临时文件上过一遍
 真实的 `load_config`（loader 会拒的文件永远落不成 `.env`），然后原子写入：原 `.env` →
 `.env.bak-<UTC>`（`0600`），新文件走 mkstemp + fchmod `0600` + fsync + `os.replace`。
@@ -205,10 +211,12 @@ popopx-service-suite/
 ├── install_macos.sh         生产安装（macOS，launchd 原生，没有 docker 模式）
 ├── install.sh               一键启动 → 浏览器初始化向导 /setup（检出或 curl | bash）
 ├── start_macos.sh           开发一键启动（macOS，venv + 本机节点）
-├── docker-compose.yml       网关 + 节点两服务
+├── docker-compose.yml       网关 + 节点 + crypto-engine（payments profile，仅回环）
 ├── .env.example             全部配置项与注释；复制为 .env
+├── deploy/payment-engine/   内置轻量仅回环收款引擎（Dockerfile + stdlib engine.py）
 ├── scripts/
 │   ├── popopx-suite         运维入口：popopx-suite update status|check|apply|update|daemon
+│   ├── payment_engine_local.sh  共享凭据预置与引擎守护（install.sh / quickstart.sh）
 │   └── quickstart.sh        30 秒零配置启动（仓库内直跑，或钉死源 curl | bash）
 ├── official_tools/
 │   ├── gen_voucher.py       POPX-CP 算力码离线铸造与校验
@@ -243,7 +251,7 @@ popopx-service-suite/
   没有「降级 HTTP 路径」这回事：`create_app()` 直接抛 `RuntimeError: FastAPI is not installed;
   run ./start_macos.sh, ./install_macos.sh or ./install_ubuntu22.sh first`（后面拼 `ImportError` 原文，见
   `gateway/app/main.py:3916`）。这种机器能做的是跑 83 组自检里的 80 组——运行器会把依赖那两个
-  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4567 条 / 80 组** 就是这么来的，它不是一台正在
+  wheel 的组点名 `SKIPPED`。下面「自检」里的 **4568 条 / 80 组** 就是这么来的，它不是一台正在
   应答的网关。
 - Python 3.11 是**唯一受支持的生产解释器**（决策 D1，见
   `docs/audit/DECISION_D1_PYTHON39_AND_ANYIO_CVE.md`）。Python 3.9 仅保留为 CI 兼容性回归层：
@@ -251,6 +259,10 @@ popopx-service-suite/
   直至该层退役。
 - 需要一个正在运行的 `popopx-agent` / `popopx-chat` 节点，它的 WebSocket 控制口在
   `127.0.0.1:5225`。没有节点也能起服务，见下面「启动行为与插件开关」。
+- Ubuntu 默认 `--mode docker` 需要 Docker Engine 与 Compose 插件；未加 `--skip-apt` 时安装脚本会
+  从 Ubuntu 源安装 `docker.io`、`containerd`、`runc` 与 `docker-compose-plugin`。内置收款引擎以
+  `payments` Compose profile 或原生 systemd/launchd 服务运行，并且始终只绑定回环
+  （`127.0.0.1`）。
 
 ## 快速开始 — macOS（开发、iPhone 调试）
 
@@ -284,10 +296,19 @@ compose 起的是容器、它的 CMD 不归脚本文本管，所以那条断言�
 sudo ./install_macos.sh                 # launchd 原生；默认只绑 127.0.0.1
 sudo ./install_macos.sh --lan           # 明确改绑 0.0.0.0，暴露面见下面第三条
 sudo ./install_macos.sh --with-node     # 再加一个节点 LaunchDaemon（_popopx-node）
+sudo ./install_macos.sh --crypto-engine-port 5005   # 仅回环收款引擎端口（默认 5005）
 ./install_macos.sh --check              # 只读预检：零写入，不需要 root
 ./install_macos.sh --dry-run            # 把 plist 与 env 生成到临时目录并 plutil -lint
 sudo ./install_macos.sh --uninstall     # 服务、账号、代码、配置都删；状态目录默认保留
 ```
+
+两种模式也会自动配置内置仅回环收款引擎。macOS 上它是 `_popopx-pay`（UID 452）名下的独立
+`com.popopx.payment-engine` LaunchDaemon：`install_payment_engine_unit` 渲染 `0600` 的
+`payment-engine.conf`（`ENGINE_BIND=127.0.0.1`、回环端口、状态目录
+`/usr/local/var/popopx-service-suite-payments`），安装一个在 `exec` 前拒绝任何非回环绑定的
+包装脚本，引导任务并等待 `/healthz`。`ensure_crypto_gateway_env` 把七个 `POPOPX_CRYPTO_*`
+键幂等写回网关 env 文件且不打印值；`--check` 与 `--dry-run` 校验端口并 lint 包装脚本与
+plist；`--uninstall` 移除收款守护进程与角色账号（状态目录默认保留，`--purge-state` 才删）。
 
 `--with-node` 在 macOS 上现在会：探测架构（arm64/x86_64），从 `popopx-chat/popopx-chat` 官方 GitHub Releases
 动态下载对应的 `popopx-chat-macos-{aarch64,x86-64}` 二进制，SHA2-256 校验（digest 来自 release 的 `.digest` 字段
@@ -324,7 +345,7 @@ sudo ./install_macos.sh --uninstall     # 服务、账号、代码、配置都�
    无条件信任 `X-Forwarded-*`（uvicorn 以 `forwarded_allow_ips='*'` 运行），默认 `0.0.0.0` 等于"装完即
    整局域网可打"。要局域网可达必须显式 `--lan`，脚本同时会打印"要么配反代并只让反代改这些头，要么别用
    `--lan`"。防火墙任何一条规则都不代你加。
-3. `src` 装成 `root:wheel 0755`，**故意不 chown 给服务账号**（与 `install_ubuntu22.sh:484` 分歧）：
+3. `src` 装成 `root:wheel 0755`，**故意不 chown 给服务账号**（与 `install_ubuntu22.sh:577` 分歧）：
    守护进程不该能改自己的代码。代价是日志也得自己看——launchd 按 `Umask 077` 建
    `gateway.err.log`/`gateway.out.log`，属主 `_popopx`、0600，读它要 sudo，和 Ubuntu 上读 journal 同姿态。
 
@@ -376,8 +397,16 @@ git clone https://github.com/popopx-chat/popopx-service-suite
 cd popopx-service-suite
 sudo ./install_ubuntu22.sh                # 默认 --mode docker：网关（+节点）跑容器
 sudo ./install_ubuntu22.sh --mode native  # venv + systemd 单元，不用容器
-./install_ubuntu22.sh --help              # --with-node / --port / --skip-apt
+./install_ubuntu22.sh --help              # --with-node / --port / --skip-apt / --crypto-engine-port
 ```
+
+两种模式都会自动预置内置仅回环收款引擎。Docker 模式在未加 `--skip-apt` 时从 Ubuntu 源安装
+`docker.io` 与 `docker-compose-plugin`，构建 `crypto-engine`，并用 `--profile payments` 在隔离
+桥接网络上启动，只发布 `127.0.0.1:${POPOPX_CRYPTO_ENGINE_PORT:-5005}:8080`。原生模式写入
+`popopx-payment-engine.service`（`ENGINE_BIND=127.0.0.1`、状态目录
+`${STATE_DIR}/payment-engine/state.json`）并把 `Wants=`/`After=` 接进网关单元。
+`ensure_crypto_gateway_env` 把七项 `POPOPX_CRYPTO_*` 设置幂等写入 `0600` env 文件（已有非空值
+始终优先；密钥在 Python 中生成且永不打印）；引擎先启动，网关启动后把凭据封存进 SQLite。
 
 `--with-node` 在 native 模式下现在会：探测架构（x86_64/aarch64），从 `popopx-chat/popopx-chat` 官方 GitHub
 Releases 动态下载对应的 `popopx-chat-ubuntu-22_04-{x86_64,aarch64}` 二进制，SHA2-256 校验（优先用 `sha256sum`，
@@ -396,8 +425,9 @@ fallback 到 `shasum -a 256` 或 `openssl`），0755 装到 `/usr/local/bin/popo
 docker 模式只复制 compose 文件、`gateway/`、`official_tools/` 和 `LICENSE`，native 模式复制整个
 仓库并去掉 `.git`，上一份留成 `src.prev`。它只要 root、`curl`、`systemctl`、`python3`，
 以及（没加 `--skip-apt` 时）apt。两种模式都会写一份
-每主机独立的 env 文件，里面三个值——`POPOPX_ADMIN_TOKEN`、`POPOPX_ALERT_WEBHOOK_TOKEN`、
-`POPOPX_GATEWAY_PORT`——0600 权限、值不显示。文件已存在时脚本保留它（改前副本存成
+每主机独立的 env 文件，包含三个引导值（`POPOPX_ADMIN_TOKEN`、`POPOPX_ALERT_WEBHOOK_TOKEN`、
+`POPOPX_GATEWAY_PORT`）加上七项仅回环收款引擎设置（`POPOPX_CRYPTO_*`），0600 权限、值不显示。
+文件已存在时脚本保留它（改前副本存成
 `.env.bak.<utc>`），并且**不让 `--port` 覆盖文件里已有的值**，因为网关只从这份文件读它监听的
 端口。两种模式真正需要在运维上分清的是文件位置：docker 模式在 `src/.env` 交给 compose 读，
 native 模式在 `/etc/popopx-service-suite/env`，也就是 unit 的 `EnvironmentFile=`。
@@ -1064,7 +1094,10 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   `(order_id, asset)`）与 `store_crypto_webhook_audit`（只存脱敏原因码），并把
   `store_payment_config` 的 CHECK 扩宽到含 `selfhosted_crypto`，补上 `gateway_base_url`、
   `gateway_api_key_sealed`、`gateway_webhook_secret_sealed`、`enabled_assets_json`、
-  `gateway_status_json`、`gateway_checked_at_ms` 与 `gateway_sweep_json`。
+  `gateway_status_json`、`gateway_checked_at_ms`、`gateway_sweep_json`、
+  `gateway_wallets_json` 与 `gateway_payout_secret_sealed`。**v18** 通过带守卫的增量
+  `ALTER TABLE`（不重建表）补上最后两列，保存每个商户币种的收款钱包地址与 Vault 封存的
+  出款凭据；v17→v18 迁移幂等且保留既有行。
 - **控制台**：开放生态 → 「线上店铺与账本」覆盖全部 52 条店铺/账本路由，是商户的实战工作台：
   顶部状态条回答营业与否与聊天引流（一键「设为营业中」、可复制触发口令、跳转「发送连接卡
   片」——顾客必须先兑换连接卡，关键词回复与聊天进度才能送达）；商品价格按「元」输入、
@@ -1075,13 +1108,15 @@ task/workspace/node/capability 并带自己的 TTL，落库为 `pending`，只�
   provider 切换：`direct_address` 只显示收款地址、网络标签与静态说明（隐藏
   `endpoint_url`/`webhook_secret`），`btcpay` 顶部给出「一键自动开通」卡片并保留高级手动
   折叠区；BTCPay 配置后直接渲染「我的 Store 与收款钱包（非托管只读）」卡片——Store ID、
-  掩码公钥、前 3 个派生地址与核对提示、更换钱包弹窗及最近 20 笔发票表格。支付表单还提供
-  可折叠的 4 步接入配置向导（第 1 步：独立内网收款节点与地址规则；第 2 步：API Key 与
-  回调校验密钥，保存后只显掩码，并一键复制本商户 Webhook 回调 URL；第 3 步：冷钱包归集
-  地址/触发阈值与启用币种勾选；第 4 步：一键「测试连接」，覆盖连通性、逐币种「就绪 / 同步中 /
-  离线」徽章与测试发票能力），下方是逐币种状态徽章、最近发票流水与密钥轮换弹窗。买家演练、联邦
-  目录与账本收进默认折叠的开发者工具区。每个调用都登记在控制台 API 表中，和其他路由一样
-  被漂移闸覆盖。
+  掩码公钥、前 3 个派生地址与核对提示、更换钱包弹窗及最近 20 笔发票表格。选择
+  `selfhosted_crypto` 时，支付面板默认展示商业化收款配置卡片：顶部「安全收款通道已就绪」徽章
+  （尚未初始化时提供「一键启用收款服务」按钮），逐币种勾选 USDT-TRC20 / USDT-POLYGON /
+  BTC / LTC 并填写商户自己的收款钱包地址（支持一键粘贴、格式友好校验、保存即生效），配通俗
+  说明「顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预」；开发者字段（内网
+  服务地址、Webhook 回调 URL、访问密钥）收进折叠的「高级接入设置（一般无需修改）」。下方
+  「收款到账与自动转入」卡片提供「立即转入我的钱包」与「更新安全凭据」弹窗，并保留逐币种
+  「就绪 / 同步中 / 离线」徽章与最近发票流水。买家演练、联邦目录与账本收进默认折叠的
+  开发者工具区。每个调用都登记在控制台 API 表中，和其他路由一样被漂移闸覆盖。
 - **测试**：`gateway/tests/test_federated_store.py`（15 个用例）在同一进程里用**两个独立
   Gateway、两个独立 SQLite 文件**（节点 A 激活码模式，节点 B 开账本）跑真实 HTTP 的
   E2E A/B/C：双向清单签名/验签、篡改/自收录/换钥三种拒绝、物理数据库隔离；匿名买家比较
@@ -1131,7 +1166,7 @@ Release——缺少 `POPOPX_RELEASE_SIGNING_KEY` Secret 时它上传**未签名*
 
 ## 接口一览
 
-384 条路由。本文件声明的 314 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
+386 条路由。本文件声明的 316 条由 `python3 -m app.main --print-routes` 打印，同一条命令顺手断言
 "每条管理路由都被 token 盖住"；九个插件另贡献 70 条（`workflow_webhook` 12、`alert_ops` 10、
 `web3_bridge` 9、`polls` 8、`ai_agent` 6、`privacy_sso` 6、`carddav_connector` 6、
 `caldav_connector` 6、`slack_discord` 7），它们走 `include_router` 进来，`--print-routes` 看不见，
@@ -1198,7 +1233,10 @@ pairwise id 不进表格）。店铺支付批次再加四条管理路由：一�
 `POST /api/v1/store/payment/crypto-gateway/callback`，以及三条管理路由
 `GET /api/v1/store/admin/payment/gateway/status`、`POST
 /api/v1/store/admin/payment/gateway/test` 与 `POST
-/api/v1/store/admin/payment/gateway/rotate`。另有 26 条业务顾客路由不用管理
+/api/v1/store/admin/payment/gateway/rotate`。内置收款引擎批次再加两条根令牌管理路由：
+`POST /api/v1/store/admin/payment/gateway/enable`（用装机期预置凭据一键启用）与
+`POST /api/v1/store/admin/payment/gateway/payout`（把已结算余额立即转入商户钱包）。另有
+26 条业务顾客路由不用管理
 令牌，改用 `/api/v1/business/connect/redeem` 铸出的 pairwise/session 头对（ERP 入站改用
 商户 HMAC 密钥）；32 条业务管理路由照常走管理令牌。
 
@@ -1241,7 +1279,7 @@ broker 超时……`node_error` 里就是原因），只有 `node_unreachable` �
 
 ## 配置
 
-全部配置项在根目录的 [`.env.example`](.env.example)（103 个键，每个都有注释；用
+全部配置项在根目录的 [`.env.example`](.env.example)（110 个键，每个都有注释；用
 `grep -cE '^[A-Z0-9_]+=' .env.example` 能数出同一个数），
 `cp .env.example .env` 之后改它。查找顺序是 `--env <path>` → `$POPOPX_ENV_FILE` →
 仓库根目录的 `.env`；进程环境覆盖文件里的同名键（编排器说的算）。PAP 批次新增两个键：
@@ -1281,10 +1319,16 @@ web 初始化批次再加五个：`POPOPX_CLOUDFLARED_TOKEN` 与 `POPOPX_CLOUDFL
 开通流水线与钱包管理调用的公共 BTCPay 实例）与 `POPOPX_BTCPAY_PROVISION_ADMIN_KEY`
 （默认空——未配置时一键开通回 503 `btcpay_provision_not_configured` 与提示「当前节点未配置
 公共 BTCPay 自动开通密钥，请使用手动填写或个人直连地址模式」，手动模式与 `direct_address`
-照常工作；永不回显）。
+照常工作；永不回显）。内置收款引擎批次再加七个：`POPOPX_CRYPTO_ENGINE_PORT`（默认 5005，
+仅回环）、`POPOPX_CRYPTO_GATEWAY_URL`（默认 `http://127.0.0.1:5005`）、
+`POPOPX_CRYPTO_GATEWAY_API_KEY`、`POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET` 与
+`POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET`（安装脚本铸入 `0600` env 文件的高熵密钥，永不显示）、
+`POPOPX_CRYPTO_GATEWAY_ADMIN_USER`（默认 `admin`）与
+`POPOPX_CRYPTO_GATEWAY_ENABLED_ASSETS`（默认 `USDT-TRC20,USDT-POLYGON,BTC,LTC`）。网关启动时
+把它们封存进 `store_payment_config`；缺失时控制台提供一键启用按钮。
 
 两条生产路径都把这份文件放到工作副本之外，并且**只让它的所有者读得到**：Ubuntu 的 native 模式在
-`/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:602`），
+`/etc/popopx-service-suite/env`（unit 里那一行 `EnvironmentFile=`，`install_ubuntu22.sh:747`），
 macOS 在 `/usr/local/etc/popopx-service-suite/env`——launchd 没有 `EnvironmentFile=` 这个键，
 所以 plist 的 `EnvironmentVariables` 里只导出一个 `POPOPX_ENV_FILE` 指过去（`config.py:826` 认它），
 端口和地址绝不进 plist，因为进程环境压过文件里的值（`config.py:833-836`），进了就是第二份会悄悄赢的真相源。
@@ -1313,11 +1357,11 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `start_macos.sh`、`install_macos.sh` 与 `install_ubuntu22.sh` 在最后一步打印出来供复制。
 
 权威计数是这条命令自己打出来的最后一行。本机 2026-12-15 用一个无 wheel 的 3.11.18 venv
-（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4567 条 / 80 组**：
+（`python -m venv --without-pip`，`cryptography` 和 `fastapi` 都没装）实测是 **4568 条 / 80 组**：
 `app.crypto_service.crypto_self_test`（缺 `cryptography`）、
 `app.opaque_invite_codec.opaque_invite_self_test`（同样缺 `cryptography`）和 `app.main.http_self_test`（缺 `fastapi`）
 三组被运行器点名 `SKIPPED`，并打印 "those paths are NOT verified here"——这三组在本机一条都没跑过，不是"跑过了没记上"。
-换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4849 条 / 83 组**，多出来的
+换一个装了 `gateway/requirements.txt` 的 venv 再跑，实测 **4850 条 / 83 组**，多出来的
 正是那三组、vault 的真实密码学分支、runtime_config 的 32 条 AES-GCM 检查、官方频道组里依赖
 `cryptography` 的 18 条、
 `marketplace.manifest`/`marketplace.store` 里需要真签名算法的 4+2 条、PAP 组里
@@ -1331,7 +1375,7 @@ token 盖住的_admin 路由就不该开始监听），完整套件是开发/发
 `pap_crypto_unavailable` 503 断言），`commerce.ed25519` 是 15 对 12（需要 wheel 的 DER
 签名交叉校验；纯 Python 的 RFC 8032 路径两档都跑），
 所以 4357 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4639；本批次重测后同一算式为
-4567 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4849。Phase 2.5 批次给两档
+4568 + 11 + 50 + 123 + 31 + 32 + 18 + 4 + 2 + 8 + 3 = 4850。Phase 2.5 批次给两档
 再加同样的 48 条（配置字段对齐 2 条、`presets.booking_concierge` 1 条——篡改断言改为翻
 签名首字符并先证明确实变了——、`commerce.booking` 27 条、`commerce.giftcards` 18 条）。
 Service Suite 2.0 批次给两档加同样的 319 条：八个 `suite.*` 组——identity 40、registry 55、
@@ -1383,11 +1427,12 @@ stdlib 组——`app.notify_hub` 17（六种订单状态各有中文句子、未
 12–14 没有该参数时仍构造旧选项；都不需要 wheel。自托管链上收款网关批次给两档各加同样的 22 条，落在全新 stdlib 组
 `commerce.shkeeper_adapter`：资产目录映射、Synced/Syncing/Offline 到
 「节点就绪 / 区块同步中 / 节点离线」的中性状态转换、逐资产支付 URI 方案、
-不回显上游错误体的脱敏探活/报价/开票形状；不需要 wheel。协议层在两种解释器下
-都是同样的 323 条；缺少 `cryptography` 时新增的 invite 断言改为验证
+不回显上游错误体的脱敏探活/报价/开票形状；不需要 wheel。内置收款引擎批次给两档加一条
+动态配置检查（`app.config` 260→261），钉住 `POPOPX_CRYPTO_ENGINE_PORT=5005` 的文档化数值
+默认值。协议层在两种解释器下都是同样的 323 条；缺少 `cryptography` 时新增的 invite 断言改为验证
 `invite_crypto_unavailable` 这一具名降级答复，而不是悄悄跳过。上面每一档都在 2026-12-15 重测过：
-仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4849 条 / 83 组、exit 0**；
-无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4567 条 / 80 组**。CI 每次推送都会
+仓库 `.venv` 的 3.9.6（fastapi 0.128.8）装了 wheel 时是 **4850 条 / 83 组、exit 0**；
+无 wheel 的 venv（3.9.6 与 3.11.18 都测过）是 **4568 条 / 80 组**。CI 每次推送都会
 同时重测 3.9 与 3.11。更新器那三组是 `updater.manifest`（37）、`updater.audit`（9）与
 `updater.manager`（20）：先验签后解析（未签名字节不进 JSON 解析器）、product/format/version/
 schema 四道门槛、按签名 size+SHA-256 的流式下载、哈希链审计（创世、篡改检测、链断拒绝追加）、
@@ -1524,19 +1569,23 @@ Setup Mode、错误的初始化码被拒且不写任何东西、apply 落出真�
 视频创建/上架/目录与 `/mine` 返回密封引用及锁定/解锁卡片、H5 播放器强制 CSP 与票据
 篡改/越权/过期拒绝及权益解锁、电商实物+数字混合订单分流结算并推送已验签履约卡片、
 管理端广播构建签名视频/商品卡片与校验拒绝、真实回环 WebSocket 伪节点收到文本+卡片双帧
-与幂等 `notify_events` 行，以及 v15 数据库无损迁移到 v16。自托管链上收款网关批次再加一个 `test_shkeeper_gateway.py`（5 条）：
-内网安全 URL 校验、Vault 封存/掩码与轮换、v16→v17 迁移、经注入传输的多币种
+与幂等 `notify_events` 行，以及 v15 数据库无损迁移到 v16。自托管链上收款网关批次再加一个 `test_shkeeper_gateway.py`（8 条）：
+内网安全 URL 校验、Vault 封存/掩码与轮换、v16→v17 与 v17→v18 迁移、经注入传输的多币种
 报价/下单 `payment_channels` 与无脚本 CSP 结算页、Webhook 拒绝矩阵（缺失/错误
 API Key、缺失/过期时间戳、错误签名、篡改原始字节、币种/法币/金额不符、未支付、
-未知发票）、幂等结算与脱敏审计行、管理端状态/测试/轮换鉴权边界，以及构建后控制台
-与 API 响应零上游品牌泄露扫描。
+未知发票）、幂等结算与脱敏审计行、逐币种钱包校验与自动转入、装机期凭据预置与一键启用、
+管理端状态/测试/轮换/出款鉴权边界，以及构建后控制台与 API 响应零上游品牌泄露扫描。
+内置收款引擎批次再加一个 `test_payment_engine.py`（2 条）：stdlib 引擎经真实回环 HTTP
+（报价、开票、HMAC 签名结算回调、出款与余额不足拒绝），以及 `scripts/payment_engine_local.sh`
+以 `0600` 凭据预置/启动/停止引擎且输出永不泄露密钥；`test_setup_wizard.py` 增至 14 条，
+覆盖安装脚本导出的 `POPOPX_CRYPTO_*` 值原样写入 `.env`。
 
 ```bash
 # 同样从仓库根目录（跑过上一块就先 cd ..）
 python3.11 -m venv .venv                      # 3.11 是这套件的目标解释器，见 requirements.txt 头几行
 .venv/bin/pip install -r gateway/requirements-dev.txt
-cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 组全绿、无 SKIPPED（本机实测 4849 条）
-../.venv/bin/python -m pytest                                # 414 passed，分布在 32 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 83、联邦店铺 E2E 15、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 13、隐私零 IP 15、节点托管 6、店铺支付 13、视频号商城 7、自托管链上收款网关 5
+cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 组全绿、无 SKIPPED（本机实测 4850 条）
+../.venv/bin/python -m pytest                                # 420 passed，分布在 33 个文件：生命周期 9、算力 23、预设 13、目录 7、预约 6、ACL 7、审核 6、审批 8、支付 6、电商 4、文档 6、安全加固 38、出站 IDNA 6、节点池 14、运行时配置 11、PAP 32、PAP 拉取 6、PAP SSRF 6、agent 身份 12、自检闸 83、联邦店铺 E2E 15、预约+礼品卡 7、Service Suite E2E 9、签名更新 E2E 7、业务 E2E 7、健康探针 7、初始化向导 14、隐私零 IP 15、节点托管 6、店铺支付 13、视频号商城 7、自托管链上收款网关 8、内置收款引擎 2
 ```
 
 ### 远端 CI（GitHub Actions）
@@ -1545,9 +1594,9 @@ cd gateway && ../.venv/bin/python -m app.main --self-test   # 83 组全绿、无
 `workflow_dispatch`；同一 ref 的新推送会取消旧运行。五个 job：
 
 - `self-test` 矩阵 Python 3.9 与 3.11：装 `gateway/requirements-dev.txt`，然后要求自检输出
-  `4849 checks passed across 83 groups` 且没有任何 `group(s) skipped`，pytest 要求 `414 passed`。
+  `4850 checks passed across 83 groups` 且没有任何 `group(s) skipped`，pytest 要求 `420 passed`。
 - `wheel-less`：3.11 下用 `python -m venv --without-pip` 建一个空 venv，先断言
-  `fastapi` / `cryptography` 都导入失败，再要求自检 `4567 checks passed across 80 groups`
+  `fastapi` / `cryptography` 都导入失败，再要求自检 `4568 checks passed across 80 groups`
   且恰好 3 个具名 SKIPPED（`crypto_self_test`、`opaque_invite_self_test`、`http_self_test`）。
 - `compile-gate` 矩阵 3.9 与 3.11：`python -m compileall -q gateway` 覆盖全树每个 `.py`
   文件（少于 50 个文件直接判可疑并拒绝通过）。
