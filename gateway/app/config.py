@@ -815,6 +815,16 @@ class Config:
     #: Orchestration admin key for `btcpay_public_url`. Empty disables
     #: auto-provision with an explicit message; never echoed in responses.
     btcpay_provision_admin_key: str = ""
+    #: Installer-provisioned loopback crypto payment engine. The installer mints
+    #: high-entropy credentials into the 0600 env file and the gateway seals
+    #: them into ``store_payment_config`` on boot, so a fresh merchant console
+    #: opens with "安全收款通道已就绪" and no manual address/key entry.
+    crypto_gateway_url: str = ""
+    crypto_gateway_api_key: str = ""
+    crypto_gateway_webhook_secret: str = ""
+    crypto_gateway_payout_secret: str = ""
+    crypto_gateway_admin_user: str = "admin"
+    crypto_gateway_enabled_assets: str = ""
 
     @property
     def h5_origin(self) -> str:
@@ -1150,6 +1160,22 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         ).rstrip("/"),
         btcpay_provision_admin_key=_as_str(
             source, _ENV_PREFIX + "BTCPAY_PROVISION_ADMIN_KEY"
+        ),
+        crypto_gateway_url=_as_url(
+            source, _ENV_PREFIX + "CRYPTO_GATEWAY_URL", "", ["http", "https"]
+        ).rstrip("/"),
+        crypto_gateway_api_key=_as_str(source, _ENV_PREFIX + "CRYPTO_GATEWAY_API_KEY"),
+        crypto_gateway_webhook_secret=_as_str(
+            source, _ENV_PREFIX + "CRYPTO_GATEWAY_WEBHOOK_SECRET"
+        ),
+        crypto_gateway_payout_secret=_as_str(
+            source, _ENV_PREFIX + "CRYPTO_GATEWAY_PAYOUT_SECRET"
+        ),
+        crypto_gateway_admin_user=_as_str(
+            source, _ENV_PREFIX + "CRYPTO_GATEWAY_ADMIN_USER", "admin"
+        ),
+        crypto_gateway_enabled_assets=_as_str(
+            source, _ENV_PREFIX + "CRYPTO_GATEWAY_ENABLED_ASSETS"
         ),
     )
 
@@ -1743,7 +1769,7 @@ def self_test() -> List[str]:
         Path(__file__).with_name("bootstrap.py").read_text(encoding="utf-8"))}
     check("every_meter_env_key_is_documented", all("POPOPX_CP_" + attr.upper() in example_keys for _action, attr in METER_ACTIONS))
     check("every_setting_this_module_reads_is_documented", read_keys - example_keys == {"POPOPX_ENV_FILE"})
-    check("env_example_documents_no_setting_this_module_ignores", example_keys - read_keys == {"POPOPX_NODE_IMAGE"})
+    check("env_example_documents_no_setting_this_module_ignores", example_keys - read_keys == {"POPOPX_NODE_IMAGE", "POPOPX_CRYPTO_ENGINE_PORT"})
     # The template is allowed to boot a *development* gateway through
     # zero-config (that is the point of `POPOPX_ZERO_CONFIG=auto`), but it must
     # never be able to serve production: with `POPOPX_ENV=production` the

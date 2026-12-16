@@ -5,6 +5,44 @@ history and the READMEs.
 
 ## Unreleased
 
+- **One-click bundled payment engine and commercial receiving settings.** The bundled
+  loopback-only payment engine (`deploy/payment-engine/engine.py`, stdlib
+  `ThreadingHTTPServer`, plus a Python 3.11 slim `Dockerfile`) is now provisioned and
+  started automatically by `install.sh`, `scripts/quickstart.sh`, `install_ubuntu22.sh`
+  and `install_macos.sh`. Ubuntu's default docker mode installs `docker.io`,
+  `containerd`, `runc` and `docker-compose-plugin` from the archive unless `--skip-apt`,
+  builds `crypto-engine` and runs it under the `payments` Compose profile on an isolated
+  bridge publishing only `127.0.0.1:${POPOPX_CRYPTO_ENGINE_PORT:-5005}:8080`; native
+  mode adds `popopx-payment-engine.service` (`ENGINE_BIND=127.0.0.1`); macOS adds a
+  `com.popopx.payment-engine` LaunchDaemon under `_popopx-pay` (UID 452) with a wrapper
+  refusing non-loopback binds. `scripts/payment_engine_local.sh` generates high-entropy
+  API, callback and payout secrets in Python into a `0600` file (never printed), exports
+  the seven `POPOPX_CRYPTO_*` settings to the gateway, and the setup wizard persists
+  installer-exported values verbatim into `.env`; gateway boot idempotently seals them
+  into `store_payment_config` so a fresh console opens with 「安全收款通道已就绪」 and
+  needs no manual endpoint or key entry. Schema v17 → v18 adds
+  `gateway_wallets_json` and `gateway_payout_secret_sealed` via guarded additive
+  `ALTER TABLE`. The adapter gains per-coin wallet validation, automatic wallet payout
+  after paid settlement, `POST /api/v1/store/admin/payment/gateway/enable` (one-click
+  enable from installer credentials) and `POST .../gateway/payout` (immediate transfer
+  of settled balance), with `sweep_capability` reported as `auto_wallet_payout`. The
+  `#store` console receiving panel is rebuilt for merchants: a top
+  「安全收款通道已就绪」 badge with 「一键启用收款服务」 when not initialized, per-coin
+  checkboxes for USDT-TRC20 / USDT-POLYGON / BTC / LTC with the merchant's own wallet
+  address (一键粘贴, format-friendly validation, save-and-take-effect), the plain-language
+  note 「顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预」, developer fields
+  folded under 「高级接入设置（一般无需修改）」, and a 「收款到账与自动转入」 card with
+  「立即转入我的钱包」 and a 「更新安全凭据」 dialog; zero upstream-brand leakage remains
+  in the built static console and public API responses. Routes 384 → 386 (declared
+  314 → 316; public 71 unchanged). Counts: self-test **4850 / 83** wheeled and
+  **4568 / 80** wheel-less (3 named SKIPPED groups; `app.config` 260→261 pins the
+  numeric default), pytest **420 passed** across 33 files (`test_shkeeper_gateway.py`
+  5→8, new `test_payment_engine.py` 2, `test_setup_wizard.py` 13→14), schema v18,
+  `.env.example` 110 keys. Caveats: upstream on-chain settlement is exercised only over
+  injected transport and the bundled engine over real local HTTP with a JSON state file
+  — no live upstream node or real wallet was used; the console was verified by typecheck,
+  build, drift gate and white-label scan, not a browser UI pass.
+
 - **Self-hosted crypto payment gateway (`selfhosted_crypto`, white-label).** Adds a
   self-hosted on-chain payment adapter for merchants running an independent upstream
   instance on a loopback or isolated intranet address. `store_payment_config` widens its

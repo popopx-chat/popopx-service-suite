@@ -28,6 +28,7 @@ from commerce.shkeeper_adapter import (
     CRYPTO_CALLBACK_PATH,
     DEFAULT_GATEWAY_ASSETS,
     normalize_assets,
+    normalize_wallets,
 )
 
 __all__ = ["MANIFEST_SCHEMA", "Storefront"]
@@ -348,6 +349,10 @@ class Storefront:
             existing["enabled_assets_json"] if existing is not None else "")
         gateway_sweep = _parse_json_object(
             existing["gateway_sweep_json"] if existing is not None else "{}")
+        gateway_wallets = _parse_json_object(
+            existing["gateway_wallets_json"] if existing is not None else "{}")
+        gateway_payout_sealed = str(
+            existing["gateway_payout_secret_sealed"] if existing is not None else "")
         if provider == "selfhosted_crypto":
             if body.get("gateway_base_url") is not None:
                 gateway_base_url = _safe_gateway_url(body.get("gateway_base_url"))
@@ -402,6 +407,15 @@ class Storefront:
                 if "sweep_enabled" in body:
                     sweep["enabled"] = bool(body.get("sweep_enabled"))
                 gateway_sweep = sweep
+            if "gateway_wallets" in body:
+                gateway_wallets = normalize_wallets(body.get("gateway_wallets"))
+            raw_payout = body.get("gateway_payout_secret")
+            if raw_payout is not None and str(raw_payout).strip():
+                gateway_payout_sealed = self.vault.seal(
+                    _gateway_secret_text(raw_payout, "gateway_payout_secret", min_bytes=12),
+                    table="store_payment_config",
+                    column="gateway_payout_secret_sealed", subject="selfhosted_crypto",
+                )
         if provider == "direct_address":
             if not direct_address:
                 raise StoreError(400, "invalid_direct_address",
@@ -430,8 +444,9 @@ class Storefront:
                 " webhook_secret_sealed, direct_address, direct_network, direct_instructions,"
                 " gateway_base_url, gateway_api_key_sealed, gateway_webhook_secret_sealed,"
                 " enabled_assets_json, gateway_status_json, gateway_checked_at_ms,"
-                " gateway_sweep_json, updated_at_ms)"
-                " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, ?, ?)"
+                " gateway_sweep_json, gateway_wallets_json,"
+                " gateway_payout_secret_sealed, updated_at_ms)"
+                " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, ?, ?, ?, ?)"
                 " ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,"
                 " endpoint_url=excluded.endpoint_url,"
                 " webhook_secret_sealed=excluded.webhook_secret_sealed,"
@@ -445,11 +460,15 @@ class Storefront:
                 " gateway_status_json=excluded.gateway_status_json,"
                 " gateway_checked_at_ms=excluded.gateway_checked_at_ms,"
                 " gateway_sweep_json=excluded.gateway_sweep_json,"
+                " gateway_wallets_json=excluded.gateway_wallets_json,"
+                " gateway_payout_secret_sealed=excluded.gateway_payout_secret_sealed,"
                 " updated_at_ms=excluded.updated_at_ms",
                 (provider, endpoint_url, sealed, direct_address, direct_network,
                  direct_instructions, gateway_base_url, gateway_api_key_sealed,
                  gateway_webhook_sealed, enabled_assets_json,
-                 json.dumps(gateway_sweep, separators=(",", ":")), self.clock()),
+                 json.dumps(gateway_sweep, separators=(",", ":")),
+                 json.dumps(gateway_wallets, separators=(",", ":")),
+                 gateway_payout_sealed, self.clock()),
             )
         return self.payment_config()
 
@@ -465,6 +484,8 @@ class Storefront:
                     "gateway_webhook_secret_set": False, "gateway_enabled_assets": [],
                     "gateway_status": {}, "gateway_checked_at_ms": 0,
                     "gateway_sweep": _normalize_sweep({}),
+                    "gateway_wallets": {},
+                    "gateway_payout_secret_set": False,
                     "gateway_webhook_path": CRYPTO_CALLBACK_PATH}
         assets: List[str] = []
         if row["enabled_assets_json"]:
@@ -493,6 +514,8 @@ class Storefront:
             "gateway_status": _parse_json_object(row["gateway_status_json"]),
             "gateway_checked_at_ms": int(row["gateway_checked_at_ms"]),
             "gateway_sweep": _normalize_sweep(row["gateway_sweep_json"]),
+            "gateway_wallets": _parse_json_object(row["gateway_wallets_json"]),
+            "gateway_payout_secret_set": bool(row["gateway_payout_secret_sealed"]),
             "gateway_webhook_path": CRYPTO_CALLBACK_PATH,
         }
 
@@ -530,12 +553,23 @@ class Storefront:
                 assets = normalize_assets(json.loads(row["enabled_assets_json"]))
             except (ValueError, TypeError, StoreError):
                 assets = []
+        payout_secret = ""
+        if row["gateway_payout_secret_sealed"]:
+            try:
+                payout_secret = self.vault.open(
+                    row["gateway_payout_secret_sealed"], table="store_payment_config",
+                    column="gateway_payout_secret_sealed", subject="selfhosted_crypto")
+            except VaultError:
+                payout_secret = ""
         return {
             "base_url": row["gateway_base_url"],
             "api_key": api_key,
             "webhook_secret": webhook_secret,
             "enabled_assets": assets,
             "sweep": _normalize_sweep(row["gateway_sweep_json"]),
+            "wallets": _parse_json_object(row["gateway_wallets_json"]),
+            "payout_secret": payout_secret,
+            "payout_user": str(getattr(self.config, "crypto_gateway_admin_user", "admin") or "admin"),
             "enabled": row["provider"] == "selfhosted_crypto",
         }
 
@@ -561,19 +595,117 @@ class Storefront:
         except VaultError:
             return ""
 
+    def gateway_payout_secret(self) -> str:
+        row = self.db.query_one("SELECT * FROM store_payment_config WHERE id = 1")
+        if row is None or not row["gateway_payout_secret_sealed"]:
+            return ""
+        try:
+            return self.vault.open(
+                row["gateway_payout_secret_sealed"], table="store_payment_config",
+                column="gateway_payout_secret_sealed", subject="selfhosted_crypto")
+        except VaultError:
+            return ""
+
+    def bootstrap_gateway_config(self, base_url: str, api_key: str,
+                                 webhook_secret: str, payout_secret: str = "",
+                                 enabled_assets: Any = None) -> Dict[str, Any]:
+        """Idempotently apply the installer-minted local engine configuration.
+
+        Fresh installs start from the default sandbox row; the installer writes
+        loopback-only base URL and high-entropy keys into the environment and
+        this method seals them so the console opens already connected. A
+        merchant who already chose another provider or saved their own gateway
+        credentials is left untouched.
+        """
+        row = self.db.query_one("SELECT * FROM store_payment_config WHERE id = 1")
+        if row is not None and row["provider"] != "sandbox":
+            if row["provider"] != "selfhosted_crypto":
+                return self.payment_config()
+            if (row["gateway_base_url"] and row["gateway_api_key_sealed"]
+                    and row["gateway_webhook_secret_sealed"]):
+                if not payout_secret or row["gateway_payout_secret_sealed"]:
+                    return self.payment_config()
+                sealed_payout = self.vault.seal(
+                    _gateway_secret_text(payout_secret, "gateway_payout_secret", min_bytes=12),
+                    table="store_payment_config",
+                    column="gateway_payout_secret_sealed",
+                    subject="selfhosted_crypto")
+                with self.db.transaction():
+                    self.db.execute(
+                        "UPDATE store_payment_config SET gateway_payout_secret_sealed = ?,"
+                        " updated_at_ms = ? WHERE id = 1",
+                        (sealed_payout, self.clock()))
+                return self.payment_config()
+        safe_url = _safe_gateway_url(base_url)
+        sealed_key = self.vault.seal(
+            _gateway_secret_text(api_key, "gateway_api_key", min_bytes=8),
+            table="store_payment_config", column="gateway_api_key_sealed",
+            subject="selfhosted_crypto")
+        sealed_hook = self.vault.seal(
+            _gateway_secret_text(webhook_secret, "gateway_webhook_secret", min_bytes=16),
+            table="store_payment_config", column="gateway_webhook_secret_sealed",
+            subject="selfhosted_crypto")
+        sealed_payout = row["gateway_payout_secret_sealed"] if row is not None else ""
+        if payout_secret:
+            sealed_payout = self.vault.seal(
+                _gateway_secret_text(payout_secret, "gateway_payout_secret", min_bytes=12),
+                table="store_payment_config", column="gateway_payout_secret_sealed",
+                subject="selfhosted_crypto")
+        assets = list(DEFAULT_GATEWAY_ASSETS)
+        if enabled_assets is not None:
+            try:
+                assets = normalize_assets(enabled_assets)
+            except StoreError:
+                assets = list(DEFAULT_GATEWAY_ASSETS)
+        elif row is not None and row["enabled_assets_json"]:
+            try:
+                existing_assets = normalize_assets(json.loads(row["enabled_assets_json"]))
+                if existing_assets:
+                    assets = existing_assets
+            except (ValueError, TypeError, StoreError):
+                pass
+        sweep_raw = row["gateway_sweep_json"] if row is not None else "{}"
+        wallets_raw = row["gateway_wallets_json"] if row is not None else "{}"
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO store_payment_config (id, provider, endpoint_url,"
+                " webhook_secret_sealed, direct_address, direct_network,"
+                " direct_instructions, gateway_base_url, gateway_api_key_sealed,"
+                " gateway_webhook_secret_sealed, enabled_assets_json,"
+                " gateway_status_json, gateway_checked_at_ms, gateway_sweep_json,"
+                " gateway_wallets_json, gateway_payout_secret_sealed, updated_at_ms)"
+                " VALUES (1, 'selfhosted_crypto', '', '', '', '', '', ?, ?, ?, ?,"
+                " '{}', 0, ?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET provider='selfhosted_crypto',"
+                " gateway_base_url=excluded.gateway_base_url,"
+                " gateway_api_key_sealed=excluded.gateway_api_key_sealed,"
+                " gateway_webhook_secret_sealed=excluded.gateway_webhook_secret_sealed,"
+                " gateway_payout_secret_sealed=excluded.gateway_payout_secret_sealed,"
+                " enabled_assets_json=excluded.enabled_assets_json,"
+                " gateway_status_json='{}', gateway_checked_at_ms=0,"
+                " updated_at_ms=excluded.updated_at_ms",
+                (safe_url, sealed_key, sealed_hook,
+                 json.dumps(assets, separators=(",", ":")),
+                 str(sweep_raw or "{}"), str(wallets_raw or "{}"),
+                 sealed_payout, self.clock()),
+            )
+        return self.payment_config()
+
     def rotate_gateway_credentials(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """Update the sealed access/verification keys without touching orders."""
         row = self.db.query_one("SELECT * FROM store_payment_config WHERE id = 1")
         if row is None or not row["gateway_base_url"]:
             raise StoreError(409, "gateway_not_configured",
-                             "save the gateway base URL before rotating keys")
+                             "安全收款服务尚未启用，请先点击一键启用")
         api_key = str(body.get("gateway_api_key", body.get("api_key")) or "").strip()
         hook = str(body.get("gateway_webhook_secret", body.get("webhook_secret")) or "").strip()
-        if not api_key and not hook:
+        payout = str(body.get("gateway_payout_secret", body.get("payout_secret")) or "").strip()
+        if not api_key and not hook and not payout:
             raise StoreError(400, "credentials_required",
-                             "provide gateway_api_key and/or gateway_webhook_secret")
+                             "请填写新的访问密钥、回调校验密钥或自动转入凭据")
         sealed_key = row["gateway_api_key_sealed"]
         sealed_hook = row["gateway_webhook_secret_sealed"]
+        sealed_payout = row["gateway_payout_secret_sealed"]
         if api_key:
             sealed_key = self.vault.seal(
                 _gateway_secret_text(api_key, "gateway_api_key", min_bytes=8),
@@ -584,12 +716,18 @@ class Storefront:
                 _gateway_secret_text(hook, "gateway_webhook_secret", min_bytes=16),
                 table="store_payment_config", column="gateway_webhook_secret_sealed",
                 subject="selfhosted_crypto")
+        if payout:
+            sealed_payout = self.vault.seal(
+                _gateway_secret_text(payout, "gateway_payout_secret", min_bytes=12),
+                table="store_payment_config", column="gateway_payout_secret_sealed",
+                subject="selfhosted_crypto")
         with self.db.transaction():
             self.db.execute(
                 "UPDATE store_payment_config SET gateway_api_key_sealed = ?,"
-                " gateway_webhook_secret_sealed = ?, gateway_status_json = '{}',"
+                " gateway_webhook_secret_sealed = ?, gateway_payout_secret_sealed = ?,"
+                " gateway_status_json = '{}',"
                 " gateway_checked_at_ms = 0, updated_at_ms = ? WHERE id = 1",
-                (sealed_key, sealed_hook, self.clock()),
+                (sealed_key, sealed_hook, sealed_payout, self.clock()),
             )
         return self.payment_config()
 

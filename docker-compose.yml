@@ -83,6 +83,45 @@ services:
         max-size: "20m"
         max-file: "5"
 
+  crypto-engine:
+    profiles: ["payments"]
+    # Lightweight loopback payment engine built from the bundled deploy tree.
+    # It lives on its own bridge network with NO host networking; only the
+    # loopback port below is published for the gateway (which is host-networked).
+    build:
+      context: ./deploy/payment-engine
+      dockerfile: Dockerfile
+    image: popopx-payment-engine:1
+    container_name: popopx-crypto-engine
+    restart: unless-stopped
+    stop_grace_period: 10s
+    networks:
+      - payment-isolated
+    ports:
+      - "127.0.0.1:${POPOPX_CRYPTO_ENGINE_PORT:-5005}:8080"
+    environment:
+      ENGINE_BIND: 0.0.0.0
+      ENGINE_PORT: "8080"
+      ENGINE_STATE_PATH: /data/state.json
+      ENGINE_API_KEY: ${POPOPX_CRYPTO_GATEWAY_API_KEY:-}
+      ENGINE_WEBHOOK_SECRET: ${POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET:-}
+      ENGINE_PAYOUT_USER: ${POPOPX_CRYPTO_GATEWAY_ADMIN_USER:-admin}
+      ENGINE_PAYOUT_SECRET: ${POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET:-}
+      ENGINE_RATES_JSON: ${POPOPX_CRYPTO_ENGINE_RATES_JSON:-}
+    volumes:
+      - payment-engine-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   node:
     profiles: ["node"]
     # No official image is published for the fork. Build it from the checkout
@@ -129,8 +168,15 @@ services:
         max-size: "10m"
         max-file: "3"
 
+networks:
+  payment-isolated:
+    name: popopx-payment-isolated
+    driver: bridge
+
 volumes:
   suite-data:
     name: popopx-suite-data
+  payment-engine-data:
+    name: popopx-payment-engine-data
   node-data:
     name: popopx-node-data

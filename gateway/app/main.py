@@ -3461,6 +3461,9 @@ class Gateway:
         )
         self.crypto_gateway = store_shkeeper.CryptoGatewayService(
             self.storefront, config)
+        # Installer-provisioned loopback engine: seal env credentials into the
+        # singleton payment row on boot so a fresh console is already green.
+        self.bootstrap_crypto_gateway(strict=False)
         self.trading = store_trading.TradingEngine(
             self.db, config, self.storefront, ledger=self.platform_ledger,
             gateway=self.crypto_gateway,
@@ -3634,6 +3637,30 @@ class Gateway:
         self.stop_event: Optional[asyncio.Event] = None
         self._tasks: List[Any] = []
         self.mounted_at_ms = 0
+
+    def bootstrap_crypto_gateway(self, *, strict: bool = True) -> Dict[str, Any]:
+        """Seal the installer-minted loopback payment engine config into the DB."""
+        cfg = self.config
+        base_url = str(getattr(cfg, "crypto_gateway_url", "") or "").strip().rstrip("/")
+        api_key = str(getattr(cfg, "crypto_gateway_api_key", "") or "").strip()
+        webhook_secret = str(getattr(cfg, "crypto_gateway_webhook_secret", "") or "").strip()
+        payout_secret = str(getattr(cfg, "crypto_gateway_payout_secret", "") or "").strip()
+        if not (base_url and api_key and webhook_secret):
+            if strict:
+                raise StoreError(409, "gateway_not_provisioned",
+                                 "未检测到已安装的收款服务，请重新运行一键安装脚本")
+            return {"ok": False, "code": "gateway_not_provisioned"}
+        raw_assets = str(getattr(cfg, "crypto_gateway_enabled_assets", "") or "").strip()
+        assets = [item.strip().upper() for item in raw_assets.split(",") if item.strip()] or None
+        try:
+            payment = self.storefront.bootstrap_gateway_config(
+                base_url, api_key, webhook_secret,
+                payout_secret=payout_secret, enabled_assets=assets)
+        except StoreError:
+            if strict:
+                raise
+            return {"ok": False, "code": "gateway_not_provisioned"}
+        return {"ok": True, "payment": payment}
 
     # ── plugins ─────────────────────────────────────────────────────────────
 
@@ -4292,7 +4319,7 @@ def _checkout_shell(view: Optional[Dict[str, Any]], *, order_id: str = "",
             % html_escape(error or "order_not_found")
         )
         body_html = notice
-        meta = "POPOPX 自托管链上收款 · %s" % html_escape(order_id)
+        meta = "POPOPX 安全收款 · %s" % html_escape(order_id)
     else:
         status_labels = {
             "authorized": "等待付款", "paid": "支付已确认", "executing": "处理中",
@@ -4322,7 +4349,7 @@ def _checkout_shell(view: Optional[Dict[str, Any]], *, order_id: str = "",
         channels = view.get("payment_channels") if isinstance(
             view.get("payment_channels"), list) else []
         if channels:
-            parts.append("<h2 style=\"font-size:16px;margin:22px 0 10px\">选择币种并付款</h2>")
+            parts.append("<h2 style=\"font-size:16px;margin:22px 0 10px\">选择付款方式</h2>")
         for channel in channels:
             if not isinstance(channel, dict):
                 continue
@@ -4333,17 +4360,17 @@ def _checkout_shell(view: Optional[Dict[str, Any]], *, order_id: str = "",
                     html_escape(channel.get("network") or ""),
                     html_escape(channel_labels.get(cstatus, cstatus)),
                 ),
-                "<p>精确金额：%s %s</p>" % (
+                "<p>需支付金额：%s %s</p>" % (
                     html_escape(channel.get("amount_crypto") or ""),
                     html_escape(channel.get("coin") or ""),
                 ),
-                "<p>折合法币：%s %s</p>" % (
+                "<p>订单金额：%s %s</p>" % (
                     html_escape(channel.get("amount_fiat") or ""),
                     html_escape(channel.get("currency") or ""),
                 ),
                 "<p class=meta>收款地址</p><pre>%s</pre>" % html_escape(
                     channel.get("address") or ""),
-                "<p class=meta>支付 URI</p><pre>%s</pre>" % html_escape(
+                "<p class=meta>扫码或钱包付款链接</p><pre>%s</pre>" % html_escape(
                     channel.get("payment_uri") or ""),
             ]
             try:
@@ -4361,12 +4388,11 @@ def _checkout_shell(view: Optional[Dict[str, Any]], *, order_id: str = "",
             parts.append("<section style=\"padding:12px 0;border-top:1px solid #e4e6eb\">"
                          + "".join(block) + "</section>")
         if not channels:
-            parts.append("<p>该订单暂无可用收款渠道。</p>")
+            parts.append("<p>该订单暂无可用付款方式。</p>")
         parts.append(
-            "<footer>请严格按精确金额与对应币种/网络付款；支付完成后请返回店铺会话查看订单状态。"
-            "本页不加载任何外部脚本或资源。</footer>")
+            "<footer>请按上方金额与对应币种/网络付款，支付完成后返回店铺会话查看订单状态。</footer>")
         body_html = "".join(parts)
-        meta = "POPOPX 自托管链上收款 · %s" % html_escape(view.get("order_id") or "")
+        meta = "POPOPX 安全收款 · %s" % html_escape(view.get("order_id") or "")
     return (
         "<!doctype html><html lang=zh-Hans><head><meta charset=utf-8>"
         "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
@@ -7125,11 +7151,27 @@ def create_app(config: Optional[Config] = None, *, gateway: Optional[Gateway] = 
                 "sweep": config.get("gateway_sweep") or {},
                 "webhook_path": store_shkeeper.CRYPTO_CALLBACK_PATH,
                 "sweep_capability": gw.crypto_gateway.sweep_capability(),
+                "wallets": config.get("gateway_wallets") or {},
+                "payout_secret_set": bool(config.get("gateway_payout_secret_set")),
                 "checked_at_ms": int(config.get("gateway_checked_at_ms") or 0),
             },
             "invoices": gw.trading.crypto_invoices(
                 limit=clamp_limit(query.get("limit"), 20, 100)),
         }
+
+    @app.post("/api/v1/store/admin/payment/gateway/enable")
+    async def store_admin_gateway_enable(request: Request) -> Dict[str, Any]:
+        """One-click enable using the installer-provisioned local engine."""
+        admin_required(request)
+        return {"ok": True, **gw.bootstrap_crypto_gateway(strict=True)}
+
+    @app.post("/api/v1/store/admin/payment/gateway/payout")
+    async def store_admin_gateway_payout(request: Request) -> Dict[str, Any]:
+        """Move the engine balance into the merchant's receiving wallet now."""
+        admin_required(request)
+        body = await json_body(request)
+        asset = str(body.get("asset") or "").strip() or None
+        return {"ok": True, "payout": gw.crypto_gateway.sweep(asset)}
 
     @app.post("/api/v1/store/admin/payment/gateway/test")
     async def store_admin_gateway_test(request: Request) -> Dict[str, Any]:

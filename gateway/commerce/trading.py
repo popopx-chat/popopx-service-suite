@@ -1071,7 +1071,7 @@ class TradingEngine:
         binding = self.storefront.gateway_binding()
         if binding is None or not binding.get("api_key"):
             raise StoreError(409, "gateway_not_configured",
-                             "请先在支付设置中保存内网收款节点地址与访问密钥")
+                             "安全收款服务尚未启用，请点击一键启用")
         profile = self.storefront.profile() or {}
         base = str(
             getattr(self.config, "public_base_url", "") or profile.get("public_base_url") or ""
@@ -1303,8 +1303,15 @@ class TradingEngine:
         ignored = bool(result.get("idempotent"))
         self._audit_gateway("duplicate" if ignored else "accepted", order_id=order_id,
                             external_id=external_id, asset=asset)
+        payout = None
+        if not ignored and hasattr(self.gateway, "auto_payout"):
+            try:
+                payout = self.gateway.auto_payout(order_id, asset, str(paid_amount))
+            except StoreError:
+                payout = None
         return {"accepted": True, "ignored": ignored,
-                "reason": "duplicate" if ignored else "", "order": result["order"]}
+                "reason": "duplicate" if ignored else "", "order": result["order"],
+                "payout": payout}
 
 
     def handle_payment_callback(

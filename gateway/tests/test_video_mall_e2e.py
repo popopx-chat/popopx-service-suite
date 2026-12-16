@@ -898,9 +898,9 @@ def test_schema_v16_migrates_a_v15_database_without_loss(tmp_path):
 
     migrated = Database(path)
     try:
-        assert SCHEMA_VERSION == 17
+        assert SCHEMA_VERSION == 18
         assert migrated.connection().execute(
-            "PRAGMA user_version").fetchone()[0] == 17
+            "PRAGMA user_version").fetchone()[0] == 18
         row = migrated.query_one(
             "SELECT * FROM broadcast_campaigns WHERE campaign_id = 'bc_legacy'")
         assert row["title"] == "旧活动" and row["body_text"] == "旧文案"

@@ -172,6 +172,36 @@ def test_apply_is_atomic_0600_and_boots_through_the_real_loader(wizard_client):
     assert state.completed is True and state.token is None
 
 
+def test_apply_persists_installer_exported_payment_credentials(wizard_client, monkeypatch):
+    client = wizard_client["client"]
+    state = wizard_client["state"]
+    env_file = wizard_client["dir"] / ".env"
+    fixture_values = {
+        "POPOPX_CRYPTO_ENGINE_PORT": "5005",
+        "POPOPX_CRYPTO_GATEWAY_URL": "http://127.0.0.1:5005",
+        "POPOPX_CRYPTO_GATEWAY_API_KEY": "fixture-api-" + "a" * 54,
+        "POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET": "fixture-webhook-" + "b" * 49,
+        "POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET": "fixture-payout-" + "c" * 33,
+        "POPOPX_CRYPTO_GATEWAY_ADMIN_USER": "admin",
+        "POPOPX_CRYPTO_GATEWAY_ENABLED_ASSETS": "USDT-TRC20,USDT-POLYGON,BTC,LTC",
+    }
+    assert set(fixture_values) == set(setup_mode.LOCAL_PAYMENT_ENV_KEYS)
+    for key, value in fixture_values.items():
+        monkeypatch.setenv(key, value)
+    response = client.post(
+        "/api/v1/setup/apply",
+        json={"mode": "lan"},
+        headers={"x-setup-token": state.token},
+    )
+    assert response.status_code == 200, response.text
+    for value in fixture_values.values():
+        if value not in ("5005", "admin", "USDT-TRC20,USDT-POLYGON,BTC,LTC"):
+            assert value not in response.text
+    written = parse_dotenv(env_file)
+    for key, value in fixture_values.items():
+        assert written[key] == value
+
+
 def test_a_second_apply_is_permanently_locked(wizard_client):
     client = wizard_client["client"]
     state = wizard_client["state"]
@@ -292,4 +322,4 @@ def test_the_example_template_documents_the_wizard_keys():
         for line in text.splitlines()
         if line and not line.startswith("#") and "=" in line and line.startswith("POPOPX_")
     }
-    assert len(keys) == 103
+    assert len(keys) == 110
