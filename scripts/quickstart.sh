@@ -16,11 +16,15 @@
 #   POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 #
 # What it does, in order: pick a Python (3.11 preferred), create/reuse a venv,
-# install gateway/requirements.txt, then exec `python -m app.main` with
-# POPOPX_DATA_DIR pointing at ~/.popopx. No .env is written. The gateway's
-# zero-config bootstrap mints the admin token, the vault key, the merchant
-# signing seed and the v13 SQLite database on first boot (0600/0700, under the
-# data dir) and prints the admin token exactly once in this terminal.
+# install gateway/requirements.txt, provision and start the bundled local
+# payment engine (127.0.0.1 only, random credentials stored 0600 under
+# $DATA_DIR/payment-engine and exported to the gateway), then run
+# `python -m app.main` with POPOPX_DATA_DIR pointing at ~/.popopx — Ctrl-C
+# stops the engine too. No .env is written. The gateway's zero-config bootstrap
+# mints the admin token, the vault key, the merchant signing seed and the v13
+# SQLite database on first boot (0600/0700, under the data dir), seals the
+# payment-engine credentials into the database, and prints the admin token
+# exactly once in this terminal.
 #
 # Safe for /bin/bash 3.2 (macOS): no arrays, no ${var,,}, ${2:-} for every
 # optional positional.
@@ -57,6 +61,11 @@ Environment:
   POPOPX_PYTHON         Interpreter to build the venv with (3.11 preferred).
   POPOPX_VENV           Venv path (default <checkout>/.venv).
   POPOPX_QUICKSTART_SRC Download cache when run outside a checkout.
+
+Local payment engine (on by default, loopback only):
+  POPOPX_CRYPTO_ENGINE_PORT      Loopback port for the bundled engine (default
+                        5005). Credentials are generated once, stored 0600 under
+                        <data-dir>/payment-engine and exported to the gateway.
 USAGE
 }
 
@@ -89,6 +98,24 @@ if [ -z "$ROOT" ]; then
 fi
 log "source: $ROOT"
 
+# Shared with install.sh: generate/load loopback payment-engine credentials and
+# supervise the bundled stdlib engine.
+PAY_ENGINE_HELPER="$ROOT/scripts/payment_engine_local.sh"
+[ -f "$PAY_ENGINE_HELPER" ] || die "the downloaded tree has no scripts/payment_engine_local.sh"
+# shellcheck disable=SC1090
+. "$PAY_ENGINE_HELPER"
+PAY_ENGINE_PID=""
+
+cleanup_local_processes() {
+  local status=$?
+  trap - EXIT
+  if [ -n "${PAY_ENGINE_PID:-}" ]; then
+    kill "$PAY_ENGINE_PID" 2>/dev/null || true
+  fi
+  exit "$status"
+}
+trap cleanup_local_processes EXIT
+
 # ── pick an interpreter (3.11 preferred, never older than 3.9) ─────────────
 version_of() {
   "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true
@@ -120,10 +147,18 @@ log "installing gateway dependencies (no-op when already satisfied)"
 "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check \
   -r "$ROOT/gateway/requirements.txt"
 
-# ── zero-config data dir, then hand over to the gateway ────────────────────
+# ── zero-config data dir, loopback payment engine, then the gateway ────────
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 export POPOPX_DATA_DIR="$DATA_DIR"
+
+PAY_ENGINE_PORT="${POPOPX_CRYPTO_ENGINE_PORT:-5005}"
+provision_local_payment_engine_env \
+  "$VENV/bin/python" "$DATA_DIR/payment-engine/engine.env" "$PAY_ENGINE_PORT" \
+  "$PORT" ""
+start_local_payment_engine \
+  "$VENV/bin/python" "$ROOT" "$DATA_DIR/payment-engine/engine.env" \
+  "$DATA_DIR/payment-engine/state.json" "$DATA_DIR/payment-engine/engine.log"
 
 if [ "$HOST" = "0.0.0.0" ]; then SHOWN_HOST="127.0.0.1"; else SHOWN_HOST="$HOST"; fi
 log "console:    http://$SHOWN_HOST:$PORT/"
@@ -133,4 +168,6 @@ log "stop:       Ctrl-C"
 log ""
 
 cd "$ROOT/gateway"
-exec "$VENV/bin/python" -m app.main --host "$HOST" --port "$PORT"
+# Foreground, not exec: the shell outlives the gateway so Ctrl-C and the EXIT
+# trap stop the loopback payment engine too.
+"$VENV/bin/python" -m app.main --host "$HOST" --port "$PORT"

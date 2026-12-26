@@ -46,6 +46,7 @@ COMPOSE_HINT="docker compose"
 # NODE_VERSION is the release tag (default "latest"); --node-version TAG pins a specific release.
 # NODE_SOURCE records where the binary came from (local path, download URL, or dry-run placeholder).
 NODE_PORT="${POPOPX_NODE_PORT:-5225}"
+CRYPTO_ENGINE_PORT="${POPOPX_CRYPTO_ENGINE_PORT:-5005}"
 NODE_BIN="${POPOPX_NODE_BIN:-}"
 NODE_REPO="popopx-chat/popopx-chat"
 NODE_VERSION="${POPOPX_NODE_VERSION:-latest}"
@@ -83,6 +84,7 @@ Options:
   --without-node         Do not install or start the node (overrides POPOPX_INSTALL_CLI_NODE).
   --port N               Gateway port (default 8080, or $POPOPX_GATEWAY_PORT).
   --node-port N          Node WebSocket API port (default 5225, or $POPOPX_NODE_PORT). Native mode only.
+  --crypto-engine-port N Local loopback payment engine port (default 5005, or $POPOPX_CRYPTO_ENGINE_PORT).
   --node-bin PATH        Path to an already-built popopx-chat binary. Skips the download.
   --node-version TAG     Release tag to download (default: latest). Example: --node-version v7.1.2-popopx.1
   --no-node-download     Disable the GitHub Releases fetch. Requires --node-bin or a local binary on PATH.
@@ -108,6 +110,8 @@ while [[ $# -gt 0 ]]; do
     --port=*) GATEWAY_PORT="${1#*=}"; shift ;;
     --node-port) [[ -n "${2:-}" ]] || die "--node-port needs a number"; NODE_PORT="$2"; shift 2 ;;
     --node-port=*) NODE_PORT="${1#*=}"; shift ;;
+    --crypto-engine-port) [[ -n "${2:-}" ]] || die "--crypto-engine-port needs a number"; CRYPTO_ENGINE_PORT="$2"; shift 2 ;;
+    --crypto-engine-port=*) CRYPTO_ENGINE_PORT="${1#*=}"; shift ;;
     --node-bin) [[ -n "${2:-}" ]] || die "--node-bin needs a path"; NODE_BIN="$2"; shift 2 ;;
     --node-bin=*) NODE_BIN="${1#*=}"; shift ;;
     --node-version) [[ -n "${2:-}" ]] || die "--node-version needs a tag"; NODE_VERSION="$2"; shift 2 ;;
@@ -139,6 +143,11 @@ fi
   || die "--port must be 1-65535, got '${GATEWAY_PORT}'"
 [[ "${NODE_PORT}" =~ ^[0-9]+$ ]] && (( NODE_PORT >= 1 && NODE_PORT <= 65535 )) \
   || die "--node-port must be 1-65535, got '${NODE_PORT}'"
+[[ "${CRYPTO_ENGINE_PORT}" =~ ^[0-9]+$ ]] && (( CRYPTO_ENGINE_PORT >= 1 && CRYPTO_ENGINE_PORT <= 65535 )) \
+  || die "--crypto-engine-port must be 1-65535, got '${CRYPTO_ENGINE_PORT}'"
+if [[ "${CRYPTO_ENGINE_PORT}" == "${GATEWAY_PORT}" || "${CRYPTO_ENGINE_PORT}" == "${NODE_PORT}" ]]; then
+  die "--crypto-engine-port must differ from --port (${GATEWAY_PORT}) and --node-port (${NODE_PORT})"
+fi
 
 # ───────────────────────────── preflight ────────────────────────────────────
 
@@ -304,6 +313,46 @@ wait_for_node_ready() {
 
 # ─────────────────────────────── secrets ────────────────────────────────────
 
+# ensure_crypto_gateway_env: idempotently add the local payment-engine keys.
+# Existing non-empty values always win (same rule as POPOPX_GATEWAY_PORT);
+# secrets are generated inside python, never on argv or stdout.
+ensure_crypto_gateway_env() {
+  local target="$1"
+  CRYPTO_ENGINE_PORT="${CRYPTO_ENGINE_PORT}" TARGET_ENV="${target}" python3 - <<'PYEOF'
+import os, re, secrets
+path = os.environ["TARGET_ENV"]
+port = os.environ["CRYPTO_ENGINE_PORT"]
+defaults = [
+    ("POPOPX_CRYPTO_ENGINE_PORT", port),
+    ("POPOPX_CRYPTO_GATEWAY_URL", "http://127.0.0.1:%s" % port),
+    ("POPOPX_CRYPTO_GATEWAY_API_KEY", secrets.token_hex(32)),
+    ("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", secrets.token_hex(32)),
+    ("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET", secrets.token_hex(24)),
+    ("POPOPX_CRYPTO_GATEWAY_ADMIN_USER", "admin"),
+    ("POPOPX_CRYPTO_GATEWAY_ENABLED_ASSETS", "USDT-TRC20,USDT-POLYGON,BTC,LTC"),
+]
+text = open(path, encoding="utf-8").read()
+changed = 0
+for key, value in defaults:
+    pattern = "(?m)^%s=(.*)$" % re.escape(key)
+    match = re.search(pattern, text)
+    if match and match.group(1).strip():
+        continue
+    if match:
+        text = re.sub(pattern, "%s=%s" % (key, value), text, count=1)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "%s=%s\n" % (key, value)
+    changed += 1
+if changed:
+    open(path, "w", encoding="utf-8").write(text)
+    os.chmod(path, 0o600)
+print("[popopx] provisioned %d local payment-engine setting(s) in %s (values not displayed)" % (changed, path))
+PYEOF
+  chown "${RUN_USER}:${RUN_USER}" "${target}" 2>/dev/null || true
+}
+
 ensure_env_file() {
   local target="$1"
   local example="${REPO_DIR}/.env.example"
@@ -316,6 +365,7 @@ ensure_env_file() {
     # deployment that says 8080 will get 8080, and the healthy-looking service on
     # the old port is the last thing they suspect.
     warn "the existing file wins: a value already set here (POPOPX_GATEWAY_PORT included) is NOT replaced by --port. Edit ${target} to move the service."
+    ensure_crypto_gateway_env "${target}"
     return 0
   fi
   [[ -f "${example}" ]] || die "no .env and no ${example} to seed one from"
@@ -352,6 +402,7 @@ open(path, "w", encoding="utf-8").write(text)
 os.chmod(path, 0o600)
 print("[popopx] generated %d per-host secrets in %s (values not displayed)" % (len(replacements) - 1, path))
 PYEOF
+  ensure_crypto_gateway_env "${target}"
   chown "${RUN_USER}:${RUN_USER}" "${target}" 2>/dev/null || true
 
   echo
@@ -410,6 +461,7 @@ run_docker() {
   # installing it for one copy operation is not worth another apt transaction.
   cp -a "${REPO_DIR}/docker-compose.yml" "${compose_dir}/"
   cp -a "${REPO_DIR}/gateway" "${compose_dir}/"
+  cp -a "${REPO_DIR}/deploy" "${compose_dir}/"
   cp -a "${REPO_DIR}/official_tools" "${compose_dir}/" 2>/dev/null || true
   [[ -f "${REPO_DIR}/LICENSE" ]] && cp -a "${REPO_DIR}/LICENSE" "${compose_dir}/"
 
@@ -426,17 +478,17 @@ run_docker() {
 
   export POPOPX_NODE_IMAGE="${NODE_IMAGE}"
   COMPOSE_HINT="${COMPOSE[*]}"
-  log "building the gateway image (this pulls the Python 3.11 base layer once)"
-  ( cd "${compose_dir}" && "${COMPOSE[@]}" build gateway )
+  log "building the gateway and local payment-engine images (pulls the Python 3.11 base layer once)"
+  ( cd "${compose_dir}" && "${COMPOSE[@]}" build gateway crypto-engine )
 
   # `--profile node` is the only way to get the node container at all, and it is
   # opt-in because the node needs its own SMP relay configuration that this
   # installer cannot guess.
   if [[ ${WITH_NODE} -eq 1 ]]; then
     log "including the managed node (image ${NODE_IMAGE}); configure its relay before expecting inbound traffic"
-    ( cd "${compose_dir}" && "${COMPOSE[@]}" --profile node up -d gateway node )
+    ( cd "${compose_dir}" && "${COMPOSE[@]}" --profile payments --profile node up -d gateway crypto-engine node )
   else
-    ( cd "${compose_dir}" && "${COMPOSE[@]}" up -d gateway )
+    ( cd "${compose_dir}" && "${COMPOSE[@]}" --profile payments up -d gateway crypto-engine )
   fi
 
   echo
@@ -521,6 +573,7 @@ run_native() {
     fi
   fi
 
+  install -d -m 0750 -o "${RUN_USER}" -g "${RUN_USER}" "${STATE_DIR}/payment-engine"
   chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_ROOT}/src" "${STATE_DIR}"
 
   # Node before gateway: the gateway's env file carries NODE_WS_URL, and the gateway expects
@@ -642,10 +695,41 @@ WRAPPER
   # A gateway whose node unit is not started with it comes up in the degraded
   # node_connected=false state and stays there; Wants= starts the node
   # alongside the gateway and After= orders the first dial behind a bound port.
-  NODE_UNIT_DEPS=""
+  NODE_UNIT_DEPS=$'\nWants=popopx-payment-engine.service\nAfter=popopx-payment-engine.service'
   if [[ ${WITH_NODE} -eq 1 ]]; then
-    NODE_UNIT_DEPS=$'\nWants=popopx-node.service\nAfter=popopx-node.service'
+    NODE_UNIT_DEPS="${NODE_UNIT_DEPS}"$'\nWants=popopx-node.service\nAfter=popopx-node.service'
   fi
+  cat > /etc/systemd/system/popopx-payment-engine.service <<UNIT
+# Generated by install_ubuntu22.sh --mode native
+# Lightweight local payment engine bound to 127.0.0.1 only.
+[Unit]
+Description=POPOPX local payment engine (loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${RUN_USER}
+Group=${RUN_USER}
+WorkingDirectory=${INSTALL_ROOT}/src/deploy/payment-engine
+EnvironmentFile=${CONF_DIR}/env
+Environment=ENGINE_BIND=127.0.0.1
+Environment=ENGINE_STATE_PATH=${STATE_DIR}/payment-engine/state.json
+ExecStart=${INSTALL_ROOT}/venv/bin/python ${INSTALL_ROOT}/src/deploy/payment-engine/engine.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+ReadWritePaths=${STATE_DIR}
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictSUIDSGID=true
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
+UNIT
   cat > /etc/systemd/system/popopx-gateway.service <<UNIT
 # Generated by install_ubuntu22.sh --mode native on $(date -u +%FT%TZ)
 # Regenerate by re-running the installer; edits here are overwritten.
@@ -731,6 +815,14 @@ UNIT
     # If it does not answer in 40s, warn (do not die) — verify() will catch it later.
     wait_for_node_ready 40 || warn "node did not bind port ${NODE_PORT} within 40s; check journalctl -u popopx-node -n 80"
   fi
+  systemctl enable popopx-payment-engine.service >/dev/null
+  systemctl restart popopx-payment-engine.service
+  # The gateway seals the installer-minted credentials on boot; engine needs a
+  # moment to bind its loopback port first so the first health probe is green.
+  for _ in $(seq 1 20); do
+    curl -fsS "http://127.0.0.1:${CRYPTO_ENGINE_PORT}/healthz" >/dev/null 2>&1 && break
+    sleep 1
+  done
   systemctl enable popopx-gateway.service >/dev/null
   systemctl restart popopx-gateway.service
 
@@ -741,6 +833,17 @@ UNIT
 # ─────────────────────────────── verification ───────────────────────────────
 
 verify() {
+  local engine_url="http://127.0.0.1:${CRYPTO_ENGINE_PORT}/healthz"
+  local engine_ok=0
+  for _ in $(seq 1 15); do
+    if curl -fsS "${engine_url}" >/dev/null 2>&1; then engine_ok=1; break; fi
+    sleep 1
+  done
+  if [[ ${engine_ok} -eq 1 ]]; then
+    log "local payment engine answers ${engine_url} (loopback only)"
+  else
+    warn "local payment engine did not answer ${engine_url}; the console can still be opened and re-run the installer"
+  fi
   local url="http://127.0.0.1:${GATEWAY_PORT}/healthz"
   log "probing ${url}"
   local ok=0

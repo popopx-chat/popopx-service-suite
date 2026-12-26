@@ -1,6 +1,6 @@
 import { Button, Dialog } from "glisse";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { call } from "../api";
+import { call, pageUrl } from "../api";
 import { Check, TInput, TSelect } from "../controls";
 import { ago, fmtInt, short } from "../format";
 import { useConsole } from "../store";
@@ -20,6 +20,7 @@ const PROFILE_STATUS: [string, string][] = [
 
 const PROVIDERS: [string, string][] = [
   ["direct_address", "direct_address（个人直连收款地址，零服务器）"],
+  ["selfhosted_crypto", "安全收款服务（推荐 · 一键开通）"],
   ["sandbox", "sandbox（模拟通道，无签名）"],
   ["btcpay", "btcpay（BTCPay 非托管 · 可一键自动开通）"],
   ["webhook", "webhook（HMAC 回调）"],
@@ -27,10 +28,59 @@ const PROVIDERS: [string, string][] = [
 
 const PAYMENT_METHODS: [string, string][] = [
   ["direct_address", "个人直连收款地址（direct_address）"],
+  ["selfhosted_crypto", "安全收款服务（推荐 · 一键开通）"],
   ["btcpay", "BTCPay 非托管收款（btcpay）"],
   ["webhook", "Webhook 回调（webhook）"],
   ["sandbox", "Sandbox 模拟测试（sandbox）"],
 ];
+
+const GATEWAY_ASSETS: [string, string][] = [
+  ["USDT-TRC20", "USDT-TRC20 · TRON"],
+  ["USDT-POLYGON", "USDT-POLYGON · Polygon"],
+  ["BTC", "BTC · Bitcoin"],
+  ["LTC", "LTC · Litecoin"],
+  ["USDT-ERC20", "USDT-ERC20 · Ethereum"],
+  ["ETH", "ETH · Ethereum"],
+  ["TRX", "TRX · TRON"],
+];
+
+const GATEWAY_WALLET_RULES: Record<string, { re: RegExp; hint: string }> = {
+  "USDT-TRC20": { re: /^T[1-9A-HJ-NP-Za-km-z]{33}$/, hint: "TRC20 地址应以 T 开头，共 34 位" },
+  "USDT-POLYGON": { re: /^0x[0-9a-fA-F]{40}$/, hint: "Polygon 地址应为 0x 开头的 42 位十六进制" },
+  BTC: { re: /^(bc1[ac-hj-np-z02-9]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/, hint: "Bitcoin 地址应为 bc1 开头或 1/3 开头的传统地址" },
+  LTC: { re: /^(ltc1[ac-hj-np-z02-9]{11,71}|[LM3][1-9A-HJ-NP-Za-km-z]{25,34})$/, hint: "Litecoin 地址应为 ltc1 开头或 L/M/3 开头的传统地址" },
+  "USDT-ERC20": { re: /^0x[0-9a-fA-F]{40}$/, hint: "Ethereum 地址应为 0x 开头的 42 位十六进制" },
+  ETH: { re: /^0x[0-9a-fA-F]{40}$/, hint: "Ethereum 地址应为 0x 开头的 42 位十六进制" },
+  TRX: { re: /^T[1-9A-HJ-NP-Za-km-z]{33}$/, hint: "TRON 地址应以 T 开头，共 34 位" },
+};
+
+function walletFormatError(asset: string, value: string): string {
+  const address = value.trim();
+  if (!address) return "";
+  const rule = GATEWAY_WALLET_RULES[asset];
+  if (!rule) return "";
+  return rule.re.test(address) ? "" : "地址格式不正确：" + rule.hint;
+}
+
+const GATEWAY_STATUS_TONE: Record<string, "g" | "w" | "i"> = {
+  ready: "g",
+  syncing: "w",
+  offline: "w",
+};
+
+const GATEWAY_INVOICE_STATUS: Record<string, string> = {
+  pending: "待确认",
+  paid: "已收款",
+  expired: "已过期",
+  cancelled: "已取消",
+};
+
+function gatewayCallbackUrl(): string {
+  const callbackKey = "storeCryptoGatewayCallback";
+  const api = (window as any).POPOPX_TABLES?.API || {};
+  const entry = api[callbackKey];
+  return entry && entry[1] ? window.location.origin + String(entry[1]) : "";
+}
 
 function paymentMethodSet(raw: string): Set<string> {
   return new Set(
@@ -544,6 +594,106 @@ export function StorePanel() {
   const [invoices, setInvoices] = useState<any[]>([]);
   const [walletDialogOpen, setWalletDialogOpen] = useState(false);
   const [newXpub, setNewXpub] = useState("");
+  const [gwApiKey, setGwApiKey] = useState("");
+  const [gwWebhookSecret, setGwWebhookSecret] = useState("");
+  const [gwApiKeySet, setGwApiKeySet] = useState(false);
+  const [gwWebhookSecretSet, setGwWebhookSecretSet] = useState(false);
+  const [gwAssets, setGwAssets] = useState<string[]>(["USDT-TRC20", "USDT-POLYGON", "BTC", "LTC"]);
+  const [gwWallets, setGwWallets] = useState<Record<string, string>>({});
+  const [gwPayoutSecretSet, setGwPayoutSecretSet] = useState(false);
+  const [gwBaseUrl, setGwBaseUrl] = useState("");
+  const [gwStatus, setGwStatus] = useState<any>(null);
+  const [gwInvoices, setGwInvoices] = useState<any[]>([]);
+  const [gwTest, setGwTest] = useState<any>(null);
+  const [gwRotateOpen, setGwRotateOpen] = useState(false);
+  const [gwRotateKey, setGwRotateKey] = useState("");
+  const [gwRotateSecret, setGwRotateSecret] = useState("");
+  const [gwRotatePayout, setGwRotatePayout] = useState("");
+
+  function toggleGwAsset(asset: string, on: boolean): void {
+    setGwAssets((current) => {
+      const next = new Set(current);
+      if (on) next.add(asset);
+      else next.delete(asset);
+      return GATEWAY_ASSETS.map(([value]) => value).filter((value) => next.has(value));
+    });
+  }
+
+  function setGwWallet(asset: string, value: string): void {
+    setGwWallets((current) => ({ ...current, [asset]: value }));
+  }
+
+  async function pasteGwWallet(asset: string): Promise<void> {
+    try {
+      const text = await navigator.clipboard.readText();
+      const clean = String(text || "").trim();
+      if (!clean) {
+        toast("剪贴板为空，请先复制收款钱包地址", "bad");
+        return;
+      }
+      setGwWallet(asset, clean);
+      toast("已粘贴 " + asset + " 收款钱包地址", "good");
+    } catch {
+      toast("浏览器未授权读取剪贴板，请手动粘贴到输入框", "bad");
+    }
+  }
+
+  async function enableGateway(): Promise<void> {
+    const r = await act("一键启用收款服务", () => call("storeGatewayEnable", { body: {} }));
+    if (r?.payment) {
+      setProvider("selfhosted_crypto");
+      toast("安全收款通道已启用", "good");
+      await loadPaymentConfig();
+      await loadGatewayStatus(true);
+    }
+  }
+
+  async function payoutGateway(): Promise<void> {
+    const r = await act("立即转入我的钱包", () => call("storeGatewayPayout", { body: {} }));
+    if (r?.payout) {
+      toast(r.payout.message || "已发起转入，款项将进入您填写的收款钱包", r.payout.errors?.length ? "bad" : "good");
+      await loadGatewayStatus(true);
+    }
+  }
+
+  async function loadGatewayStatus(quiet = false) {
+    const r = await act("刷新节点与发票", () =>
+      call("storeGatewayStatus", { query: { limit: 20 } }), quiet);
+    if (r) {
+      setGwStatus(r.gateway || null);
+      setGwInvoices(r.invoices || []);
+    }
+  }
+
+  async function testGateway() {
+    const r = await act("测试连接与开票能力", () => call("storeGatewayTest", { body: {} }));
+    if (r?.test) {
+      setGwTest(r.test);
+      if (r.test.ok) toast("连接测试通过", "good");
+      else toast("连接测试未通过，请查看结果", "bad");
+    }
+  }
+
+  async function rotateGateway() {
+    const body: Record<string, unknown> = {};
+    if (gwRotateKey.trim()) body.gateway_api_key = gwRotateKey.trim();
+    if (gwRotateSecret.trim()) body.gateway_webhook_secret = gwRotateSecret.trim();
+    if (gwRotatePayout.trim()) body.gateway_payout_secret = gwRotatePayout.trim();
+    if (!body.gateway_api_key && !body.gateway_webhook_secret && !body.gateway_payout_secret) {
+      toast("请至少填写一个新的安全凭据", "bad");
+      return;
+    }
+    const r = await act("更新安全凭据", () => call("storeGatewayRotate", { body }));
+    if (r?.payment) {
+      setGwRotateOpen(false);
+      setGwRotateKey("");
+      setGwRotateSecret("");
+      setGwRotatePayout("");
+      toast("安全凭据已更新；历史已支付订单与发票查询不受影响", "good");
+      await loadPaymentConfig();
+      await loadGatewayStatus(true);
+    }
+  }
 
   async function loadWallet(quiet = false) {
     const r = await act("读取钱包状态", () => call("storeBtcpayWallet"), quiet);
@@ -573,6 +723,16 @@ export function StorePanel() {
       setBtcpayStoreId(p.btcpay_store_id || "");
       setBtcpayXpubMasked(p.btcpay_xpub_masked || "");
       setBtcpayWebhookReady(Boolean(p.btcpay_webhook_ready));
+      setGwBaseUrl(p.gateway_base_url || "");
+      setGwApiKeySet(Boolean(p.gateway_api_key_set));
+      setGwWebhookSecretSet(Boolean(p.gateway_webhook_secret_set));
+      if (Array.isArray(p.gateway_enabled_assets) && p.gateway_enabled_assets.length) {
+        setGwAssets(p.gateway_enabled_assets.map((a: unknown) => String(a)));
+      }
+      const wallets = p.gateway_wallets && typeof p.gateway_wallets === "object" ? p.gateway_wallets : {};
+      setGwWallets(Object.fromEntries(Object.entries(wallets).map(([k, v]) => [String(k), String(v || "")])));
+      setGwPayoutSecretSet(Boolean(p.gateway_payout_secret_set));
+      if (p.gateway_base_url) void loadGatewayStatus(true);
       if (p.btcpay_store_id && p.btcpay_api_key_set) {
         void (async () => {
           await loadWallet(true);
@@ -598,6 +758,35 @@ export function StorePanel() {
         direct_network: directNetwork,
         direct_instructions: directInstructions,
       };
+    } else if (provider === "selfhosted_crypto") {
+      if (!gwAssets.length) {
+        toast("请至少勾选一个支持收款的币种", "bad");
+        return;
+      }
+      for (const asset of gwAssets) {
+        const err = walletFormatError(asset, gwWallets[asset] || "");
+        if (err) {
+          toast(asset + " " + err, "bad");
+          return;
+        }
+      }
+      const hasCredentials = gwApiKeySet && gwWebhookSecretSet;
+      if (!hasCredentials && (!gwBaseUrl.trim() || !gwApiKey.trim() || !gwWebhookSecret.trim())) {
+        toast("安全收款服务尚未启用：请点击「一键启用收款服务」，或在高级接入设置中填写完整接入信息", "bad");
+        return;
+      }
+      const cleanWallets: Record<string, string> = {};
+      for (const [asset, address] of Object.entries(gwWallets)) {
+        if (address.trim()) cleanWallets[asset] = address.trim();
+      }
+      body = {
+        provider,
+        enabled_assets: gwAssets,
+        gateway_wallets: cleanWallets,
+      };
+      if (gwBaseUrl.trim()) body.gateway_base_url = gwBaseUrl.trim();
+      if (gwApiKey.trim()) body.gateway_api_key = gwApiKey.trim();
+      if (gwWebhookSecret.trim()) body.gateway_webhook_secret = gwWebhookSecret.trim();
     } else {
       body = { provider, endpoint_url: endpoint };
       if (webhookSecret) body.webhook_secret = webhookSecret;
@@ -605,6 +794,10 @@ export function StorePanel() {
     const r = await act("保存支付配置", () => call("storePaymentConfigSet", { body }));
     if (r) {
       setWebhookSecret("");
+      if (provider === "selfhosted_crypto") {
+        setGwApiKey("");
+        setGwWebhookSecret("");
+      }
       await loadPaymentConfig();
     }
   }
@@ -900,6 +1093,9 @@ export function StorePanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const progress = gwStatus || null;
+  const gwReady = Boolean(gwBaseUrl.trim() && gwApiKeySet && gwWebhookSecretSet);
+  const gwCallbackUrl = gatewayCallbackUrl();
   const statusTone = !profile ? "i" : profileStatus === "open" ? "g" : profileStatus === "closed" ? "w" : "b";
   const statusLabel = !profile
     ? "未建档"
@@ -935,6 +1131,20 @@ export function StorePanel() {
                   <Field label="收款说明">{o.payment_instructions.instructions}</Field>
                 ) : null}
               </>
+            ) : null}
+            {Array.isArray(o.payment_channels) && o.payment_channels.length ? (
+              <Field label="收款渠道">
+                <div>
+                  {o.payment_channels.map((ch: any) => (
+                    <div key={String(ch.asset || "")} className="mono" style={{ wordBreak: "break-all" }}>
+                      {ch.asset} · {ch.amount_crypto} {ch.coin} · {ch.address} · {ch.status}
+                    </div>
+                  ))}
+                  <a href={pageUrl("checkout", { order_id: o.order_id })} target="_blank" rel="noreferrer">
+                    打开订单结算页
+                  </a>
+                </div>
+              </Field>
             ) : null}
             <Field label="收货地址">{o.address_revealed ? "已揭示" : o.address_received ? "已收到（未揭示）" : "未收到"}</Field>
             <Field label="交付状态">{o.delivery_state || "—"}</Field>
@@ -1449,8 +1659,8 @@ export function StorePanel() {
       </Section>
 
       <Section
-        title="支付配置"
-        note="direct_address 零服务器门槛直连收款；btcpay 支持只读 xpub/zpub 一键自动开通；webhook_secret 只写不读"
+        title="收款设置"
+        note="默认使用安全收款服务：填钱包就能收钱；也支持个人直连地址、BTCPay 只读钱包与 Webhook 回调"
         actions={<Button size="sm" onClick={loadPaymentConfig}>读取</Button>}
       >
         <div className="grid2">
@@ -1550,7 +1760,261 @@ export function StorePanel() {
             </div>
           </>
         ) : null}
+        {provider === "selfhosted_crypto" ? (
+          <p className="hint">
+            在下方填写收款钱包即可开始收钱；内网服务地址、访问密钥等开发者字段已收纳入「高级接入设置（一般无需修改）」。
+          </p>
+        ) : null}
       </Section>
+
+      {provider === "selfhosted_crypto" ? (
+        <>
+          <Section
+            title="安全收款服务"
+            note="填钱包就收钱：勾选支持的收款币种并填入您的收款钱包地址，保存后立即生效"
+            actions={<Button size="sm" disabled={!!busy} onClick={() => loadGatewayStatus()}>刷新状态</Button>}
+          >
+            <div style={{ padding: 12, borderRadius: 12, border: "1px solid rgba(255,255,255,0.12)", marginBottom: 12 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                {gwReady ? (
+                  <>
+                    <Chip tone="g">安全收款通道已就绪</Chip>
+                    <span className="hint">已自动完成隔离部署与安全连接，无需填写任何内网地址或密钥</span>
+                  </>
+                ) : (
+                  <>
+                    <Button variant="filled" disabled={!!busy} onClick={enableGateway}>一键启用收款服务</Button>
+                    <span className="hint">尚未初始化：点击后自动启用本机安全收款通道</span>
+                  </>
+                )}
+              </div>
+              {progress ? (
+                <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+                  <Chip tone={GATEWAY_STATUS_TONE[progress.overall] || "i"}>
+                    {progress.overall_label || progress.overall || "状态未知"}
+                  </Chip>
+                  {progress.last_error_code ? <Chip tone="w">{progress.last_error_code}</Chip> : null}
+                  {progress.checked_at_ms ? <span className="hint">最近检查：{ago(progress.checked_at_ms)}</span> : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div style={{ padding: 12, borderRadius: 12, border: "1px solid rgba(255,255,255,0.12)", marginBottom: 12 }}>
+              <strong>我支持的收款币种与收款钱包</strong>
+              <p className="hint" style={{ margin: "6px 0" }}>
+                勾选支持的收款币种，填好老板自己的收款钱包地址并保存即可。只填钱包地址，绝不填写私钥或助记词。
+              </p>
+              {GATEWAY_ASSETS.map(([value, label]) => {
+                const enabled = gwAssets.includes(value);
+                const address = gwWallets[value] || "";
+                const err = enabled ? walletFormatError(value, address) : "";
+                return (
+                  <div key={value} style={{ padding: "10px 0", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                    <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <label className="row" style={{ gap: 6, alignItems: "center", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          onChange={(e) => toggleGwAsset(value, e.target.checked)}
+                        />
+                        <strong>{label}</strong>
+                      </label>
+                      {enabled && !address.trim() ? <Chip tone="w">待填写收款钱包</Chip> : null}
+                      {enabled && address.trim() && !err ? <Chip tone="g">地址格式正确</Chip> : null}
+                      {enabled && err ? <Chip tone="w">{err}</Chip> : null}
+                    </div>
+                    {enabled ? (
+                      <div className="row" style={{ gap: 8, alignItems: "flex-end", marginTop: 6 }}>
+                        <div style={{ flex: 1 }}>
+                          <Field
+                            label={`${value} 收款钱包地址`}
+                            hint={`填写您自己的 ${value} 收款钱包地址；支持一键粘贴，保存后立即生效`}
+                          >
+                            <TInput
+                              mono
+                              value={address}
+                              placeholder={value === "BTC" ? "bc1q..." : value === "LTC" ? "ltc1q..." : value.includes("TRC20") || value === "TRX" ? "T..." : "0x..."}
+                              onChange={(e) => setGwWallet(value, e.target.value)}
+                            />
+                          </Field>
+                        </div>
+                        <Button size="sm" disabled={!!busy} onClick={() => { void pasteGwWallet(value); }}>一键粘贴</Button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+              <p className="hint" style={{ marginTop: 10 }}>
+                顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预
+              </p>
+              <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap" }}>
+                <Button variant="filled" disabled={!!busy} onClick={savePaymentConfig}>保存并生效</Button>
+                {gwReady ? <Button size="sm" disabled={!!busy} onClick={testGateway}>连通性自检</Button> : null}
+              </div>
+              {gwTest ? (
+                <div style={{ marginTop: 10 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <Chip tone={gwTest.ok ? "g" : "w"}>{gwTest.ok ? "自检通过" : "自检未通过"}</Chip>
+                    {gwTest.overall_label ? <Chip tone={GATEWAY_STATUS_TONE[gwTest.overall] || "i"}>{gwTest.overall_label}</Chip> : null}
+                  </div>
+                  {gwTest.message ? <p className="hint">{gwTest.message}</p> : null}
+                  {Array.isArray(gwTest.assets) && gwTest.assets.length ? (
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                      {gwTest.assets.map((a: any) => (
+                        <Chip key={a.asset} tone={GATEWAY_STATUS_TONE[a.status] || "i"}>
+                          {a.asset} · {a.label || a.status}
+                        </Chip>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <details style={{ marginTop: 6 }}>
+              <summary className="hint" style={{ cursor: "pointer" }}>高级接入设置（一般无需修改）</summary>
+              <div style={{ marginTop: 10 }}>
+                <p className="hint">
+                  以下为开发者接入字段，正常使用无需改动；系统安装时已自动生成并加密保存。
+                </p>
+                <Field label="内网服务地址" hint="仅回环或隔离内网地址；公网地址、带账号密码或路径的地址会被拒绝">
+                  <TInput mono value={gwBaseUrl} placeholder="http://127.0.0.1:5005" onChange={(e) => setGwBaseUrl(e.target.value)} />
+                </Field>
+                <div className="row" style={{ gap: 6, margin: "6px 0", flexWrap: "wrap" }}>
+                  <Chip tone={gwApiKeySet ? "g" : "i"}>{gwApiKeySet ? "访问密钥已配置" : "访问密钥未配置"}</Chip>
+                  <Chip tone={gwWebhookSecretSet ? "g" : "i"}>{gwWebhookSecretSet ? "回调验证密钥已配置" : "回调验证密钥未配置"}</Chip>
+                  <Chip tone={gwPayoutSecretSet ? "g" : "i"}>{gwPayoutSecretSet ? "自动转入凭据已配置" : "自动转入凭据未配置"}</Chip>
+                </div>
+                <div className="grid2">
+                  <Field
+                    label="访问密钥（只写不读，留空则不变）"
+                    hint={gwApiKeySet ? "已配置（加密保存，留空则不修改）" : "未配置；填写后加密保存，不再回显"}
+                  >
+                    <TInput mono type="password" value={gwApiKey} placeholder={gwApiKeySet ? "••••••••（已配置）" : "高级接入时填写"} onChange={(e) => setGwApiKey(e.target.value)} />
+                  </Field>
+                  <Field
+                    label="回调验证密钥（只写不读，留空则不变）"
+                    hint={gwWebhookSecretSet ? "已配置（加密保存，留空则不修改）" : "未配置；填写后加密保存，不再回显"}
+                  >
+                    <TInput mono type="password" value={gwWebhookSecret} placeholder={gwWebhookSecretSet ? "••••••••••••（已配置）" : "高级接入时填写"} onChange={(e) => setGwWebhookSecret(e.target.value)} />
+                  </Field>
+                </div>
+                <Field label="Webhook 回调 URL" hint="系统已自动使用固定回调地址；仅接入自建外部收款服务时才需要复制">
+                  <span className="mono" style={{ userSelect: "all", wordBreak: "break-all" }}>{gwCallbackUrl || "—"}</span>
+                </Field>
+                <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: "wrap" }}>
+                  <Button size="sm" disabled={!gwCallbackUrl} onClick={() => copyToClipboard(gwCallbackUrl, "Webhook 回调 URL")}>
+                    一键复制回调地址
+                  </Button>
+                  {!gwReady ? (
+                    <Button variant="filled" disabled={!!busy} onClick={enableGateway}>一键启用收款服务</Button>
+                  ) : null}
+                </div>
+              </div>
+            </details>
+          </Section>
+
+          <Section
+            title="收款到账与自动转入"
+            note="每币种收款状态 · 最近收款流水（订单号、币种、应付/已付、到账状态）· 随时把余额立即转入我的钱包"
+            actions={
+              <>
+                <Button size="sm" disabled={!!busy} onClick={() => loadGatewayStatus()}>刷新状态与流水</Button>
+                <Button size="sm" disabled={!!busy} onClick={payoutGateway}>立即转入我的钱包</Button>
+                <Button
+                  size="sm"
+                  disabled={!!busy}
+                  onClick={() => {
+                    setGwRotateKey("");
+                    setGwRotateSecret("");
+                    setGwRotatePayout("");
+                    setGwRotateOpen(true);
+                  }}
+                >
+                  更新安全凭据
+                </Button>
+              </>
+            }
+          >
+            {progress ? (
+              <>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <Chip tone={GATEWAY_STATUS_TONE[progress.overall] || "i"}>
+                    {progress.overall_label || progress.overall || "状态未知"}
+                  </Chip>
+                  {progress.configured === false ? <Chip tone="i">未启用</Chip> : null}
+                  {progress.payout_secret_set || gwPayoutSecretSet ? <Chip tone="g">自动转入已就绪</Chip> : null}
+                  {progress.last_error_code ? <Chip tone="w">{progress.last_error_code}</Chip> : null}
+                  {progress.checked_at_ms ? <span className="hint">检查于 {ago(progress.checked_at_ms)}</span> : null}
+                </div>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                  {(progress.assets || []).map((a: any) => (
+                    <Chip key={a.asset} tone={GATEWAY_STATUS_TONE[a.status] || "i"}>
+                      {a.asset} · {a.label}
+                    </Chip>
+                  ))}
+                  {!(progress.assets || []).length ? <span className="hint">（暂无启用币种状态）</span> : null}
+                </div>
+              </>
+            ) : (
+              <p className="hint">点击「刷新状态与流水」查看各币种实时状态与最近收款流水。</p>
+            )}
+            <div style={{ marginTop: 10 }}>
+              <Table
+                rows={gwInvoices}
+                empty="（还没有收款流水）"
+                cols={[
+                  { label: "订单号", render: (inv: any) => <span className="mono">{short(inv.order_id, 14, 4)}</span> },
+                  { label: "币种 / 网络", render: (inv: any) => `${inv.asset || ""} · ${inv.network || ""}` },
+                  { label: "应付", num: true, render: (inv: any) => `${inv.amount_crypto || "—"} ${inv.coin || ""}` },
+                  { label: "已付", num: true, render: (inv: any) => `${inv.paid_amount_crypto || "—"} ${inv.coin || ""}` },
+                  {
+                    label: "到账状态",
+                    render: (inv: any) => (
+                      <Chip tone={inv.status === "paid" ? "g" : inv.status === "pending" ? "i" : "w"}>
+                        {GATEWAY_INVOICE_STATUS[inv.status] || inv.status}
+                      </Chip>
+                    ),
+                  },
+                  { label: "订单状态", render: (inv: any) => inv.order_status || "—" },
+                  { label: "创建", render: (inv: any) => ago(inv.created_at_ms) },
+                ]}
+              />
+            </div>
+            <Dialog
+              open={gwRotateOpen}
+              onOpenChange={setGwRotateOpen}
+              title="更新安全凭据"
+              actions={
+                <>
+                  <Button onClick={() => setGwRotateOpen(false)}>取消</Button>
+                  <Button
+                    variant="filled"
+                    disabled={!!busy || (!gwRotateKey.trim() && !gwRotateSecret.trim() && !gwRotatePayout.trim())}
+                    onClick={rotateGateway}
+                  >
+                    确认更新
+                  </Button>
+                </>
+              }
+            >
+              <p className="hint">
+                至少填写一个新的安全凭据；保存后立即加密保存并刷新连通状态。
+                更新只影响后续收款调用与自动转入，历史已支付订单与收款流水查询不受影响。
+              </p>
+              <Field label="新的访问密钥（留空则不变）">
+                <TInput mono type="password" value={gwRotateKey} placeholder="至少 8 字节" onChange={(e) => setGwRotateKey(e.target.value)} />
+              </Field>
+              <Field label="新的回调验证密钥（留空则不变）">
+                <TInput mono type="password" value={gwRotateSecret} placeholder="至少 16 字节" onChange={(e) => setGwRotateSecret(e.target.value)} />
+              </Field>
+              <Field label="新的自动转入凭据（留空则不变）">
+                <TInput mono type="password" value={gwRotatePayout} placeholder="至少 12 字节" onChange={(e) => setGwRotatePayout(e.target.value)} />
+              </Field>
+            </Dialog>
+          </Section>
+        </>
+      ) : null}
 
       {provider === "btcpay" || btcpayStoreId ? (
         <Section

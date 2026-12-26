@@ -33185,16 +33185,79 @@ var PROFILE_STATUS = [
 ];
 var PROVIDERS = [
 	["direct_address", "direct_address（个人直连收款地址，零服务器）"],
+	["selfhosted_crypto", "安全收款服务（推荐 · 一键开通）"],
 	["sandbox", "sandbox（模拟通道，无签名）"],
 	["btcpay", "btcpay（BTCPay 非托管 · 可一键自动开通）"],
 	["webhook", "webhook（HMAC 回调）"]
 ];
 var PAYMENT_METHODS = [
 	["direct_address", "个人直连收款地址（direct_address）"],
+	["selfhosted_crypto", "安全收款服务（推荐 · 一键开通）"],
 	["btcpay", "BTCPay 非托管收款（btcpay）"],
 	["webhook", "Webhook 回调（webhook）"],
 	["sandbox", "Sandbox 模拟测试（sandbox）"]
 ];
+var GATEWAY_ASSETS = [
+	["USDT-TRC20", "USDT-TRC20 · TRON"],
+	["USDT-POLYGON", "USDT-POLYGON · Polygon"],
+	["BTC", "BTC · Bitcoin"],
+	["LTC", "LTC · Litecoin"],
+	["USDT-ERC20", "USDT-ERC20 · Ethereum"],
+	["ETH", "ETH · Ethereum"],
+	["TRX", "TRX · TRON"]
+];
+var GATEWAY_WALLET_RULES = {
+	"USDT-TRC20": {
+		re: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
+		hint: "TRC20 地址应以 T 开头，共 34 位"
+	},
+	"USDT-POLYGON": {
+		re: /^0x[0-9a-fA-F]{40}$/,
+		hint: "Polygon 地址应为 0x 开头的 42 位十六进制"
+	},
+	BTC: {
+		re: /^(bc1[ac-hj-np-z02-9]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/,
+		hint: "Bitcoin 地址应为 bc1 开头或 1/3 开头的传统地址"
+	},
+	LTC: {
+		re: /^(ltc1[ac-hj-np-z02-9]{11,71}|[LM3][1-9A-HJ-NP-Za-km-z]{25,34})$/,
+		hint: "Litecoin 地址应为 ltc1 开头或 L/M/3 开头的传统地址"
+	},
+	"USDT-ERC20": {
+		re: /^0x[0-9a-fA-F]{40}$/,
+		hint: "Ethereum 地址应为 0x 开头的 42 位十六进制"
+	},
+	ETH: {
+		re: /^0x[0-9a-fA-F]{40}$/,
+		hint: "Ethereum 地址应为 0x 开头的 42 位十六进制"
+	},
+	TRX: {
+		re: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
+		hint: "TRON 地址应以 T 开头，共 34 位"
+	}
+};
+function walletFormatError(asset, value) {
+	const address = value.trim();
+	if (!address) return "";
+	const rule = GATEWAY_WALLET_RULES[asset];
+	if (!rule) return "";
+	return rule.re.test(address) ? "" : "地址格式不正确：" + rule.hint;
+}
+var GATEWAY_STATUS_TONE = {
+	ready: "g",
+	syncing: "w",
+	offline: "w"
+};
+var GATEWAY_INVOICE_STATUS = {
+	pending: "待确认",
+	paid: "已收款",
+	expired: "已过期",
+	cancelled: "已取消"
+};
+function gatewayCallbackUrl() {
+	const entry = (window.POPOPX_TABLES?.API || {})["storeCryptoGatewayCallback"];
+	return entry && entry[1] ? window.location.origin + String(entry[1]) : "";
+}
 function paymentMethodSet(raw) {
 	return new Set(String(raw || "").split(/[\s,]+/).map((item) => item.trim()).filter(Boolean));
 }
@@ -33634,6 +33697,103 @@ function StorePanel() {
 	const [invoices, setInvoices] = (0, import_react.useState)([]);
 	const [walletDialogOpen, setWalletDialogOpen] = (0, import_react.useState)(false);
 	const [newXpub, setNewXpub] = (0, import_react.useState)("");
+	const [gwApiKey, setGwApiKey] = (0, import_react.useState)("");
+	const [gwWebhookSecret, setGwWebhookSecret] = (0, import_react.useState)("");
+	const [gwApiKeySet, setGwApiKeySet] = (0, import_react.useState)(false);
+	const [gwWebhookSecretSet, setGwWebhookSecretSet] = (0, import_react.useState)(false);
+	const [gwAssets, setGwAssets] = (0, import_react.useState)([
+		"USDT-TRC20",
+		"USDT-POLYGON",
+		"BTC",
+		"LTC"
+	]);
+	const [gwWallets, setGwWallets] = (0, import_react.useState)({});
+	const [gwPayoutSecretSet, setGwPayoutSecretSet] = (0, import_react.useState)(false);
+	const [gwBaseUrl, setGwBaseUrl] = (0, import_react.useState)("");
+	const [gwStatus, setGwStatus] = (0, import_react.useState)(null);
+	const [gwInvoices, setGwInvoices] = (0, import_react.useState)([]);
+	const [gwTest, setGwTest] = (0, import_react.useState)(null);
+	const [gwRotateOpen, setGwRotateOpen] = (0, import_react.useState)(false);
+	const [gwRotateKey, setGwRotateKey] = (0, import_react.useState)("");
+	const [gwRotateSecret, setGwRotateSecret] = (0, import_react.useState)("");
+	const [gwRotatePayout, setGwRotatePayout] = (0, import_react.useState)("");
+	function toggleGwAsset(asset, on) {
+		setGwAssets((current) => {
+			const next = new Set(current);
+			if (on) next.add(asset);
+			else next.delete(asset);
+			return GATEWAY_ASSETS.map(([value]) => value).filter((value) => next.has(value));
+		});
+	}
+	function setGwWallet(asset, value) {
+		setGwWallets((current) => ({
+			...current,
+			[asset]: value
+		}));
+	}
+	async function pasteGwWallet(asset) {
+		try {
+			const text = await navigator.clipboard.readText();
+			const clean = String(text || "").trim();
+			if (!clean) {
+				toast("剪贴板为空，请先复制收款钱包地址", "bad");
+				return;
+			}
+			setGwWallet(asset, clean);
+			toast("已粘贴 " + asset + " 收款钱包地址", "good");
+		} catch {
+			toast("浏览器未授权读取剪贴板，请手动粘贴到输入框", "bad");
+		}
+	}
+	async function enableGateway() {
+		if ((await act("一键启用收款服务", () => call("storeGatewayEnable", { body: {} })))?.payment) {
+			setProvider("selfhosted_crypto");
+			toast("安全收款通道已启用", "good");
+			await loadPaymentConfig();
+			await loadGatewayStatus(true);
+		}
+	}
+	async function payoutGateway() {
+		const r = await act("立即转入我的钱包", () => call("storeGatewayPayout", { body: {} }));
+		if (r?.payout) {
+			toast(r.payout.message || "已发起转入，款项将进入您填写的收款钱包", r.payout.errors?.length ? "bad" : "good");
+			await loadGatewayStatus(true);
+		}
+	}
+	async function loadGatewayStatus(quiet = false) {
+		const r = await act("刷新节点与发票", () => call("storeGatewayStatus", { query: { limit: 20 } }), quiet);
+		if (r) {
+			setGwStatus(r.gateway || null);
+			setGwInvoices(r.invoices || []);
+		}
+	}
+	async function testGateway() {
+		const r = await act("测试连接与开票能力", () => call("storeGatewayTest", { body: {} }));
+		if (r?.test) {
+			setGwTest(r.test);
+			if (r.test.ok) toast("连接测试通过", "good");
+			else toast("连接测试未通过，请查看结果", "bad");
+		}
+	}
+	async function rotateGateway() {
+		const body = {};
+		if (gwRotateKey.trim()) body.gateway_api_key = gwRotateKey.trim();
+		if (gwRotateSecret.trim()) body.gateway_webhook_secret = gwRotateSecret.trim();
+		if (gwRotatePayout.trim()) body.gateway_payout_secret = gwRotatePayout.trim();
+		if (!body.gateway_api_key && !body.gateway_webhook_secret && !body.gateway_payout_secret) {
+			toast("请至少填写一个新的安全凭据", "bad");
+			return;
+		}
+		if ((await act("更新安全凭据", () => call("storeGatewayRotate", { body })))?.payment) {
+			setGwRotateOpen(false);
+			setGwRotateKey("");
+			setGwRotateSecret("");
+			setGwRotatePayout("");
+			toast("安全凭据已更新；历史已支付订单与发票查询不受影响", "good");
+			await loadPaymentConfig();
+			await loadGatewayStatus(true);
+		}
+	}
 	async function loadWallet(quiet = false) {
 		const r = await act("读取钱包状态", () => call("storeBtcpayWallet"), quiet);
 		if (r?.wallet) {
@@ -33659,6 +33819,14 @@ function StorePanel() {
 			setBtcpayStoreId(p.btcpay_store_id || "");
 			setBtcpayXpubMasked(p.btcpay_xpub_masked || "");
 			setBtcpayWebhookReady(Boolean(p.btcpay_webhook_ready));
+			setGwBaseUrl(p.gateway_base_url || "");
+			setGwApiKeySet(Boolean(p.gateway_api_key_set));
+			setGwWebhookSecretSet(Boolean(p.gateway_webhook_secret_set));
+			if (Array.isArray(p.gateway_enabled_assets) && p.gateway_enabled_assets.length) setGwAssets(p.gateway_enabled_assets.map((a) => String(a)));
+			const wallets = p.gateway_wallets && typeof p.gateway_wallets === "object" ? p.gateway_wallets : {};
+			setGwWallets(Object.fromEntries(Object.entries(wallets).map(([k, v]) => [String(k), String(v || "")])));
+			setGwPayoutSecretSet(Boolean(p.gateway_payout_secret_set));
+			if (p.gateway_base_url) loadGatewayStatus(true);
 			if (p.btcpay_store_id && p.btcpay_api_key_set) (async () => {
 				await loadWallet(true);
 				await loadInvoices(true);
@@ -33682,6 +33850,32 @@ function StorePanel() {
 				direct_network: directNetwork,
 				direct_instructions: directInstructions
 			};
+		} else if (provider === "selfhosted_crypto") {
+			if (!gwAssets.length) {
+				toast("请至少勾选一个支持收款的币种", "bad");
+				return;
+			}
+			for (const asset of gwAssets) {
+				const err = walletFormatError(asset, gwWallets[asset] || "");
+				if (err) {
+					toast(asset + " " + err, "bad");
+					return;
+				}
+			}
+			if (!(gwApiKeySet && gwWebhookSecretSet) && (!gwBaseUrl.trim() || !gwApiKey.trim() || !gwWebhookSecret.trim())) {
+				toast("安全收款服务尚未启用：请点击「一键启用收款服务」，或在高级接入设置中填写完整接入信息", "bad");
+				return;
+			}
+			const cleanWallets = {};
+			for (const [asset, address] of Object.entries(gwWallets)) if (address.trim()) cleanWallets[asset] = address.trim();
+			body = {
+				provider,
+				enabled_assets: gwAssets,
+				gateway_wallets: cleanWallets
+			};
+			if (gwBaseUrl.trim()) body.gateway_base_url = gwBaseUrl.trim();
+			if (gwApiKey.trim()) body.gateway_api_key = gwApiKey.trim();
+			if (gwWebhookSecret.trim()) body.gateway_webhook_secret = gwWebhookSecret.trim();
 		} else {
 			body = {
 				provider,
@@ -33691,6 +33885,10 @@ function StorePanel() {
 		}
 		if (await act("保存支付配置", () => call("storePaymentConfigSet", { body }))) {
 			setWebhookSecret("");
+			if (provider === "selfhosted_crypto") {
+				setGwApiKey("");
+				setGwWebhookSecret("");
+			}
 			await loadPaymentConfig();
 		}
 	}
@@ -33928,6 +34126,9 @@ function StorePanel() {
 			loadPaymentConfig()
 		]);
 	}, []);
+	const progress = gwStatus || null;
+	const gwReady = Boolean(gwBaseUrl.trim() && gwApiKeySet && gwWebhookSecretSet);
+	const gwCallbackUrl = gatewayCallbackUrl();
 	const statusTone = !profile ? "i" : profileStatus === "open" ? "g" : profileStatus === "closed" ? "w" : "b";
 	const statusLabel = !profile ? "未建档" : profileStatus === "open" ? "营业中" : profileStatus === "closed" ? "已打烊" : "未营业";
 	let dialogActions = /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
@@ -34022,6 +34223,29 @@ function StorePanel() {
 							children: o.payment_instructions.instructions
 						}) : null
 					] }) : null,
+					Array.isArray(o.payment_channels) && o.payment_channels.length ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+						label: "收款渠道",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [o.payment_channels.map((ch) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "mono",
+							style: { wordBreak: "break-all" },
+							children: [
+								ch.asset,
+								" · ",
+								ch.amount_crypto,
+								" ",
+								ch.coin,
+								" · ",
+								ch.address,
+								" · ",
+								ch.status
+							]
+						}, String(ch.asset || ""))), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", {
+							href: pageUrl("checkout", { order_id: o.order_id }),
+							target: "_blank",
+							rel: "noreferrer",
+							children: "打开订单结算页"
+						})] })
+					}) : null,
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
 						label: "收货地址",
 						children: o.address_revealed ? "已揭示" : o.address_received ? "已收到（未揭示）" : "未收到"
@@ -34979,8 +35203,8 @@ function StorePanel() {
 			]
 		}),
 		/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
-			title: "支付配置",
-			note: "direct_address 零服务器门槛直连收款；btcpay 支持只读 xpub/zpub 一键自动开通；webhook_secret 只写不读",
+			title: "收款设置",
+			note: "默认使用安全收款服务：填钱包就能收钱；也支持个人直连地址、BTCPay 只读钱包与 Webhook 回调",
 			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
 				size: "sm",
 				onClick: loadPaymentConfig,
@@ -35199,9 +35423,510 @@ function StorePanel() {
 						onClick: savePaymentConfig,
 						children: "保存配置"
 					})
-				})] }) : null
+				})] }) : null,
+				provider === "selfhosted_crypto" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "在下方填写收款钱包即可开始收钱；内网服务地址、访问密钥等开发者字段已收纳入「高级接入设置（一般无需修改）」。"
+				}) : null
 			]
 		}),
+		provider === "selfhosted_crypto" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "安全收款服务",
+			note: "填钱包就收钱：勾选支持的收款币种并填入您的收款钱包地址，保存后立即生效",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+				size: "sm",
+				disabled: !!busy,
+				onClick: () => loadGatewayStatus(),
+				children: "刷新状态"
+			}),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						padding: 12,
+						borderRadius: 12,
+						border: "1px solid rgba(255,255,255,0.12)",
+						marginBottom: 12
+					},
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "row",
+						style: {
+							gap: 8,
+							flexWrap: "wrap",
+							alignItems: "center"
+						},
+						children: gwReady ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "g",
+							children: "安全收款通道已就绪"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hint",
+							children: "已自动完成隔离部署与安全连接，无需填写任何内网地址或密钥"
+						})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+							variant: "filled",
+							disabled: !!busy,
+							onClick: enableGateway,
+							children: "一键启用收款服务"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hint",
+							children: "尚未初始化：点击后自动启用本机安全收款通道"
+						})] })
+					}), progress ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "row",
+						style: {
+							gap: 6,
+							flexWrap: "wrap",
+							alignItems: "center",
+							marginTop: 8
+						},
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: GATEWAY_STATUS_TONE[progress.overall] || "i",
+								children: progress.overall_label || progress.overall || "状态未知"
+							}),
+							progress.last_error_code ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+								tone: "w",
+								children: progress.last_error_code
+							}) : null,
+							progress.checked_at_ms ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "hint",
+								children: ["最近检查：", ago(progress.checked_at_ms)]
+							}) : null
+						]
+					}) : null]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					style: {
+						padding: 12,
+						borderRadius: 12,
+						border: "1px solid rgba(255,255,255,0.12)",
+						marginBottom: 12
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "我支持的收款币种与收款钱包" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "hint",
+							style: { margin: "6px 0" },
+							children: "勾选支持的收款币种，填好老板自己的收款钱包地址并保存即可。只填钱包地址，绝不填写私钥或助记词。"
+						}),
+						GATEWAY_ASSETS.map(([value, label]) => {
+							const enabled = gwAssets.includes(value);
+							const address = gwWallets[value] || "";
+							const err = enabled ? walletFormatError(value, address) : "";
+							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								style: {
+									padding: "10px 0",
+									borderBottom: "1px solid rgba(255,255,255,0.08)"
+								},
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "row",
+									style: {
+										gap: 8,
+										alignItems: "center",
+										flexWrap: "wrap"
+									},
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+											className: "row",
+											style: {
+												gap: 6,
+												alignItems: "center",
+												cursor: "pointer"
+											},
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+												type: "checkbox",
+												checked: enabled,
+												onChange: (e) => toggleGwAsset(value, e.target.checked)
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: label })]
+										}),
+										enabled && !address.trim() ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+											tone: "w",
+											children: "待填写收款钱包"
+										}) : null,
+										enabled && address.trim() && !err ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+											tone: "g",
+											children: "地址格式正确"
+										}) : null,
+										enabled && err ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+											tone: "w",
+											children: err
+										}) : null
+									]
+								}), enabled ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "row",
+									style: {
+										gap: 8,
+										alignItems: "flex-end",
+										marginTop: 6
+									},
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										style: { flex: 1 },
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+											label: `${value} 收款钱包地址`,
+											hint: `填写您自己的 ${value} 收款钱包地址；支持一键粘贴，保存后立即生效`,
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+												mono: true,
+												value: address,
+												placeholder: value === "BTC" ? "bc1q..." : value === "LTC" ? "ltc1q..." : value.includes("TRC20") || value === "TRX" ? "T..." : "0x...",
+												onChange: (e) => setGwWallet(value, e.target.value)
+											})
+										})
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+										size: "sm",
+										disabled: !!busy,
+										onClick: () => {
+											pasteGwWallet(value);
+										},
+										children: "一键粘贴"
+									})]
+								}) : null]
+							}, value);
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "hint",
+							style: { marginTop: 10 },
+							children: "顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "row",
+							style: {
+								marginTop: 10,
+								gap: 8,
+								flexWrap: "wrap"
+							},
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								variant: "filled",
+								disabled: !!busy,
+								onClick: savePaymentConfig,
+								children: "保存并生效"
+							}), gwReady ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+								size: "sm",
+								disabled: !!busy,
+								onClick: testGateway,
+								children: "连通性自检"
+							}) : null]
+						}),
+						gwTest ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							style: { marginTop: 10 },
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "row",
+									style: {
+										gap: 6,
+										flexWrap: "wrap",
+										alignItems: "center"
+									},
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: gwTest.ok ? "g" : "w",
+										children: gwTest.ok ? "自检通过" : "自检未通过"
+									}), gwTest.overall_label ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: GATEWAY_STATUS_TONE[gwTest.overall] || "i",
+										children: gwTest.overall_label
+									}) : null]
+								}),
+								gwTest.message ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "hint",
+									children: gwTest.message
+								}) : null,
+								Array.isArray(gwTest.assets) && gwTest.assets.length ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "row",
+									style: {
+										gap: 6,
+										flexWrap: "wrap",
+										marginTop: 6
+									},
+									children: gwTest.assets.map((a) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+										tone: GATEWAY_STATUS_TONE[a.status] || "i",
+										children: [
+											a.asset,
+											" · ",
+											a.label || a.status
+										]
+									}, a.asset))
+								}) : null
+							]
+						}) : null
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("details", {
+					style: { marginTop: 6 },
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("summary", {
+						className: "hint",
+						style: { cursor: "pointer" },
+						children: "高级接入设置（一般无需修改）"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						style: { marginTop: 10 },
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "hint",
+								children: "以下为开发者接入字段，正常使用无需改动；系统安装时已自动生成并加密保存。"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+								label: "内网服务地址",
+								hint: "仅回环或隔离内网地址；公网地址、带账号密码或路径的地址会被拒绝",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+									mono: true,
+									value: gwBaseUrl,
+									placeholder: "http://127.0.0.1:5005",
+									onChange: (e) => setGwBaseUrl(e.target.value)
+								})
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								style: {
+									gap: 6,
+									margin: "6px 0",
+									flexWrap: "wrap"
+								},
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: gwApiKeySet ? "g" : "i",
+										children: gwApiKeySet ? "访问密钥已配置" : "访问密钥未配置"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: gwWebhookSecretSet ? "g" : "i",
+										children: gwWebhookSecretSet ? "回调验证密钥已配置" : "回调验证密钥未配置"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+										tone: gwPayoutSecretSet ? "g" : "i",
+										children: gwPayoutSecretSet ? "自动转入凭据已配置" : "自动转入凭据未配置"
+									})
+								]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "grid2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+									label: "访问密钥（只写不读，留空则不变）",
+									hint: gwApiKeySet ? "已配置（加密保存，留空则不修改）" : "未配置；填写后加密保存，不再回显",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+										mono: true,
+										type: "password",
+										value: gwApiKey,
+										placeholder: gwApiKeySet ? "••••••••（已配置）" : "高级接入时填写",
+										onChange: (e) => setGwApiKey(e.target.value)
+									})
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+									label: "回调验证密钥（只写不读，留空则不变）",
+									hint: gwWebhookSecretSet ? "已配置（加密保存，留空则不修改）" : "未配置；填写后加密保存，不再回显",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+										mono: true,
+										type: "password",
+										value: gwWebhookSecret,
+										placeholder: gwWebhookSecretSet ? "••••••••••••（已配置）" : "高级接入时填写",
+										onChange: (e) => setGwWebhookSecret(e.target.value)
+									})
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+								label: "Webhook 回调 URL",
+								hint: "系统已自动使用固定回调地址；仅接入自建外部收款服务时才需要复制",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									style: {
+										userSelect: "all",
+										wordBreak: "break-all"
+									},
+									children: gwCallbackUrl || "—"
+								})
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "row",
+								style: {
+									marginTop: 8,
+									gap: 8,
+									flexWrap: "wrap"
+								},
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									size: "sm",
+									disabled: !gwCallbackUrl,
+									onClick: () => copyToClipboard(gwCallbackUrl, "Webhook 回调 URL"),
+									children: "一键复制回调地址"
+								}), !gwReady ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+									variant: "filled",
+									disabled: !!busy,
+									onClick: enableGateway,
+									children: "一键启用收款服务"
+								}) : null]
+							})
+						]
+					})]
+				})
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
+			title: "收款到账与自动转入",
+			note: "每币种收款状态 · 最近收款流水（订单号、币种、应付/已付、到账状态）· 随时把余额立即转入我的钱包",
+			actions: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					size: "sm",
+					disabled: !!busy,
+					onClick: () => loadGatewayStatus(),
+					children: "刷新状态与流水"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					size: "sm",
+					disabled: !!busy,
+					onClick: payoutGateway,
+					children: "立即转入我的钱包"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+					size: "sm",
+					disabled: !!busy,
+					onClick: () => {
+						setGwRotateKey("");
+						setGwRotateSecret("");
+						setGwRotatePayout("");
+						setGwRotateOpen(true);
+					},
+					children: "更新安全凭据"
+				})
+			] }),
+			children: [
+				progress ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						gap: 6,
+						flexWrap: "wrap",
+						alignItems: "center"
+					},
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: GATEWAY_STATUS_TONE[progress.overall] || "i",
+							children: progress.overall_label || progress.overall || "状态未知"
+						}),
+						progress.configured === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "i",
+							children: "未启用"
+						}) : null,
+						progress.payout_secret_set || gwPayoutSecretSet ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "g",
+							children: "自动转入已就绪"
+						}) : null,
+						progress.last_error_code ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+							tone: "w",
+							children: progress.last_error_code
+						}) : null,
+						progress.checked_at_ms ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: "hint",
+							children: ["检查于 ", ago(progress.checked_at_ms)]
+						}) : null
+					]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "row",
+					style: {
+						gap: 6,
+						flexWrap: "wrap",
+						marginTop: 8
+					},
+					children: [(progress.assets || []).map((a) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Chip, {
+						tone: GATEWAY_STATUS_TONE[a.status] || "i",
+						children: [
+							a.asset,
+							" · ",
+							a.label
+						]
+					}, a.asset)), !(progress.assets || []).length ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "hint",
+						children: "（暂无启用币种状态）"
+					}) : null]
+				})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "hint",
+					children: "点击「刷新状态与流水」查看各币种实时状态与最近收款流水。"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					style: { marginTop: 10 },
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Table, {
+						rows: gwInvoices,
+						empty: "（还没有收款流水）",
+						cols: [
+							{
+								label: "订单号",
+								render: (inv) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "mono",
+									children: short(inv.order_id, 14, 4)
+								})
+							},
+							{
+								label: "币种 / 网络",
+								render: (inv) => `${inv.asset || ""} · ${inv.network || ""}`
+							},
+							{
+								label: "应付",
+								num: true,
+								render: (inv) => `${inv.amount_crypto || "—"} ${inv.coin || ""}`
+							},
+							{
+								label: "已付",
+								num: true,
+								render: (inv) => `${inv.paid_amount_crypto || "—"} ${inv.coin || ""}`
+							},
+							{
+								label: "到账状态",
+								render: (inv) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Chip, {
+									tone: inv.status === "paid" ? "g" : inv.status === "pending" ? "i" : "w",
+									children: GATEWAY_INVOICE_STATUS[inv.status] || inv.status
+								})
+							},
+							{
+								label: "订单状态",
+								render: (inv) => inv.order_status || "—"
+							},
+							{
+								label: "创建",
+								render: (inv) => ago(inv.created_at_ms)
+							}
+						]
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Dialog, {
+					open: gwRotateOpen,
+					onOpenChange: setGwRotateOpen,
+					title: "更新安全凭据",
+					actions: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						onClick: () => setGwRotateOpen(false),
+						children: "取消"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Button, {
+						variant: "filled",
+						disabled: !!busy || !gwRotateKey.trim() && !gwRotateSecret.trim() && !gwRotatePayout.trim(),
+						onClick: rotateGateway,
+						children: "确认更新"
+					})] }),
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "hint",
+							children: "至少填写一个新的安全凭据；保存后立即加密保存并刷新连通状态。 更新只影响后续收款调用与自动转入，历史已支付订单与收款流水查询不受影响。"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "新的访问密钥（留空则不变）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "password",
+								value: gwRotateKey,
+								placeholder: "至少 8 字节",
+								onChange: (e) => setGwRotateKey(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "新的回调验证密钥（留空则不变）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "password",
+								value: gwRotateSecret,
+								placeholder: "至少 16 字节",
+								onChange: (e) => setGwRotateSecret(e.target.value)
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Field, {
+							label: "新的自动转入凭据（留空则不变）",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TInput, {
+								mono: true,
+								type: "password",
+								value: gwRotatePayout,
+								placeholder: "至少 12 字节",
+								onChange: (e) => setGwRotatePayout(e.target.value)
+							})
+						})
+					]
+				})
+			]
+		})] }) : null,
 		provider === "btcpay" || btcpayStoreId ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Section, {
 			title: "我的 Store 与收款钱包（非托管只读）",
 			note: "直接在店铺后台管理 BTCPay Store 与只读收款钱包；API Key 与 webhook_secret 只在服务端使用，绝不回显",
@@ -42163,6 +42888,12 @@ var API = {
   storeBtcpayWallet:["GET", "/api/v1/store/admin/payment/btcpay/wallet"],
   storeBtcpayWalletSet:["PUT", "/api/v1/store/admin/payment/btcpay/wallet"],
   storeBtcpayInvoices:["GET", "/api/v1/store/admin/payment/btcpay/invoices"],
+  storeGatewayStatus:["GET", "/api/v1/store/admin/payment/gateway/status"],
+  storeGatewayEnable:["POST", "/api/v1/store/admin/payment/gateway/enable"],
+  storeGatewayPayout:["POST", "/api/v1/store/admin/payment/gateway/payout"],
+  storeGatewayTest:["POST", "/api/v1/store/admin/payment/gateway/test"],
+  storeGatewayRotate:["POST", "/api/v1/store/admin/payment/gateway/rotate"],
+  storeCryptoGatewayCallback:["POST", "/api/v1/store/payment/crypto-gateway/callback"],
   storeSummary:   ["GET", "/api/v1/store/admin/summary"],
 
   /* —— 平台账本（内部整数分记账） —— */
@@ -42458,7 +43189,8 @@ var LINKS = {
   home:     ["GET", "/"],
   setup:    ["GET", "/setup"],
   h5:       ["GET", "/h5/{article_id}"],
-  videoH5:  ["GET", "/h5/video/{video_id}"]
+  videoH5:  ["GET", "/h5/video/{video_id}"],
+  checkout: ["GET", "/checkout/{order_id}"]
 };
 
 window.POPOPX_TABLES = { LIMITS: LIMITS, API: API, LINKS: LINKS };

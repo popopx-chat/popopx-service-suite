@@ -5,6 +5,84 @@ history and the READMEs.
 
 ## Unreleased
 
+- **One-click bundled payment engine and commercial receiving settings.** The bundled
+  loopback-only payment engine (`deploy/payment-engine/engine.py`, stdlib
+  `ThreadingHTTPServer`, plus a Python 3.11 slim `Dockerfile`) is now provisioned and
+  started automatically by `install.sh`, `scripts/quickstart.sh`, `install_ubuntu22.sh`
+  and `install_macos.sh`. Ubuntu's default docker mode installs `docker.io`,
+  `containerd`, `runc` and `docker-compose-plugin` from the archive unless `--skip-apt`,
+  builds `crypto-engine` and runs it under the `payments` Compose profile on an isolated
+  bridge publishing only `127.0.0.1:${POPOPX_CRYPTO_ENGINE_PORT:-5005}:8080`; native
+  mode adds `popopx-payment-engine.service` (`ENGINE_BIND=127.0.0.1`); macOS adds a
+  `com.popopx.payment-engine` LaunchDaemon under `_popopx-pay` (UID 452) with a wrapper
+  refusing non-loopback binds. `scripts/payment_engine_local.sh` generates high-entropy
+  API, callback and payout secrets in Python into a `0600` file (never printed), exports
+  the seven `POPOPX_CRYPTO_*` settings to the gateway, and the setup wizard persists
+  installer-exported values verbatim into `.env`; gateway boot idempotently seals them
+  into `store_payment_config` so a fresh console opens with 「安全收款通道已就绪」 and
+  needs no manual endpoint or key entry. Schema v17 → v18 adds
+  `gateway_wallets_json` and `gateway_payout_secret_sealed` via guarded additive
+  `ALTER TABLE`. The adapter gains per-coin wallet validation, automatic wallet payout
+  after paid settlement, `POST /api/v1/store/admin/payment/gateway/enable` (one-click
+  enable from installer credentials) and `POST .../gateway/payout` (immediate transfer
+  of settled balance), with `sweep_capability` reported as `auto_wallet_payout`. The
+  `#store` console receiving panel is rebuilt for merchants: a top
+  「安全收款通道已就绪」 badge with 「一键启用收款服务」 when not initialized, per-coin
+  checkboxes for USDT-TRC20 / USDT-POLYGON / BTC / LTC with the merchant's own wallet
+  address (一键粘贴, format-friendly validation, save-and-take-effect), the plain-language
+  note 「顾客支付后，款项将自动安全转入您填写的收款钱包，无需人工干预」, developer fields
+  folded under 「高级接入设置（一般无需修改）」, and a 「收款到账与自动转入」 card with
+  「立即转入我的钱包」 and a 「更新安全凭据」 dialog; zero upstream-brand leakage remains
+  in the built static console and public API responses. Routes 384 → 386 (declared
+  314 → 316; public 71 unchanged). Counts: self-test **4850 / 83** wheeled and
+  **4568 / 80** wheel-less (3 named SKIPPED groups; `app.config` 260→261 pins the
+  numeric default), pytest **420 passed** across 33 files (`test_shkeeper_gateway.py`
+  5→8, new `test_payment_engine.py` 2, `test_setup_wizard.py` 13→14), schema v18,
+  `.env.example` 110 keys. Caveats: upstream on-chain settlement is exercised only over
+  injected transport and the bundled engine over real local HTTP with a JSON state file
+  — no live upstream node or real wallet was used; the console was verified by typecheck,
+  build, drift gate and white-label scan, not a browser UI pass.
+
+- **Self-hosted crypto payment gateway (`selfhosted_crypto`, white-label).** Adds a
+  self-hosted on-chain payment adapter for merchants running an independent upstream
+  instance on a loopback or isolated intranet address. `store_payment_config` widens its
+  provider CHECK to `selfhosted_crypto` (a legacy `shkeeper` alias normalizes to it and is
+  never echoed) and gains `gateway_base_url`, `gateway_api_key_sealed`,
+  `gateway_webhook_secret_sealed`, `enabled_assets_json`, `gateway_status_json`,
+  `gateway_checked_at_ms` and `gateway_sweep_json`. Base URLs are validated to safe
+  loopback/private/link-local/intranet HTTP(S) origins (`invalid_gateway_base_url` refuses
+  public hosts, userinfo, paths, queries, fragments and other schemes); the API key and
+  webhook secret are Vault-sealed, returned only as `has_*` flags/masks, preserved when a
+  later save leaves them blank, and rotated through a dedicated admin call with fresh
+  credentials. Enabled assets are `USDT-TRC20`, `USDT-POLYGON`, `BTC`, `LTC`,
+  `USDT-ERC20`, `ETH` and `TRX`. A quote for an enabled method announces
+  `payment_channels: []`/`payment_assets`; order creation asks the upstream node for one
+  invoice per asset and stores a `store_crypto_channels` row (address, exact crypto amount,
+  `tron:`/`ethereum:`/`bitcoin:`/`litecoin:` payment URI, expiry, external id
+  `<order_id>:<asset>`); the order view exposes `payment_channels` and a suite-hosted
+  `GET /checkout/{order_id}` page served script-free under `H5_CSP` — no upstream URL,
+  key, error body or brand ever reaches the buyer or API response. The new callback
+  `POST /api/v1/store/payment/crypto-gateway/callback` checks the API key in constant
+  time against the Vault-decrypted credential, enforces a 300 s timestamp window and
+  `HMAC-SHA256("<timestamp>." + raw body)` (neutral `X-Gateway-*` header aliases accepted),
+  validates coin/fiat/`paid`/amount claims, answers `202` for acknowledged events, settles
+  exactly once across duplicate callbacks, marks a second paid coin channel without a
+  second settlement, and records only sanitized reason codes in
+  `store_crypto_webhook_audit`. Admin routes `GET
+  /api/v1/store/admin/payment/gateway/status`, `POST …/gateway/test` and `POST
+  …/gateway/rotate` report per-coin neutral states 节点就绪 / 区块同步中 / 节点离线, recent
+  invoices and a test-invoice capability probe; upstream failures collapse into
+  `gateway_unavailable` / `gateway_auth_failed` / `gateway_request_failed` /
+  `asset_unavailable`; the cold-wallet sweep policy is stored locally and reported as
+  `manual_node_setup`. The `#store` console gains a folded four-step configuration wizard
+  (isolated node + rules; masked API/webhook keys with one-click callback URL copy; sweep
+  destination/threshold and asset toggles; one-click 测试连接), a per-coin status badge
+  dashboard, recent invoice stream and key-rotation dialog, with zero upstream-brand
+  leakage in the built static console. Schema v16 → v17 adds the two tables and columns
+  through an idempotent migration. Routes 379 → 384 (declared 309 → 314; public 69 → 71).
+  Counts: self-test **4849 / 83** wheeled and **4567 / 80** wheel-less (3 named SKIPPED
+  groups; new stdlib group `commerce.shkeeper_adapter` 22), pytest **414 passed** (new
+  `test_shkeeper_gateway.py` 5 cases; self-test gate 82→83).
 - **Video channel, signed H5 player and dual-frame broadcast/notify cards.** A merchant can
   publish video content on top of a pairwise connection: `POST
   /api/v1/admin/business/videos`, `GET /api/v1/admin/business/videos` and `POST

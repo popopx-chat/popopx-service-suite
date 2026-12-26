@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # POPOPX Service Suite — macOS production installer (launchd, no Docker).
 #
-#   sudo ./install_macos.sh                # gateway as a LaunchDaemon, on 127.0.0.1
+#   sudo ./install_macos.sh                # gateway + loopback payment engine as LaunchDaemons, on 127.0.0.1
 #   sudo ./install_macos.sh --lan          # same service bound to 0.0.0.0 — read the note
 #   sudo ./install_macos.sh --with-node    # + a node LaunchDaemon; downloads + SHA256-verifies the popopx-chat CLI if none is found
 #   ./install_macos.sh --check             # preflight only: report, write nothing, no root
@@ -55,6 +55,12 @@ readonly RUN_USER="_popopx"
 readonly RUN_UID=450
 readonly NODE_USER="_popopx-node"
 readonly NODE_UID=451
+readonly PAY_LABEL="com.popopx.payment-engine"
+readonly PAY_USER="_popopx-pay"
+readonly PAY_UID=452
+#: Dedicated state dir (not under the gateway's 0750 ${STATE_DIR}) so the
+#: payment engine account never needs traverse rights over gateway secrets.
+readonly PAY_STATE_DIR="/usr/local/var/${SUITE_NAME}-payments"
 readonly PYTHON_VERSION="3.11"
 
 WITH_NODE=0
@@ -66,6 +72,7 @@ GATEWAY_PORT="${POPOPX_GATEWAY_PORT:-8080}"
 BIND_HOST="${POPOPX_BIND_HOST:-127.0.0.1}"
 LAN_EXPLICIT=0
 NODE_PORT="${POPOPX_NODE_PORT:-5225}"
+CRYPTO_ENGINE_PORT="${POPOPX_CRYPTO_ENGINE_PORT:-5005}"
 NODE_BIN="${POPOPX_NODE_BIN:-}"
 # --with-node provisioning: when no local binary is found the installer downloads the
 # matching popopx-chat CLI from the upstream Releases and verifies its SHA2-256 before it
@@ -130,6 +137,8 @@ Options:
                           Homebrew and /usr/local prefixes, then the sibling cabal build
                           tree). When set, this is used as-is and nothing is downloaded.
   --node-port N           Node's WebSocket API port (default 5225, or $POPOPX_NODE_PORT).
+  --crypto-engine-port N  Local loopback payment-engine port (default 5005, or
+                          $POPOPX_CRYPTO_ENGINE_PORT). Bound to 127.0.0.1 only.
   --node-version TAG      Release to download (default: latest, or $POPOPX_NODE_VERSION).
                           A tag like v7.1.2-popopx.1 pins the node binary.
   --no-node-download      Never download: use a local/--node-bin binary only, and fail if
@@ -162,6 +171,8 @@ while [[ $# -gt 0 ]]; do
     --node-bin=*)      NODE_BIN="${1#*=}"; shift ;;
     --node-port)       [[ -n "${2:-}" ]] || die "--node-port needs a number"; NODE_PORT="$2"; shift 2 ;;
     --node-port=*)     NODE_PORT="${1#*=}"; shift ;;
+    --crypto-engine-port) [[ -n "${2:-}" ]] || die "--crypto-engine-port needs a number"; CRYPTO_ENGINE_PORT="$2"; shift 2 ;;
+    --crypto-engine-port=*) CRYPTO_ENGINE_PORT="${1#*=}"; shift ;;
     --node-version)    [[ -n "${2:-}" ]] || die "--node-version needs a release tag"; NODE_VERSION="$2"; shift 2 ;;
     --node-version=*)  NODE_VERSION="${1#*=}"; shift ;;
     --no-node-download) NODE_DOWNLOAD=0; shift ;;
@@ -192,6 +203,10 @@ require_port() { # $1 = what to name, $2 = the value
 }
 require_port "--port / POPOPX_GATEWAY_PORT" "${GATEWAY_PORT}"
 require_port "--node-port / POPOPX_NODE_PORT" "${NODE_PORT}"
+require_port "--crypto-engine-port / POPOPX_CRYPTO_ENGINE_PORT" "${CRYPTO_ENGINE_PORT}"
+if [[ "${CRYPTO_ENGINE_PORT}" == "${GATEWAY_PORT}" || "${CRYPTO_ENGINE_PORT}" == "${NODE_PORT}" ]]; then
+  die "--crypto-engine-port must differ from --port (${GATEWAY_PORT}) and --node-port (${NODE_PORT})"
+fi
 
 if [[ ${CHECK_ONLY} -eq 0 && ${DRY_RUN} -eq 0 && ${DO_UNINSTALL} -eq 0 ]]; then
   [[ ${EUID} -eq 0 ]] || die "run as root:  sudo ./install_macos.sh"
@@ -474,6 +489,8 @@ PLAN
   plan_line "Service"    "${PLIST_DIR}/${GATEWAY_LABEL}.plist" ""
   plan_line "Account"    "${RUN_USER}"                        "UID ${RUN_UID}, shell /usr/bin/false, home ${STATE_DIR}"
   plan_line "Bind"       "${BIND_HOST}:${GATEWAY_PORT}"       ""
+  plan_line "Payments"   "${PLIST_DIR}/${PAY_LABEL}.plist"    "${PAY_USER} (UID ${PAY_UID}), loopback only"
+  plan_line "Engine"     "http://127.0.0.1:${CRYPTO_ENGINE_PORT}" "state ${PAY_STATE_DIR}"
   if [[ ${WITH_NODE} -eq 1 ]]; then
     plan_line "Node"     "${PLIST_DIR}/${NODE_LABEL}.plist"   "${NODE_USER} (UID ${NODE_UID})"
     plan_line "Node ws"  "ws://127.0.0.1:${NODE_PORT}"        "the gateway env is rewritten to match"
@@ -537,10 +554,19 @@ check_only() {
     log "port    ${GATEWAY_PORT} is free"
   fi
 
+  if port_listening "${CRYPTO_ENGINE_PORT}"; then
+    warn "port    ${CRYPTO_ENGINE_PORT} is already in use by $(lsof -nP -iTCP:"${CRYPTO_ENGINE_PORT}" -sTCP:LISTEN 2>/dev/null | awk 'NR==2{print $1" (pid "$2")"}')"
+    warn "        the local payment engine will fail to bind; free the port or use --crypto-engine-port."
+    problems=$((problems + 1))
+  else
+    log "port    ${CRYPTO_ENGINE_PORT} is free (local payment engine, 127.0.0.1 only)"
+  fi
+
   if [[ -f "${CONF_DIR}/env" ]]; then
     log "config  ${CONF_DIR}/env exists and will be kept (a pre-run copy goes to ${CONF_DIR}/env.bak.<utc>)"
+    log "        missing local payment-engine credentials are provisioned in place (values not displayed)"
   else
-    log "config  ${CONF_DIR}/env will be generated from .env.example with two fresh secrets"
+    log "config  ${CONF_DIR}/env will be generated from .env.example with fresh per-host secrets and payment credentials"
   fi
 
   if [[ ${WITH_NODE} -eq 1 ]]; then
@@ -589,6 +615,51 @@ check_only() {
 
 # ───────────────────────────────── env ──────────────────────────────────────
 
+# Idempotently add the local payment-engine keys. Existing non-empty values win;
+# generated values never go to stdout, bash argv or a root-owned process env.
+ensure_crypto_gateway_env() { # $1 = target path
+  local target="$1"
+  CRYPTO_ENGINE_PORT="${CRYPTO_ENGINE_PORT}" TARGET_ENV="${target}" \
+    "$(bootstrap_python)" - <<'PYEOF'
+import os, re, secrets
+
+path = os.environ["TARGET_ENV"]
+requested_port = os.environ["CRYPTO_ENGINE_PORT"]
+text = open(path, encoding="utf-8").read()
+existing = {}
+for match in re.finditer(r"(?m)^([A-Z0-9_]+)=(.*)$", text):
+    existing.setdefault(match.group(1), match.group(2).strip())
+engine_port = existing.get("POPOPX_CRYPTO_ENGINE_PORT", "") or requested_port
+defaults = [
+    ("POPOPX_CRYPTO_ENGINE_PORT", engine_port),
+    ("POPOPX_CRYPTO_GATEWAY_URL", "http://127.0.0.1:%s" % engine_port),
+    ("POPOPX_CRYPTO_GATEWAY_API_KEY", secrets.token_hex(32)),
+    ("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", secrets.token_hex(32)),
+    ("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET", secrets.token_hex(24)),
+    ("POPOPX_CRYPTO_GATEWAY_ADMIN_USER", "admin"),
+    ("POPOPX_CRYPTO_GATEWAY_ENABLED_ASSETS", "USDT-TRC20,USDT-POLYGON,BTC,LTC"),
+]
+changed = 0
+for key, value in defaults:
+    pattern = r"(?m)^%s=(.*)$" % re.escape(key)
+    match = re.search(pattern, text)
+    if match and match.group(1).strip():
+        continue
+    if match:
+        text = re.sub(pattern, lambda _m, k=key, v=value: "%s=%s" % (k, v), text, count=1)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "%s=%s\n" % (key, value)
+    changed += 1
+if changed:
+    open(path, "w", encoding="utf-8").write(text)
+    os.chmod(path, 0o600)
+print("[popopx] provisioned %d local payment-engine setting(s) in %s (values not displayed)"
+      % (changed, path))
+PYEOF
+}
+
 ensure_env_file() { # $1 = target path
   local target="$1"
   local example="${REPO_DIR}/.env.example"
@@ -601,6 +672,7 @@ ensure_env_file() { # $1 = target path
     # gets 8080, and the healthy-looking service on the old port is the last thing an
     # operator suspects. Same trap as install_ubuntu22.sh:119-123.
     warn "the existing file wins: a value already set here (POPOPX_GATEWAY_PORT included) is NOT replaced by --port. Edit ${target} to move the service."
+    ensure_crypto_gateway_env "${target}"
     return 0
   fi
   [[ -f "${example}" ]] || die "no env file and no ${example} to seed one from"
@@ -672,6 +744,7 @@ os.chmod(path, 0o600)
 print("[popopx] generated %d per-host secrets and set %d host/platform values in %s (values not displayed)"
       % (len(secrets_map), len(rewrites), path))
 PYEOF
+  ensure_crypto_gateway_env "${target}"
 
   if [[ ${DRY_RUN} -eq 0 ]]; then
     # 0600 and owner-only, not 0640: config.py refuses to be quiet about any bit
@@ -690,6 +763,148 @@ PYEOF
   log "compromised and rotate it — it authorises sending cards and rotating keys here."
   log "──────────────────────────────────────────────────────────────────────"
   echo
+}
+
+render_payment_engine_conf() { # $1 = gateway env path, $2 = output conf, [$3 = python]
+  local envfile="$1" out="$2" py="${3:-}"
+  [[ -n "${py}" ]] || py="$(bootstrap_python || true)"
+  [[ -n "${py}" ]] || die "no Python interpreter to build ${out}: nothing was written"
+  ENV_SOURCE="${envfile}" CONF_OUT="${out}" ENGINE_PORT_VALUE="${CRYPTO_ENGINE_PORT}" \
+  ENGINE_STATE_FILE="${PAY_STATE_DIR}/state.json" "${py}" - <<'PYEOF'
+import os, re
+
+env_path = os.environ["ENV_SOURCE"]
+out_path = os.environ["CONF_OUT"]
+text = open(env_path, encoding="utf-8").read()
+values = {}
+for match in re.finditer(r"(?m)^([A-Z0-9_]+)=(.*)$", text):
+    values.setdefault(match.group(1), match.group(2).strip())
+port = values.get("POPOPX_CRYPTO_ENGINE_PORT", "") or os.environ["ENGINE_PORT_VALUE"]
+required = [
+    ("POPOPX_CRYPTO_GATEWAY_API_KEY", "ENGINE_API_KEY"),
+    ("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", "ENGINE_WEBHOOK_SECRET"),
+    ("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET", "ENGINE_PAYOUT_SECRET"),
+]
+missing = [env_key for env_key, _ in required if not values.get(env_key, "")]
+if missing:
+    raise SystemExit("[popopx] env file is missing payment-engine credentials: %s" % ", ".join(missing))
+lines = [
+    "# POPOPX local payment engine - generated by install_macos.sh; values come from the gateway env file.",
+    "# Bound to loopback only. Read by the payment-engine wrapper at service start (0600, owner service account).",
+    "ENGINE_BIND=127.0.0.1",
+    "ENGINE_PORT=%s" % port,
+    "ENGINE_STATE_PATH=%s" % os.environ["ENGINE_STATE_FILE"],
+    "ENGINE_PAYOUT_USER=%s" % (values.get("POPOPX_CRYPTO_GATEWAY_ADMIN_USER", "") or "admin"),
+]
+for env_key, engine_key in required:
+    lines.append("%s=%s" % (engine_key, values[env_key]))
+handle = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(handle, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+os.chmod(out_path, 0o600)
+print("[popopx] wrote %s (loopback port %s, values not displayed)" % (out_path, port))
+PYEOF
+}
+
+render_payment_engine_wrapper() { # stdout; the LaunchDaemon execs this, and it sources payment-engine.conf
+  cat <<'WRAPPER'
+#!/bin/sh
+# POPOPX local payment engine - secure launcher generated by install_macos.sh.
+# The installer regenerates this file; edit payment-engine.conf, not this. It runs as
+# the payment service account and reads nothing but payment-engine.conf.
+set -eu
+umask 077
+CONF="${POPOPX_PAYMENT_ENGINE_CONF:?popopx-payment-engine: POPOPX_PAYMENT_ENGINE_CONF not set by the LaunchDaemon}"
+[ -r "${CONF}" ] || { echo "popopx-payment-engine: cannot read ${CONF}" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "${CONF}"
+: "${ENGINE_API_KEY:?popopx-payment-engine: ENGINE_API_KEY missing from ${CONF}}"
+: "${ENGINE_WEBHOOK_SECRET:?popopx-payment-engine: ENGINE_WEBHOOK_SECRET missing from ${CONF}}"
+: "${ENGINE_PAYOUT_SECRET:?popopx-payment-engine: ENGINE_PAYOUT_SECRET missing from ${CONF}}"
+: "${ENGINE_PORT:?popopx-payment-engine: ENGINE_PORT missing from ${CONF}}"
+: "${ENGINE_STATE_PATH:?popopx-payment-engine: ENGINE_STATE_PATH missing from ${CONF}}"
+[ "${ENGINE_BIND:-}" = "127.0.0.1" ] || { echo "popopx-payment-engine: refusing non-loopback ENGINE_BIND=${ENGINE_BIND:-}" >&2; exit 1; }
+PY="${POPOPX_PAYMENT_ENGINE_PYTHON:?popopx-payment-engine: POPOPX_PAYMENT_ENGINE_PYTHON not set by the LaunchDaemon}"
+SCRIPT="${POPOPX_PAYMENT_ENGINE_SCRIPT:?popopx-payment-engine: POPOPX_PAYMENT_ENGINE_SCRIPT not set by the LaunchDaemon}"
+[ -x "${PY}" ] || { echo "popopx-payment-engine: python not executable: ${PY}" >&2; exit 1; }
+[ -f "${SCRIPT}" ] || { echo "popopx-payment-engine: engine script missing: ${SCRIPT}" >&2; exit 1; }
+export ENGINE_BIND ENGINE_PORT ENGINE_STATE_PATH ENGINE_PAYOUT_USER ENGINE_API_KEY ENGINE_WEBHOOK_SECRET ENGINE_PAYOUT_SECRET
+exec "${PY}" "${SCRIPT}"
+WRAPPER
+}
+
+render_payment_engine_plist() { # stdout; launchd execs the wrapper, which sources payment-engine.conf
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Generated by install_macos.sh on $(date -u +%FT%TZ).
+     Regenerate by re-running the installer; edits here are overwritten.
+     Local loopback payment engine for the suite's crypto gateway. It listens on
+     127.0.0.1:${CRYPTO_ENGINE_PORT} only; the wrapper reads ${CONF_DIR}/payment-engine.conf. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${PAY_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${INSTALL_ROOT}/bin/popopx-payment-engine</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>POPOPX_PAYMENT_ENGINE_CONF</key>
+        <string>${CONF_DIR}/payment-engine.conf</string>
+        <key>POPOPX_PAYMENT_ENGINE_PYTHON</key>
+        <string>${INSTALL_ROOT}/venv/bin/python</string>
+        <key>POPOPX_PAYMENT_ENGINE_SCRIPT</key>
+        <string>${INSTALL_ROOT}/src/deploy/payment-engine/engine.py</string>
+        <key>HOME</key>
+        <string>${PAY_STATE_DIR}</string>
+        <key>TMPDIR</key>
+        <string>${PAY_STATE_DIR}/tmp</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+    <key>UserName</key>
+    <string>${PAY_USER}</string>
+    <key>GroupName</key>
+    <string>${PAY_USER}</string>
+    <key>Umask</key>
+    <string>077</string>
+    <key>WorkingDirectory</key>
+    <string>${PAY_STATE_DIR}</string>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+    <key>ExitTimeOut</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>${LOG_DIR}/payment-engine.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${LOG_DIR}/payment-engine.err.log</string>
+</dict>
+</plist>
+PLIST
+}
+
+wait_for_payment_engine_ready() { # $1 = ceiling seconds (default 30); 0 = /healthz answers
+  local ceiling="${1:-30}" i=0
+  while [ "${i}" -lt "${ceiling}" ]; do
+    if curl -fsS --noproxy '*' "http://127.0.0.1:${CRYPTO_ENGINE_PORT}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    i=$((i + 1)); sleep 1
+  done
+  return 1
 }
 
 ensure_node_conf() { # $1 = target path; written once, never rewritten; the WRAPPER sources it
@@ -1092,6 +1307,22 @@ install_node_unit() {
   log "the developer's ~/.popopx profile — the port and the account are different on purpose."
 }
 
+install_payment_engine_unit() {
+  create_role_account "${PAY_USER}" "${PAY_UID}" "${PAY_STATE_DIR}"
+  install -d -m 0750 -o "${PAY_USER}" -g "${PAY_USER}" "${PAY_STATE_DIR}" "${PAY_STATE_DIR}/tmp"
+  render_payment_engine_conf "${CONF_DIR}/env" "${CONF_DIR}/payment-engine.conf"
+  chown "${PAY_USER}:${PAY_USER}" "${CONF_DIR}/payment-engine.conf"
+  chmod 0600 "${CONF_DIR}/payment-engine.conf"
+  install -d -m 0755 -o root -g wheel "${INSTALL_ROOT}/bin"
+  render_payment_engine_wrapper > "${INSTALL_ROOT}/bin/popopx-payment-engine"
+  chmod 0750 "${INSTALL_ROOT}/bin/popopx-payment-engine"
+  chown root:wheel "${INSTALL_ROOT}/bin/popopx-payment-engine"
+  install_plist "${PAY_LABEL}" "$(render_payment_engine_plist)"
+  bootstrap_job "${PAY_LABEL}"
+  wait_for_payment_engine_ready 30 || warn "payment engine did not answer on 127.0.0.1:${CRYPTO_ENGINE_PORT}/healthz within 30s; check ${LOG_DIR}/payment-engine.err.log"
+  log "local payment engine installed as ${PAY_LABEL} on 127.0.0.1:${CRYPTO_ENGINE_PORT} (state ${PAY_STATE_DIR})"
+}
+
 # ─────────────────────────────── verification ───────────────────────────────
 
 verify() {
@@ -1124,6 +1355,15 @@ verify() {
     warn "     /healthz reports node state, it does not gate readiness on it."
   fi
 
+  local engine_url="http://127.0.0.1:${CRYPTO_ENGINE_PORT}/healthz"
+  log "probing ${engine_url}"
+  if wait_for_payment_engine_ready 10; then
+    log "local payment engine answers /healthz:"
+    curl -fsS --noproxy '*' "${engine_url}" | head -c 400; echo
+  else
+    warn "local payment engine did not answer ${engine_url} within 10s (the gateway is still usable; check ${LOG_DIR}/payment-engine.err.log)"
+  fi
+
   local uid_note="not running"
   local pid
   # [[:space:]] and not \s: this is BSD awk, which silently treats "\s" as "s" and would
@@ -1142,8 +1382,10 @@ verify() {
  POPOPX Service Suite — installed on macOS (${BIND_HOST}:${GATEWAY_PORT})
 ────────────────────────────────────────────────────────────────────────────
  Service    ${GATEWAY_LABEL} — running as ${uid_note}
+ Payments   ${PAY_LABEL} — 127.0.0.1:${CRYPTO_ENGINE_PORT} (loopback only, state ${PAY_STATE_DIR})
  State      ${STATE_DIR}          (SQLite + channel keys, mode 0750)
  Config     ${CONF_DIR}/env       (0600, owner ${RUN_USER}; POPOPX_ENV_FILE points here)
+            ${CONF_DIR}/payment-engine.conf (0600, owner ${PAY_USER})
  Source     ${INSTALL_ROOT}/src   (root:wheel — the service user cannot edit its own code)
  Logs       ${LOG_DIR}/gateway.err.log   (everything the gateway says)
             ${LOG_DIR}/gateway.out.log   (banner lines only)
@@ -1186,7 +1428,7 @@ verify() {
     This installer changed no firewall setting. Check what you have with
     socketfilterfw --getglobalstate.
 
- 6. Back up ${STATE_DIR} — gateway.db holds the channel identity private keys as well
+ 6. Back up ${STATE_DIR} and ${PAY_STATE_DIR} — gateway.db holds the channel identity private keys as well
     as the ledger and every pairwise session secret (there is no separate keyring file,
     on purpose: a rotation must commit in the same transaction as the frame it
     delivers). Losing it means every existing zero-knowledge channel goes silent for
@@ -1213,7 +1455,7 @@ SUMMARY
 
 uninstall() {
   local label
-  for label in "${GATEWAY_LABEL}" "${NODE_LABEL}"; do
+  for label in "${GATEWAY_LABEL}" "${PAY_LABEL}" "${NODE_LABEL}"; do
     if job_loaded "${label}"; then
       log "booting out system/${label}"
       launchctl bootout "system/${label}" || warn "bootout of ${label} failed"
@@ -1228,20 +1470,21 @@ uninstall() {
   log "removed ${INSTALL_ROOT}, ${CONF_DIR} and ${LOG_DIR}"
 
   delete_role_account "${NODE_USER}"
+  delete_role_account "${PAY_USER}"
   delete_role_account "${RUN_USER}"
 
   if [[ ${KEEP_STATE} -eq 1 ]]; then
-    log "STATE KEPT: ${STATE_DIR}"
-    log "  It holds gateway.db — the ledger, every pairwise session secret and the"
-    log "  channel identity private keys. Nothing in this script deletes it, and a"
-    log "  re-install reuses it. To finish:"
-    log "    sudo rm -rf ${STATE_DIR}     # or move it somewhere you will not lose it"
+    log "STATE KEPT: ${STATE_DIR} and ${PAY_STATE_DIR}"
+    log "  ${STATE_DIR} holds gateway.db — the ledger, every pairwise session secret and the"
+    log "  channel identity private keys; ${PAY_STATE_DIR} holds local payment-engine invoices"
+    log "  and balances. Nothing in this script deletes them, and a re-install reuses them. To finish:"
+    log "    sudo rm -rf ${STATE_DIR} ${PAY_STATE_DIR}     # or move them somewhere you will not lose them"
   else
-    warn "--purge-state: deleting ${STATE_DIR}. Every zero-knowledge channel created by"
-    warn "this deployment goes silent for good — no rotation can be signed that members"
-    warn "will verify."
-    rm -rf "${STATE_DIR}"
-    log "state directory removed"
+    warn "--purge-state: deleting ${STATE_DIR} and ${PAY_STATE_DIR}. Every zero-knowledge channel"
+    warn "created by this deployment goes silent for good — no rotation can be signed that members"
+    warn "will verify — and local payment-engine records are lost."
+    rm -rf "${STATE_DIR}" "${PAY_STATE_DIR}"
+    log "state directories removed"
   fi
   log "uninstalled. The checkout at ${REPO_DIR} was never touched."
 }
@@ -1275,13 +1518,60 @@ dry_run() {
   install -d -m 0700 "${keep}"
   cp "${REPO_DIR}/.env.example" "${keep}/env"
   cp -p "${keep}/env" "${keep}/env.reference"
+  # Pretend the operator moved the gateway port before re-running the installer: that
+  # value must survive while the previously empty payment-engine credentials are filled in.
+  "${py}" - "${keep}/env" <<'PYEOF'
+import re, sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+text = re.sub(r"(?m)^POPOPX_GATEWAY_PORT=.*$", "POPOPX_GATEWAY_PORT=9123", text, count=1)
+open(path, "w", encoding="utf-8").write(text)
+PYEOF
   before="$(cksum < "${keep}/env")"
   ensure_env_file "${keep}/env"
   after="$(cksum < "${keep}/env")"
-  [[ "${before}" == "${after}" ]] || die "a pre-existing env file was modified; 'the existing file wins' is false"
+  [[ "${before}" != "${after}" ]] || die "empty payment-engine credentials were not provisioned into a pre-existing env file"
   backups="$(find "${keep}" -maxdepth 1 -name 'env.bak.*' -type f | wc -l | tr -d ' ')"
   [[ "${backups}" == "1" ]] || die "expected exactly one env.bak.<utc> copy, found ${backups}"
-  log "re-install probe: pre-existing env unchanged (${before%% *}), one backup copy written"
+  "${py}" - "${keep}/env" "${keep}/env.reference" <<'PYEOF'
+import os, re, sys
+env_path, ref_path = sys.argv[1], sys.argv[2]
+def parse(path):
+    text = open(path, encoding="utf-8").read()
+    vals = {}
+    for match in re.finditer(r"(?m)^([A-Z0-9_]+)=(.*)$", text):
+        vals.setdefault(match.group(1), match.group(2).strip())
+    return vals
+vals, ref = parse(env_path), parse(ref_path)
+seeded = {"POPOPX_CRYPTO_GATEWAY_API_KEY", "POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", "POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET"}
+checks = [
+    ("operator gateway port preserved", vals.get("POPOPX_GATEWAY_PORT") == "9123"),
+    ("api key provisioned (64 chars)", len(vals.get("POPOPX_CRYPTO_GATEWAY_API_KEY", "")) == 64),
+    ("webhook secret provisioned (64 chars)", len(vals.get("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", "")) == 64),
+    ("payout secret provisioned (48 chars)", len(vals.get("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET", "")) == 48),
+    ("engine URL matches loopback port", vals.get("POPOPX_CRYPTO_GATEWAY_URL", "") == "http://127.0.0.1:%s" % vals.get("POPOPX_CRYPTO_ENGINE_PORT", "")),
+    ("env file mode is 0600", (os.stat(env_path).st_mode & 0o777) == 0o600),
+]
+for key, value in ref.items():
+    if key in seeded or key == "POPOPX_GATEWAY_PORT":
+        continue
+    if vals.get(key) != value:
+        checks.append(("unchanged non-crypto setting %s" % key, False))
+for name, ok in checks:
+    print("%-52s %s" % (name, "ok" if ok else "FAIL"))
+    if not ok:
+        sys.exit(1)
+print("generated credential lengths: api=%d webhook=%d payout=%d (values not displayed)" % (
+    len(vals.get("POPOPX_CRYPTO_GATEWAY_API_KEY", "")),
+    len(vals.get("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", "")),
+    len(vals.get("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET", ""))))
+PYEOF
+  local second_before second_after
+  second_before="$(cksum < "${keep}/env")"
+  ensure_crypto_gateway_env "${keep}/env"
+  second_after="$(cksum < "${keep}/env")"
+  [[ "${second_before}" == "${second_after}" ]] || die "second provisioning pass changed already-generated payment-engine credentials"
+  log "re-install probe: operator values preserved, empty crypto credentials provisioned, second pass byte-stable, one backup copy written"
   # This probe's inputs come from .env.example, which contains no generated secrets, so
   # deleting the directory is safe; the linted plist is kept for the operator to read.
   rm -rf "${keep}"
@@ -1290,6 +1580,40 @@ dry_run() {
   render_gateway_plist > "${plist}"
   plutil -lint "${plist}"
   log "gateway plist linted: ${plist}"
+
+  local payment_conf="${scratch}/payment-engine.conf"
+  render_payment_engine_conf "${scratch}/env" "${payment_conf}" "${py}"
+  [[ $(stat -f '%Lp' "${payment_conf}") == "600" ]] || die "payment-engine.conf is not mode 0600"
+  "${py}" - "${payment_conf}" "${CRYPTO_ENGINE_PORT}" <<'PYEOF'
+import os, re, sys
+path, port = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+values = {}
+for match in re.finditer(r"(?m)^([A-Z0-9_]+)=(.*)$", text):
+    values[match.group(1)] = match.group(2).strip()
+checks = [
+    ("payment engine binds loopback only", values.get("ENGINE_BIND") == "127.0.0.1"),
+    ("payment engine port matches installer", values.get("ENGINE_PORT") == port),
+    ("payment engine state path is private", values.get("ENGINE_STATE_PATH", "").startswith("/usr/local/var/")),
+    ("engine api key copied (64 chars)", len(values.get("ENGINE_API_KEY", "")) == 64),
+    ("engine webhook secret copied (64 chars)", len(values.get("ENGINE_WEBHOOK_SECRET", "")) == 64),
+    ("engine payout secret copied (48 chars)", len(values.get("ENGINE_PAYOUT_SECRET", "")) == 48),
+    ("payment-engine.conf mode is 0600", (os.stat(path).st_mode & 0o777) == 0o600),
+]
+for name, ok in checks:
+    print("%-52s %s" % (name, "ok" if ok else "FAIL"))
+    if not ok:
+        sys.exit(1)
+PYEOF
+  render_payment_engine_wrapper > "${scratch}/popopx-payment-engine"
+  chmod 0750 "${scratch}/popopx-payment-engine"
+  sh -n "${scratch}/popopx-payment-engine" || die "payment-engine wrapper failed sh -n syntax check"
+  log "payment-engine wrapper linted: ${scratch}/popopx-payment-engine"
+  render_payment_engine_plist > "${scratch}/${PAY_LABEL}.plist"
+  plutil -lint "${scratch}/${PAY_LABEL}.plist"
+  log "payment-engine plist linted: ${scratch}/${PAY_LABEL}.plist"
+  rm -f "${payment_conf}"
+  log "the dry-run payment-engine.conf was deleted after its checks (it carried real secrets)"
 
   if [[ ${WITH_NODE} -eq 1 ]]; then
     local bin arch asset
@@ -1354,6 +1678,10 @@ checks = [
     ("POPOPX_GATEWAY_HOST is what was asked for", values.get("POPOPX_GATEWAY_HOST", "") in ("127.0.0.1", "0.0.0.0")),
     ("POPOPX_ADMIN_TOKEN is non-empty and long enough to boot", len(values.get("POPOPX_ADMIN_TOKEN", "")) >= 24),
     ("POPOPX_ALERT_WEBHOOK_TOKEN is non-empty", len(values.get("POPOPX_ALERT_WEBHOOK_TOKEN", "")) > 0),
+    ("POPOPX_CRYPTO_GATEWAY_API_KEY provisioned", len(values.get("POPOPX_CRYPTO_GATEWAY_API_KEY", "")) == 64),
+    ("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET provisioned", len(values.get("POPOPX_CRYPTO_GATEWAY_WEBHOOK_SECRET", "")) == 64),
+    ("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET provisioned", len(values.get("POPOPX_CRYPTO_GATEWAY_PAYOUT_SECRET", "")) == 48),
+    ("crypto engine URL is loopback", values.get("POPOPX_CRYPTO_GATEWAY_URL", "") == "http://127.0.0.1:%s" % values.get("POPOPX_CRYPTO_ENGINE_PORT", "")),
     ("no Linux /var/lib path survived", "/var/lib/" not in text),
 ]
 for name, ok in checks:
@@ -1374,6 +1702,8 @@ PYEOF
   echo
   log "Dry run complete. Nothing on the system changed. Inspect:"
   log "    ${scratch}/${GATEWAY_LABEL}.plist"
+  log "    ${scratch}/${PAY_LABEL}.plist"
+  log "    ${scratch}/popopx-payment-engine"
   log "Then install for real:  sudo ./install_macos.sh"
 }
 
@@ -1436,6 +1766,11 @@ make_dirs
 build_venv
 ensure_env_file "${CONF_DIR}/env"
 config_gate
+
+# Local loopback payment engine before the gateway: its port and credentials were just
+# sealed into the env file, and the gateway probes it on boot so the console opens with
+# the collection channel already green. It needs no extra operator input.
+install_payment_engine_unit
 
 # Node before gateway: the gateway's env file carries NODE_WS_URL, and the gateway expects
 # the node to answer on that socket. Bringing the node up first means the gateway's first
