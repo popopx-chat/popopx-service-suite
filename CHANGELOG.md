@@ -3,8 +3,53 @@
 Delivery changes for `popopx-service-suite`, newest first. Earlier deliveries are in the git
 history and the READMEs.
 
-## Unreleased
+## v1.2.1 — 2026-12-27
 
+Release entry for everything between `v1.2.0` (`894d387`, annotated tag object `da51b11e`) and
+the `v1.2.1` release tree. The version is aligned at **1.2.1** in four files / five places
+(`gateway/app/__init__.py`, `gateway/app/main.py`, `console/package.json`, and the two root
+entries of `console/package-lock.json`). **Released 2026-12-27**: annotated tag `v1.2.1` and a
+GitHub Release (not draft, not pre-release) carrying the update tarball,
+`release-manifest.json`, its detached Ed25519 signature and `SHA256SUMS`, produced by
+`.github/workflows/release.yml` from the published Release event. Publishing is not a staging
+acceptance: the R10 staging prerequisites (Environment, host/TLS, isolated database, backup
+drill, merchant sandbox, relay, monitoring, execution window — owner-supplied inputs,
+`docs/audit/R10_STAGING_MANUAL_INPUT_CHECKLIST.md`) remain
+`BLOCKED_STAGING_PREREQUISITES`.
+
+- **Release notes**: [`docs/RELEASE_NOTES_v1.2.1.md`](docs/RELEASE_NOTES_v1.2.1.md)
+  compares `v1.2.0` (`894d387`: schema v13, 4624/75, wheel-less 4342/72, pytest 344 across
+  26 files, routes 287/357/64) with the release tree (schema v18, 4850/83, wheel-less
+  4568/80, pytest 420 across 33 files, routes 316/386/71), states the upgrade boundary
+  (verified hot backup before v13 → v18, no database downgrade; v1.1.0 schema 3 still
+  auto-migrates through v18 in 15 steps) and the pinned-install policy (production runs the
+  `v1.2.1` tag pin plus SHA-256
+  `8501b0f5fc275706b94e5796c67b010c1262d974ab278414cbaae90d5e8bf9ca`; `main` is
+  developer-only), and carries the explicit not-verified list (Docker image build, live
+  BTCPay/on-chain crypto settlement and wallets, real Stripe/Shopify/WooCommerce,
+  real-device card rendering, cross-product PAP roundtrip, launchd/systemd update restarts,
+  installer node download, live Node-RED/Activepieces/DAV stacks, browser UI pass).
+- **Release signing**: no new key ceremony; the production Ed25519 key from 2026-12-13
+  (fingerprint `6db88636d56283bcbe159665f77e3b098d530a413280887c014c2d54b34ac436`) verifies
+  the manifest, and the private half remains only the `POPOPX_RELEASE_SIGNING_KEY`
+  repository secret.
+- **Release chain**: `release/rc-2026-12-07` (`c8d4885`) was merged into `main` through
+  reviewed PR #33 (normal merge commit `ec71c2e`, tree identical to `c8d4885`); every
+  delivery since `v1.2.0` merged through the reviewed 8-check gate with a real non-author
+  approval.
+- **Final measured tree** (release tree, 2026-12-27): self-test **4850 checks / 83 groups**
+  on 3.9.6 and 3.11.18; wheel-less **4568 / 80** on both tiers with the same three named
+  SKIPPED groups (`app.crypto_service.crypto_self_test`,
+  `app.opaque_invite_codec.opaque_invite_self_test`, `app.main.http_self_test`); pytest
+  **420 passed across 33 files**; `--print-routes` declares **316** routes, **71** public,
+  **386** total (316 + 70 plugin); schema **v18**; `.env.example` **110** keys; check-tables
+  PASS `API 378 · LINKS 5 · call keys 334 · link keys 5`; console static 1,704,723 B
+  (sha256 `182bf0f3d79a86c9b05d483e7908bd7de7d7228c807826adca9ae55a492f06d2`).
+- **Production interpreter**: CPython 3.11 only (D1); Python 3.9 remains a CI compatibility
+  tier whose audited baseline records AnyIO 4.12.1 advisories (CVE-2026-63374,
+  CVE-2026-64847; fixed in 4.14.2).
+- **No default security switch was turned on**: H5 nonce remains off, card seal remains
+  disabled, and the plugin sandbox remains design-only.
 - **One-click bundled payment engine and commercial receiving settings.** The bundled
   loopback-only payment engine (`deploy/payment-engine/engine.py`, stdlib
   `ThreadingHTTPServer`, plus a Python 3.11 slim `Dockerfile`) is now provisioned and

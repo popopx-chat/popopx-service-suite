@@ -26,19 +26,20 @@ docker compose up -d && docker compose logs gateway | grep 'setup code'    # 容
 ./scripts/quickstart.sh                                                    # 在 git 检出里直接跑（开发者）
 
 # 其他任何位置：按不可变钉死源执行，不要跑移动的 main
-PIN=v1.2.0   # annotated 发布 tag；v1.1.0 还没有这个脚本
+PIN=v1.2.1   # annotated 发布 tag；v1.1.0 还没有这个脚本
 curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
-echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux 用 sha256sum -c -
+echo "8501b0f5fc275706b94e5796c67b010c1262d974ab278414cbaae90d5e8bf9ca  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux 用 sha256sum -c -
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
 摘要对不上就停：删掉文件，不执行。旧说明里指向 `main` 的 URL 只给跟分支的开发者用——生产
-安装执行的是不可变字节。本钉是 annotated `v1.2.0` tag（2026-12-13 发布）；上面的摘要已按
-该 tag 内的 `scripts/quickstart.sh` 重新取值——不要把它复制到更晚的树。`v1.1.0`
-（2026-12-05，tag 对象 `2b38c10`，peeled `e5c5395`）早于 `scripts/quickstart.sh`；要与该
-旧 Release 对齐的安装用其自带的 `install_macos.sh` / `install_ubuntu22.sh` /
-`docker-compose.yml`。R10 staging 准入仍为 `BLOCKED_STAGING_PREREQUISITES`：本次 Release
-发布的是不可变安装字节，不是 staging 验收。
+安装执行的是不可变字节。本钉是 annotated `v1.2.1` tag（2026-12-27 发布）；上面的摘要已按
+该 tag 内的 `scripts/quickstart.sh` 重新取值——不要把它复制到更晚的树。`v1.2.0`
+（2026-12-13，tag 对象 `da51b11e`，peeled `894d387`）是前一版 Release，其自身钉的摘要
+（`a49494de…`）仅适用于那个 tag。`v1.1.0`（2026-12-05，tag 对象 `2b38c10`，peeled
+`e5c5395`）早于 `scripts/quickstart.sh`；要与该旧 Release 对齐的安装用其自带的
+`install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`。R10 staging 准入仍为
+`BLOCKED_STAGING_PREREQUISITES`：本次 Release 发布的是不可变安装字节，不是 staging 验收。
 
 未配置的启动不再静默铸钥。在默认 `POPOPX_ZERO_CONFIG=auto` 下，只要管理员令牌缺失/过弱或
 公网基址缺失，网关就进入 **Setup Mode**，只提供浏览器向导：其余所有路径一律
@@ -56,8 +57,10 @@ Python 生成到 `0600` 文件（永不打印），导出给网关并在启动�
 1.x 版的零配置引导原样保留、只差一个显式开关：设置 `POPOPX_ZERO_CONFIG=on` 即生成管理员
 令牌、保险库主密钥、商户签名种子与 v18 SQLite 数据库，落在 `POPOPX_DATA_DIR`（默认
 `~/.popopx`；目录 `0700`、文件 `0600`），并且只把管理员令牌打印一次——钉死的 `v1.2.0`
-quickstart 脚本走的正是这条路，因为那个 Release 早于本向导。无论哪条路径完成配置，都打开
-控制台（默认 `http://127.0.0.1:8080/#business`）：三步免费开店向导会从 8 个行业模板里
+quickstart 脚本走的正是这条路，因为那个 Release 早于本向导；钉死的 `v1.2.1` quickstart
+脚本以默认 `POPOPX_ZERO_CONFIG=auto` 启动网关，因此在未配置的启动中进入浏览器向导，并同时
+预置内置的回环收款引擎。无论哪条路径完成配置，都打开控制台（默认
+`http://127.0.0.1:8080/#business`）：三步免费开店向导会从 8 个行业模板里
 播种示例商品/预约时段与欢迎语，签发企业身份卡片和
 `popopx://service/<id>?fp=<指纹>&channel=<令牌>` 连接 URI 及内联二维码；控制台里的沙盒不用
 第二台设备就能走完下单、预约、报价、售后与 AI 客服。

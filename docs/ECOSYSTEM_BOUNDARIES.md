@@ -60,8 +60,8 @@
    的职责。
 5. **"卡片已签名、客户端可验证"** —— 当前不成立：card seal 未启用，客户端
    也没有签名校验字段（`docs/security/CARD_SEAL_DECISION.md`）。
-6. **"Service Suite 已发布 1.2.0"** —— 是：`v1.2.0` 已于 2026-12-13 打 annotated
-   tag 并发布 GitHub Release；但 R10 staging 仍为
+6. **"Service Suite 已发布 1.2.1"** —— 是：`v1.2.1` 已于 2026-12-27 打 annotated
+   tag 并发布 GitHub Release（`v1.2.0` 于 2026-12-13 发布）；但 R10 staging 仍为
    `BLOCKED_STAGING_PREREQUISITES`，发布不等于预发/生产验收。
 
 ## 5. 部署组合的最小路径
