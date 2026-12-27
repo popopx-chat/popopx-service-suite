@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from app import setup_mode
+from app import __version__, setup_mode
 from app.config import parse_dotenv
 
 pytest.importorskip("fastapi")
@@ -285,7 +285,7 @@ def test_configured_gateway_answers_the_setup_remnants_without_opening_anything(
     status = client.get("/api/v1/setup/status")
     assert status.status_code == 200
     body = status.json()
-    assert body == {"ok": True, "setup_mode": False, "initialized": True, "version": "1.2.0"}
+    assert body == {"ok": True, "setup_mode": False, "initialized": True, "version": __version__}
 
     locked = client.post("/api/v1/setup/apply", json={"mode": "lan"})
     assert locked.status_code == 403

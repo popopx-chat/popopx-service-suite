@@ -1,6 +1,6 @@
 # PRODUCTION CHECKLIST — POPOPX Service Suite
 
-- 适用版本：`v1.2.0`（annotated tag，2026-12-13 发布；schema v13，版本字面量 1.2.0）。
+- 适用版本：`v1.2.1`（annotated tag，2026-12-27 发布；schema v18，版本字面量 1.2.1）。
 - 定位：这是一页式上线清单，回答"生产环境要打开什么、默认关着什么、怎么开、怎么回滚"。
   逐项命令、nginx 片段与主机基线的完整版在
   [`docs/security/PRODUCTION_SECURITY_CHECKLIST.md`](security/PRODUCTION_SECURITY_CHECKLIST.md)，
@@ -14,16 +14,17 @@
 
 - 生产安装**不得**执行 `main` 分支上的脚本——它的字节每天都可能变。开发者跟分支才用
   `main` 检出里的 `./scripts/quickstart.sh`。
-- 当前 Latest Release 是 **`v1.2.0`（annotated tag，2026-12-13）**，quickstart 直接钉
-  `refs/tags/v1.2.0`（URL 里写 `v1.2.0`），摘要从 tag 内文件重取，不要复制到更晚的树。
-  `v1.1.0`（2026-12-05，tag 对象 `2b38c10`，peeled `e5c5395`）早于
-  `scripts/quickstart.sh`（该脚本随 1.2.0 树引入），要与它对齐的安装用该 tag 自带的
-  `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`：
+- 当前 Latest Release 是 **`v1.2.1`（annotated tag，2026-12-27）**，quickstart 直接钉
+  `refs/tags/v1.2.1`（URL 里写 `v1.2.1`），摘要从 tag 内文件重取，不要复制到更晚的树。
+  `v1.2.0`（2026-12-13，tag 对象 `da51b11e`，peeled `894d387`）是前一版 Release，其
+  quickstart 摘要仅适用于该 tag；`v1.1.0`（2026-12-05，tag 对象 `2b38c10`，peeled
+  `e5c5395`）早于 `scripts/quickstart.sh`（该脚本随 1.2.0 树引入），要与它对齐的安装用
+  该 tag 自带的 `install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`：
 
 ```bash
-PIN=v1.2.0
+PIN=v1.2.1
 curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
-echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+echo "8501b0f5fc275706b94e5796c67b010c1262d974ab278414cbaae90d5e8bf9ca  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
@@ -56,17 +57,18 @@ POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/a
   `"node_connected": false` 是设计内降级——网关照常服务，后台带退避重连。这不是安装失败；
   只有 `/health/live` 不应答或 `/health/ready` 回 503 才按故障处理（§2）。
 
-### 0.4 v1.1.0 → schema v16：先热备，不支持降级
+### 0.4 v1.2.0（schema 13）→ schema v18：先热备，不支持降级
 
-- `v1.1.0` 的 `SCHEMA_VERSION` 是 **3**；当前树是 **16**。新代码首次打开旧库时按步自动迁移
+- `v1.2.0` 的 `SCHEMA_VERSION` 是 **13**；当前树是 **18**。新代码首次打开旧库时按步自动迁移
   （`Database._ensure_bootstrapped()`），并在迁移前自动生成一份
-  `<db>.pre-migration-v3-<UTC>.bak`。
+  `<db>.pre-migration-v13-<UTC>.bak`。从更旧的 `v1.1.0`（schema **3**）升级仍受支持：自动
+  迁移从 v3 逐步走到 v18，并生成 `<db>.pre-migration-v3-<UTC>.bak`。
 - 升级前**必须**由运维在旧版本仍运行（最好已停写）时另做一份已验证热备
   （`integrity_check` = ok、0600、与库目录分离，见 §5）：自动备份是在新代码开始迁移时才
   生成的，不能替代升级前的运维备份。同时确认磁盘能再放下一份完整备份。
-- **数据库不支持降级**：迁移是单向的，v1.1.0 代码打开 v16 库不在支持范围。唯一"降级"路径
-  是恢复升级前备份（停服务 → 移走 `-wal`/`-shm` → 放回备份 → `chmod 600` →
-  `integrity_check`）；签名更新器同样只升不降（§6）。细节见
+- **数据库不支持降级**：迁移是单向的，`v1.2.0`（及更早的 `v1.1.0`）代码打开 v18 库不在
+  支持范围。唯一"降级"路径是恢复升级前备份（停服务 → 移走 `-wal`/`-shm` → 放回备份 →
+  `chmod 600` → `integrity_check`）；签名更新器同样只升不降（§6）。细节见
   [`docs/operations/DATABASE_MIGRATION.md`](operations/DATABASE_MIGRATION.md)。
 
 ## 1. 启动即拒绝的硬性条件（`POPOPX_ENV=production`）
@@ -103,8 +105,8 @@ sudo -u popopx POPOPX_ENV_FILE=/etc/popopx-service-suite/env \
 | 路径 | 语义 | 失败条件 | 谁用 |
 |---|---|---|---|
 | `GET /healthz` | 富状态 JSON：`ok`、`node_connected`、`service_id`、`version` | 进程无法应答 | 人、既有部署（保持不变） |
-| `GET /health/live` | **存活**：进程/事件循环应答，`200 {"status":"live","version":"1.2.0"}` | 进程无法应答 | `docker-compose.yml` 的 healthcheck（已接）；外部编排可把它当 systemd/launchd 的 restart 判据（本仓库的 launchd 单位仍按进程退出重启，未改为 HTTP 探测） |
-| `GET /health/ready` | **就绪**：SQLite 执行 `SELECT 1` 且 `PRAGMA user_version` == `SCHEMA_VERSION`（v16）；就绪 `200 {"status":"ready","schema_version":16}`，否则 `503`（`database_unavailable` / `schema_mismatch`） | DB 打不开、文件损坏、schema 不是本代码期望的版本 | 负载均衡摘流、滚动升级门 |
+| `GET /health/live` | **存活**：进程/事件循环应答，`200 {"status":"live","version":"1.2.1"}` | 进程无法应答 | `docker-compose.yml` 的 healthcheck（已接）；外部编排可把它当 systemd/launchd 的 restart 判据（本仓库的 launchd 单位仍按进程退出重启，未改为 HTTP 探测） |
+| `GET /health/ready` | **就绪**：SQLite 执行 `SELECT 1` 且 `PRAGMA user_version` == `SCHEMA_VERSION`（v18）；就绪 `200 {"status":"ready","version":"1.2.1","schema_version":18}`，否则 `503`（`database_unavailable` / `schema_mismatch`） | DB 打不开、文件损坏、schema 不是本代码期望的版本 | 负载均衡摘流、滚动升级门 |
 
 三条都是公开路由（不带 `X-Admin-Token`），都不写库；`/health/ready` 的失败是
 **fail-closed**：任何异常都回 503，而不是 200。
@@ -257,7 +259,8 @@ popopx-suite update daemon    # update 循环（--once 供 cron）
 - 新增 `POPOPX_*` 键必须同步 `.env.example`（自测有漂移门）。
 - 自检/pytest/路由计数变化必须与 CI 门禁、README 双语计数同一次提交更新。
 - 密码学格式、协议字段、迁移方式的改动：先停下、出方案、等确认。
-- 发布边界：`v1.2.0` 已于 2026-12-13 打 annotated tag 并发布 GitHub Release
-  （资产由 `release.yml` 生成、Ed25519 签名并附 `SHA256SUMS`）；R10 staging 前置项
+- 发布边界：`v1.2.1` 已于 2026-12-27 打 annotated tag 并发布 GitHub Release
+  （前一版 `v1.2.0` 于 2026-12-13 发布；资产由 `release.yml` 生成、Ed25519 签名并附
+  `SHA256SUMS`）；R10 staging 前置项
   （Environment、主机/TLS、隔离 DB、备份演练、商户沙箱、relay、监控、执行窗口）
   仍为外部署主提供项，状态 `BLOCKED_STAGING_PREREQUISITES`。发布 ≠ staging/生产验收。

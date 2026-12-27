@@ -142,7 +142,7 @@ from app.config import Config, ConfigError, load_config
 #: One version literal: the FastAPI metadata, the setup wizard's status
 #: endpoints and the boot banners all read this. A release bump touches the
 #: README/CHANGELOG pins anyway; this keeps the runtime from disagreeing.
-SUITE_VERSION = "1.2.0"
+SUITE_VERSION = "1.2.1"
 from app.runtime_config import RuntimeConfigError, RuntimeConfigService, RuntimeConfigUnavailable
 from app.crypto_service import (
     ECO_MARKER,

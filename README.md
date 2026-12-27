@@ -30,21 +30,22 @@ docker compose up -d && docker compose logs gateway | grep 'setup code'    # con
 ./scripts/quickstart.sh                                                    # from a git checkout (developers)
 
 # anywhere else: run an immutable pin, never the moving main branch
-PIN=v1.2.0   # annotated release tag; v1.1.0 predates this script
+PIN=v1.2.1   # annotated release tag; v1.1.0 predates this script
 curl -fsSL "https://raw.githubusercontent.com/popopx-chat/popopx-service-suite/$PIN/scripts/quickstart.sh" -o /tmp/popopx-quickstart.sh
-echo "a49494deff9d33b8b127bc6bb9e80286379d527acfc4dac8da74b2cbe9cb4f43  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
+echo "8501b0f5fc275706b94e5796c67b010c1262d974ab278414cbaae90d5e8bf9ca  /tmp/popopx-quickstart.sh" | shasum -a 256 -c -   # Linux: sha256sum -c -
 POPOPX_QUICKSTART_TARBALL="https://github.com/popopx-chat/popopx-service-suite/archive/$PIN.tar.gz" bash /tmp/popopx-quickstart.sh
 ```
 
 A digest mismatch is a stop sign: delete the file, do not run it. The `main` URL in older
 instructions is for developers tracking the branch; production installs execute immutable
-bytes. This pin is the annotated `v1.2.0` tag (released 2026-12-13); the digest above was
+bytes. This pin is the annotated `v1.2.1` tag (released 2026-12-27); the digest above was
 re-derived from `scripts/quickstart.sh` at that tag — never copy it forward to a later
-tree. `v1.1.0` (2026-12-05, tag object `2b38c10`, peeled `e5c5395`) predates
-`scripts/quickstart.sh`; installs that must match that older Release use its own
-`install_macos.sh` / `install_ubuntu22.sh` / `docker-compose.yml`. R10 staging admission
-remains `BLOCKED_STAGING_PREREQUISITES`: the Release publishes immutable install bytes, it
-is not a staging acceptance.
+tree. `v1.2.0` (2026-12-13, tag object `da51b11e`, peeled `894d387`) is the previous
+Release; its own pin digest (`a49494de…`) applies only to that tag. `v1.1.0` (2026-12-05,
+tag object `2b38c10`, peeled `e5c5395`) predates `scripts/quickstart.sh`; installs that
+must match that older Release use its own `install_macos.sh` / `install_ubuntu22.sh` /
+`docker-compose.yml`. R10 staging admission remains `BLOCKED_STAGING_PREREQUISITES`: the
+Release publishes immutable install bytes, it is not a staging acceptance.
 
 An unconfigured boot no longer mints keys silently. With the default `POPOPX_ZERO_CONFIG=auto`
 and a missing or weak admin token / public base URL, the gateway enters **Setup Mode** and
@@ -66,8 +67,11 @@ The release-1.x zero-config bootstrap is unchanged and still one flag away: sett
 `POPOPX_ZERO_CONFIG=on` explicitly mints the admin token, the vault master key, the business
 signing seed and the v18 SQLite database under `POPOPX_DATA_DIR` (`~/.popopx` by default;
 files `0600`, directory `0700`) and prints the admin token exactly once — that is what the
-pinned `v1.2.0` quickstart script does, because that release predates the wizard.
-Whichever path configured the deployment, open the console (`http://127.0.0.1:8080/#business`
+pinned `v1.2.0` quickstart script did, because that release predates the wizard. The
+pinned `v1.2.1` quickstart script starts the gateway with the default
+`POPOPX_ZERO_CONFIG=auto`, so an unconfigured boot opens the browser wizard and provisions
+the bundled loopback payment engine at the same time. Whichever path configured the
+deployment, open the console (`http://127.0.0.1:8080/#business`
 on the defaults): the three-step free onboarding wizard there seeds one of eight industry
 templates, publishes a signed identity card and a
 `popopx://service/<id>?fp=<fingerprint>&channel=<token>` connect URI with an inline QR,
